@@ -1253,7 +1253,9 @@ function createSpaceElement(space) {
     const archiveButton = spaceElement.getElementById('archive-button');
     const spaceContent = spaceElement.querySelector('.space-content');
 
-    spaceElement.querySelector('.capture-element-button').addEventListener('click', () => {
+    spaceElement.querySelector('.capture-element-button').addEventListener('click', event => {
+        // Release pointer focus so Escape cannot leave a focus ring on the button.
+        if (event.detail > 0) event.currentTarget.blur();
         chrome.runtime.sendMessage({ action: 'startElementCapture', windowId: currentWindow.id }).catch(Logger.error);
     });
     archiveButton.addEventListener('click', (e) => {
