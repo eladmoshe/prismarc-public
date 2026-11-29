@@ -113,6 +113,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     switch (message.action) {
+        case 'startElementCapture':
+            if (sender.url !== chrome.runtime.getURL('sidebar.html') ||
+                !Number.isInteger(message.windowId) || message.windowId < 0) return;
+            return respond(startElementCapture(undefined, { windowId: message.windowId }),
+                sendResponse, 'Could not start element capture.');
         case 'openQuickSwitcher':
             return respond(toggleQuickSwitcher(chrome, sender.tab?.windowId ?? message.windowId, tabSwitcherOverlay)
                 .then(handled => ({ handled })), sendResponse, 'Could not open Quick Switcher.');
@@ -175,10 +180,10 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
         Logger.error(Logger.context('Could not open the setup guide.'), error);
     }
 });
-async function startElementCapture(tab) {
+async function startElementCapture(tab, options) {
     try {
         await elementCapture.start(tab, (reason, source, isCurrentAttempt) =>
-            showCaptureUnavailable(chrome, reason, source, isCurrentAttempt, elementCapture.getAppearance));
+            showCaptureUnavailable(chrome, reason, source, isCurrentAttempt, elementCapture.getAppearance), options);
     } catch {
         Logger.warn('Could not show the Capture element notice.');
     }

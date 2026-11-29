@@ -8,6 +8,7 @@ const messages = new Map([
     ['store', ['Chrome blocks element capture on the Chrome Web Store.', screenshotHint()]],
     ['protected', ['Chrome blocks element capture on this browser page.', screenshotHint()]],
     ['permission', ['Allow the element picker', 'PrismArc needs permission to show the picker on a page you choose.']],
+    ['tabaccess', ['Chrome needs page access', 'Close this notice, then right-click the page and choose Capture element or use its keyboard shortcut.']],
     ['unavailable', ['Couldn’t open the element picker', 'Reload the page and try Capture element again.']],
 ]);
 

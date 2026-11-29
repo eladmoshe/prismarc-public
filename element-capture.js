@@ -7,6 +7,7 @@ const CANCEL_TYPE = 'elementCaptureCancel';
 const ACTIVITY_TYPE = 'elementCaptureActivity';
 const PICKER_LIFETIME_MS = 25_000;
 const SCRIPTING = { permissions: ['scripting'] };
+const ALL_SITES = { origins: ['<all_urls>'] };
 const STORE_DOMAINS = ['chrome.google.com', 'chromewebstore.google.com'];
 const PNG_PREFIX = 'data:image/png;base64,';
 const MAX_SIDE = 16_384;
@@ -147,24 +148,27 @@ export class ElementCapture {
         });
     }
 
-    async start(tab, onFailure) {
+    async start(tab, onFailure, { windowId } = {}) {
         const attempt = ++this.#attempt;
+        const fromSidebar = windowId !== undefined;
         const isCurrentAttempt = () => this.#attempt === attempt;
         const fail = async reason => {
             if (!isCurrentAttempt()) return true;
-            await onFailure?.(reason, tab, isCurrentAttempt);
+            if (!fromSidebar || tab) await onFailure?.(reason, tab, isCurrentAttempt);
             return false;
         };
         const previous = this.#session;
         if (previous) {
             this.#retire(previous, true);
-            if (tab?.id === previous.tabId || tab === undefined) return true;
+            if (!fromSidebar && tab === undefined) return true;
         }
         const hasInvocationTab = Boolean(tab);
         let session;
         try {
-            tab ??= (await this.chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
-            if (!isCurrentAttempt()) return true;
+            tab ??= (await this.chrome.tabs.query(fromSidebar
+                ? { active: true, windowId }
+                : { active: true, lastFocusedWindow: true }))[0];
+            if (!isCurrentAttempt() || (previous && tab?.id === previous.tabId)) return true;
             const reason = tabUnavailableReason(tab);
             if (reason) return fail(reason);
             if (!this.canStart(tab.id)) return fail('unavailable');
@@ -175,7 +179,11 @@ export class ElementCapture {
                 ? this.chrome.permissions.request(SCRIPTING).catch(() => this.chrome.permissions.contains(SCRIPTING))
                 : this.chrome.permissions.contains(SCRIPTING));
             if (!isCurrentAttempt()) return true;
-            if (!permitted) return fail('permission');
+            if (!permitted) {
+                // A side-panel click cannot grant Chrome's temporary activeTab access.
+                if (fromSidebar && !await this.chrome.permissions.contains(ALL_SITES)) return fail('tabaccess');
+                return fail('permission');
+            }
             session = { token: crypto.randomUUID(), tabId: tab.id, windowId: tab.windowId, url: tab.url };
             this.#session = session;
             this.#coverVersion++;
@@ -198,13 +206,14 @@ export class ElementCapture {
             }
             if (response?.success !== true) throw new Error(CAPTURE_ERROR);
             return true;
-        } catch {
+        } catch (error) {
             if (session) {
                 const wasCancelled = this.#session !== session;
                 this.#retire(session, true);
                 if (wasCancelled) return true;
             }
-            return fail('unavailable');
+            const lacksTabAccess = fromSidebar && /Extension manifest must request permission to access/i.test(error?.message);
+            return fail(lacksTabAccess ? 'tabaccess' : 'unavailable');
         }
     }
 

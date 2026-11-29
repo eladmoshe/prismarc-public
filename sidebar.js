@@ -1246,9 +1246,12 @@ function createSpaceElement(space) {
     });
 
     const popup = spaceElement.querySelector('.archived-tabs-popup');
-    const archiveButton = spaceElement.querySelector('.sidebar-button');
+    const archiveButton = spaceElement.getElementById('archive-button');
     const spaceContent = spaceElement.querySelector('.space-content');
 
+    spaceElement.querySelector('.capture-element-button').addEventListener('click', () => {
+        chrome.runtime.sendMessage({ action: 'startElementCapture', windowId: currentWindow.id }).catch(Logger.error);
+    });
     archiveButton.addEventListener('click', (e) => {
         closeCleanPreview();
         e.stopPropagation(); // Prevent closing immediately if clicking outside logic exists

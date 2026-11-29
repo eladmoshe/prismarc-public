@@ -28,7 +28,7 @@ export const TOUR_STEPS = [
       tip: 'Right-click “Practice: archive this tab” → Archive Tab. Then open the highlighted history button and click the entry to restore it.',
       caption: 'Archive a tab for later, then bring it back with a click.',
       detail: 'Open Clean to preview temporary tabs in the current space or set auto-archive for all spaces. Auto-archive is off by default. Archived Tabs stays available either way.',
-      target: '.space .sidebar-button' },
+      target: '.space #archive-button' },
     { id: 'settings', label: 'Your preferences', title: 'Make PrismArc feel like you',
       tip: 'Open the highlighted Space options menu → Settings for colors, tab order, and Chrome group sync.',
       caption: 'Your colors. Your shortcuts. Your way of keeping things organized.',

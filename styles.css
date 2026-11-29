@@ -1741,13 +1741,22 @@ body:has(> .sidebar-container[data-space-theme="prismarc"]) .tab-audio-indicator
     border-radius: 3px;
 }
 
-.archive-icon {
+.archive-icon,
+.capture-element-button svg {
     flex: none;
     width: 16px;
     height: 16px;
     margin-inline: 5px;
+}
+
+.archive-icon {
     background: currentColor;
     mask: url('assets/archive-box.png') center / contain no-repeat;
+}
+
+.capture-element-button:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
 }
 
 @media (forced-colors: active) {
