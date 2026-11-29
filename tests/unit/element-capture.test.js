@@ -86,6 +86,44 @@ test('permits the bundled picker in the exact source document and invalidates it
     assert.deepEqual(screenshots, []);
 });
 
+test('sidebar Escape cancels before a pending active-tab lookup can mount a picker', async t => {
+    const { capture, chrome, tab, sent, scriptCalls } = fixture(t);
+    const { promise: lookup, resolve: finishLookup } = Promise.withResolvers();
+    chrome.tabs.query = t.mock.fn(() => lookup);
+    const failed = t.mock.fn();
+
+    const started = capture.start(undefined, failed, { windowId: tab.windowId });
+    assert.deepEqual(chrome.tabs.query.mock.calls[0].arguments, [{ active: true, windowId: tab.windowId }]);
+    capture.cancelInWindow(tab.windowId);
+    finishLookup([tab]);
+    await started;
+
+    assert.equal(capture.coversTab(tab.id), false);
+    assert.equal(failed.mock.callCount(), 0);
+    assert.deepEqual(scriptCalls, []);
+    assert.deepEqual(sent, []);
+});
+
+test('sidebar Escape only dismisses the capture in its own window', async t => {
+    const { capture, chrome, tab, sender, sent } = fixture(t);
+    chrome.tabs.query = async () => [tab];
+    chrome.permissions.contains = async () => true;
+    assert.equal(await capture.start(undefined, undefined, { windowId: tab.windowId }), true);
+
+    capture.cancelInWindow(tab.windowId + 1);
+    assert.equal(capture.coversTab(tab.id), true);
+    assert.equal(sent.length, 1);
+
+    capture.cancelInWindow(tab.windowId);
+    assert.equal(capture.coversTab(tab.id), false);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1], {
+        tabId: tab.id,
+        message: { type: 'elementCapturePicker', action: 'cancel', token: sent[0].message.token },
+        target: { documentId: sender.documentId },
+    });
+});
+
 test('discards a capture when Chrome replaces the source document during screenshot readback', async t => {
     const { capture, chrome, tab, sender, sent, scriptCalls, screenshots } = fixture(t);
     const takeScreenshot = chrome.tabs.captureVisibleTab;

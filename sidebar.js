@@ -757,6 +757,10 @@ async function activatePinnedTabByURL(bookmarkUrl, targetSpaceId, spaceName, boo
 // Initialize the sidebar when the DOM is loaded
 document.addEventListener('DOMContentLoaded', async () => {
     Logger.log('DOM loaded, initializing sidebar...');
+    document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || !event.isTrusted || event.repeat || !currentWindow) return;
+        chrome.runtime.sendMessage({ action: 'cancelElementCapture', windowId: currentWindow.id }).catch(Logger.error);
+    }, { capture: true });
     document.getElementById('quickSwitcherBtn').addEventListener('click', async () => {
         try {
             const invokingWindow = await chrome.windows.getCurrent();

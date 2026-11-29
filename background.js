@@ -114,8 +114,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     switch (message.action) {
         case 'startElementCapture':
+        case 'cancelElementCapture':
             if (sender.url !== chrome.runtime.getURL('sidebar.html') ||
-                !Number.isInteger(message.windowId) || message.windowId < 0) return;
+                !Number.isInteger(message.windowId) || message.windowId < 0 ||
+                (sender.tab && sender.tab.windowId !== message.windowId)) return;
+            if (message.action === 'cancelElementCapture') {
+                elementCapture.cancelInWindow(message.windowId);
+                sendResponse({ success: true });
+                return;
+            }
             return respond(startElementCapture(undefined, { windowId: message.windowId }),
                 sendResponse, 'Could not start element capture.');
         case 'openQuickSwitcher':

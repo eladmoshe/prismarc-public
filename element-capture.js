@@ -110,7 +110,7 @@ function senderMatchesOrigin(sender, expectedUrl) {
 
 export class ElementCapture {
     #session;
-    #attempt = 0;
+    #attempt;
     #coverVersion = 0;
 
     constructor(chromeApi, { canStart = () => true, getAppearance = async () => 'dark' } = {}) {
@@ -148,8 +148,14 @@ export class ElementCapture {
         });
     }
 
+    cancelInWindow(windowId) {
+        if (this.#attempt?.windowId === windowId) this.#attempt = undefined;
+        if (this.#session?.windowId === windowId) this.#retire(this.#session, true);
+    }
+
     async start(tab, onFailure, { windowId } = {}) {
-        const attempt = ++this.#attempt;
+        const attempt = { windowId: windowId ?? tab?.windowId };
+        this.#attempt = attempt;
         const fromSidebar = windowId !== undefined;
         const isCurrentAttempt = () => this.#attempt === attempt;
         const fail = async reason => {
@@ -169,6 +175,7 @@ export class ElementCapture {
                 ? { active: true, windowId }
                 : { active: true, lastFocusedWindow: true }))[0];
             if (!isCurrentAttempt() || (previous && tab?.id === previous.tabId)) return true;
+            attempt.windowId ??= tab?.windowId;
             const reason = tabUnavailableReason(tab);
             if (reason) return fail(reason);
             if (!this.canStart(tab.id)) return fail('unavailable');
