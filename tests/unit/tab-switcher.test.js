@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { TabSwitcher, TAB_SWITCHER_LIMIT, TAB_SWITCHER_SESSION } from '../../tab-switcher.js';
 import { describeOpenTab, usesOptionShortcut } from '../../tab-switcher-tabs.js';
-import { recentTabsLayout, recentTabsPopupAdjustment, recentTabsPopupSize } from '../../tab-switcher-layout.js';
+import { recentTabsLayout, recentTabsPopupAdjustment, recentTabsPopupSize, recentTabsToolbarSize } from '../../tab-switcher-layout.js';
 
 function fixture() {
     const tab = (id, windowId, lastAccessed, incognito = false) => ({
@@ -84,6 +84,17 @@ test('Option guidance and inline eligibility use the assigned Recent Tabs comman
     assert.equal(usesOptionShortcut(commands('Option+Y')), true);
     assert.equal(usesOptionShortcut(commands('Command+Y')), false);
     assert.equal(usesOptionShortcut(commands('')), false);
+});
+
+test('the toolbar fits five previews, packs smaller sets, and adapts to a narrow display', () => {
+    const desktop = { availWidth: 1440, availHeight: 900 };
+    const five = recentTabsToolbarSize(5, desktop);
+    assert.ok(five.width <= 800 && five.height <= 600);
+    assert.equal(recentTabsLayout(5, five.width, five.height).mode, 'strip');
+    assert.ok(recentTabsToolbarSize(2, desktop).width < five.width);
+    const narrow = recentTabsToolbarSize(5, { availWidth: 400, availHeight: 245 });
+    assert.deepEqual(narrow, { width: 400, height: 243 });
+    assert.equal(recentTabsLayout(5, narrow.width, narrow.height).mode, 'list');
 });
 
 test('the native picker fits its initial card count and includes space for compact rows and Chrome controls', async () => {
@@ -602,4 +613,119 @@ test('a quiet first hold and a pause after advancing cannot activate a tab befor
     await input.settle();
     assert.deepEqual(f.updates, [3]);
     assert.equal(f.picker(), undefined);
+});
+
+function fullscreenFixture() {
+    const f = fixture();
+    const window = f.windows[0];
+    Object.assign(window, { state: 'fullscreen', focused: true });
+    const source = Object.assign(f.lookup(1), { active: true, url: 'chrome://extensions/' });
+    let popupUrl;
+    let context;
+    f.chrome.action = {
+        setPopup: async options => {
+            assert.equal(options.tabId, source.id);
+            popupUrl = options.popup;
+        },
+        openPopup: async options => {
+            assert.equal(options.windowId, window.id);
+            context = { contextType: 'POPUP', documentUrl: popupUrl, windowId: -1, frameId: 0, documentId: 'picker-document' };
+        },
+    };
+    f.chrome.runtime.getContexts = async ({ documentUrls }) =>
+        context && documentUrls.includes(context.documentUrl) ? [context] : [];
+    f.chrome.windows.getLastFocused = async () => window;
+    const toolbarSender = () => ({ id: f.chrome.runtime.id, origin: f.chrome.runtime.getURL('').slice(0, -1),
+        url: context.documentUrl });
+    const send = (controller, sender, action) => controller.receive({ type: TAB_SWITCHER_SESSION, action }, sender);
+    return { ...f, window, source, toolbarSender, send, clickAway() { context = null; } };
+}
+
+test('full-screen Recent Tabs stays attached, cycles after worker restart and commits on release', async () => {
+    const f = fullscreenFixture();
+    const switcher = new TabSwitcher(f.chrome);
+    await switcher.invoke(f.source);
+    const sender = f.toolbarSender();
+    assert.equal(f.state().surface, 'toolbar');
+    assert.equal(f.picker(), undefined);
+    assert.deepEqual(f.created, []);
+    // A toolbar document can own keyboard focus without Chrome marking the source window focused.
+    f.window.focused = false;
+    const restarted = new TabSwitcher(f.chrome);
+    assert.deepEqual(await f.send(restarted, sender, 'authorize'), { authorized: true });
+    await restarted.invoke(f.source);
+    assert.equal(f.state().selectedId, 3);
+    assert.deepEqual(f.updates, []);
+    await f.send(restarted, sender, 'commit');
+    assert.deepEqual(f.updates, [3]);
+    assert.deepEqual(f.focused, [20]);
+    assert.equal(f.state(), undefined);
+});
+
+test('full-screen toolbar authorization binds the active document to its source and discards a vanished popup', async () => {
+    const f = fullscreenFixture();
+    const picker = new TabSwitcher(f.chrome, { get: async () => ({}) });
+    await picker.invoke(f.source);
+    const sender = f.toolbarSender();
+    for (const other of [{ ...sender, tab: f.source }, { ...sender, frameId: 1 }, { ...sender, origin: 'null' },
+        { ...sender, url: sender.url + 'x' }, { ...sender, documentId: 'another-document' }]) {
+        assert.equal(await f.send(picker, other, 'authorize'), undefined);
+        assert.equal(await f.send(picker, other, 'previews'), undefined);
+        await f.send(picker, other, 'commit');
+        assert.deepEqual(f.updates, []);
+    }
+    f.clickAway();
+    assert.equal(await f.send(picker, sender, 'previews'), undefined);
+    await picker.invoke(f.source);
+    assert.notEqual(sender.url, f.toolbarSender().url);
+    assert.equal(f.state().selectedId, 2);
+    await f.send(picker, sender, 'closed');
+    assert.ok(f.state());
+    await f.send(picker, f.toolbarSender(), 'cancel');
+    assert.equal(f.state(), undefined);
+    assert.deepEqual(f.focused, []);
+});
+
+test('full-screen Recent Tabs opens a temporary tab if Chrome declines the toolbar, and Escape restores its opener', async () => {
+    const f = fullscreenFixture();
+    f.chrome.action.openPopup = async () => { throw new Error('Toolbar unavailable'); };
+    let pickerTab;
+    f.chrome.tabs.create = async options => {
+        assert.equal(options.windowId, f.window.id);
+        assert.equal(options.openerTabId, f.source.id);
+        f.source.active = false;
+        pickerTab = { ...options, id: 100, incognito: false };
+        f.window.tabs.push(pickerTab);
+        return pickerTab;
+    };
+    const removed = [];
+    f.chrome.tabs.remove = async id => { removed.push(id); };
+    const picker = new TabSwitcher(f.chrome);
+    await picker.invoke(f.source);
+    assert.equal(f.picker(), undefined);
+    assert.equal(f.state().surface, 'tab');
+    const sender = { id: f.chrome.runtime.id, url: pickerTab.url, tab: pickerTab, frameId: 0, documentLifecycle: 'active' };
+    assert.deepEqual(await f.send(picker, sender, 'authorize'), { authorized: true });
+    const duplicate = { ...sender, tab: { ...pickerTab, id: 101 } };
+    assert.equal(await f.send(picker, duplicate, 'authorize'), undefined);
+    await picker.invoke(pickerTab);
+    assert.equal(f.state().selectedId, 3);
+    await f.send(picker, sender, 'cancel');
+    assert.deepEqual(f.updates, [f.source.id]);
+    assert.deepEqual(removed, [pickerTab.id]);
+    assert.equal(f.state(), undefined);
+});
+
+test('a toolbar failure after the full-screen source changes cannot open a picker elsewhere', async () => {
+    const f = fullscreenFixture();
+    f.chrome.action.openPopup = async () => {
+        f.source.active = false;
+        throw new Error('Toolbar unavailable');
+    };
+    const switcher = new TabSwitcher(f.chrome);
+    await switcher.invoke(f.source);
+    assert.equal(f.state(), undefined);
+    assert.equal(f.picker(), undefined);
+    assert.deepEqual(f.created, []);
+    assert.deepEqual(f.updates, []);
 });

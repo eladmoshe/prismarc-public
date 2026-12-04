@@ -293,14 +293,19 @@ body {
 :root:not([data-picker-ready]) > body { visibility: hidden; }
 /* Match the mounting iframe's scheme and theme the visible panel independently. */
 :root[data-inline-picker] { color-scheme: only light; }
-[data-inline-picker] .switcher {
+/* The document requests the toolbar size; lay out the cards in the space Chrome grants. */
+[data-picker-surface="toolbar"] { overflow: hidden; }
+[data-picker-surface="toolbar"] body { width: 100vw; }
+[data-picker-surface="tab"] { background: var(--prismarc-charcoal); }
+[data-picker-surface="tab"][data-appearance="light"] { background: var(--prismarc-light-base); }
+:is([data-inline-picker], [data-picker-surface="tab"]) .switcher {
     color-scheme: dark;
     border-radius: 16px;
     background: var(--picker-background);
     outline: 1px solid var(--picker-edge);
     box-shadow: 0 12px 42px #0d122b85;
 }
-[data-inline-picker][data-appearance="light"] .switcher { color-scheme: light; }
+:is([data-inline-picker], [data-picker-surface="tab"])[data-appearance="light"] .switcher { color-scheme: light; }
 
 @media (forced-colors: active) {
     :root,

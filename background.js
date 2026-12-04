@@ -175,7 +175,7 @@ async function getRecentTabs(limit) {
 }
 
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(Logger.error);
-chrome.windows?.onRemoved?.addListener(() => tabSwitcher.removeWindow().catch(Logger.error));
+chrome.windows?.onRemoved?.addListener(windowId => tabSwitcher.removeWindow(windowId).catch(Logger.error));
 chrome.windows?.onRemoved?.addListener(forgetQuickSwitcherPrompt);
 chrome.windows?.onFocusChanged?.addListener(windowId => tabSwitcher.windowFocused(windowId).catch(Logger.error));
 
@@ -327,7 +327,7 @@ function setTabActivity(tabId, timestamp) {
 
 chrome.tabs.onActivated.addListener(info => {
     tabSwitcherOverlay.tabActivated(info);
-    tabSwitcher.tabActivated(info);
+    tabSwitcher.tabActivated(info).catch(Logger.error);
     return setTabActivity(info.tabId, Date.now());
 });
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {

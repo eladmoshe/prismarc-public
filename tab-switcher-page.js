@@ -7,7 +7,7 @@ import { isBrowsingPreviewCandidate, shouldOfferVisitPreviewHint, TAB_PREVIEW_HI
     TAB_PREVIEW_HINT_PREFS } from './tab-switcher-preview-settings.js';
 import { Utils } from './utils.js';
 import { connectPopupFrame, validPopupToken } from './popup-renderer.js';
-import { recentTabsLayout, recentTabsPopupAdjustment } from './tab-switcher-layout.js';
+import { recentTabsLayout, recentTabsPopupAdjustment, recentTabsToolbarSize } from './tab-switcher-layout.js';
 
 const inline = window.parent !== window;
 if (inline) {
@@ -16,12 +16,27 @@ if (inline) {
         document.documentElement.dataset.pickerReady = '';
         startPicker(token, send);
     });
-} else if (validPopupToken(location.hash.slice(1))) {
-    document.documentElement.dataset.pickerReady = '';
-    startPicker(location.hash.slice(1));
+} else {
+    const params = new URLSearchParams(location.search);
+    const surface = params.get('surface');
+    const token = params.get('invocation');
+    if (['toolbar', 'tab'].includes(surface) && validPopupToken(token)) {
+        if (surface === 'toolbar') {
+            window.addEventListener('pagehide', () => {
+                chrome.runtime.sendMessage({ type: TAB_SWITCHER_SESSION, action: 'closed' }).catch(() => {});
+            }, { once: true });
+        }
+        chrome.runtime.sendMessage({ type: TAB_SWITCHER_SESSION, action: 'authorize' }).then(response => {
+            if (response?.authorized) startPicker(token, undefined, surface);
+            else if (surface === 'toolbar' && chrome.extension.getViews({ type: 'popup' }).includes(window)) window.close();
+        }).catch(() => {});
+    } else if (validPopupToken(location.hash.slice(1))) {
+        document.documentElement.dataset.pickerReady = '';
+        startPicker(location.hash.slice(1));
+    }
 }
 
-function startPicker(token, sendInline) {
+function startPicker(token, sendInline, surface) {
     const inline = Boolean(sendInline);
     const list = document.getElementById('tabs');
     const status = document.getElementById('switcher-status');
@@ -38,6 +53,7 @@ function startPicker(token, sendInline) {
     let finished = false;
     let announced = false;
     const root = document.documentElement;
+    if (surface) root.dataset.pickerSurface = surface;
     if (/^mac/i.test(navigator.userAgentData?.platform || navigator.platform)) {
         chrome.commands.getAll().then(commands => {
             if (!usesOptionShortcut(commands)) return;
@@ -353,12 +369,13 @@ function startPicker(token, sendInline) {
 
     async function render(state) {
         const version = ++generation;
-        if (!state || state.token !== token || (inline && state.surface !== 'overlay')) {
-            if (inline) {
+        if (!state || state.token !== token || state.surface !== (inline ? 'overlay' : surface)) {
+            if (inline || surface) {
                 finished = true;
-                document.documentElement.removeAttribute('data-picker-ready');
+                root.removeAttribute('data-picker-ready');
                 list.replaceChildren();
                 tiles.clear();
+                if (surface === 'toolbar') window.close();
             }
             return;
         }
@@ -386,7 +403,16 @@ function startPicker(token, sendInline) {
             renderedIds = ids;
             list.style.setProperty('--tab-count', tiles.size || 1);
             list.replaceChildren(...tiles.values());
+            if (surface === 'toolbar') {
+                const { width, height } = recentTabsToolbarSize(tiles.size, window.screen);
+                root.style.width = `${width}px`;
+                root.style.height = `${height}px`;
+            }
             sizePicker();
+            if (surface) {
+                root.dataset.pickerReady = '';
+                if (!document.activeElement || document.activeElement === document.body) list.focus({ preventScroll: true });
+            }
             list.setAttribute('aria-busy', 'false');
             hasPreviewResponse = false;
             updatePreviewHint();
@@ -443,11 +469,13 @@ function startPicker(token, sendInline) {
             if (event.isTrusted && (event.key === 'Alt' || event.code === 'AltLeft' || event.code === 'AltRight') &&
                 !event.altKey) request('commit');
         }, true);
+        document.documentElement.setAttribute('data-inline-picker', '');
+    }
+    if (inline || surface === 'tab') {
         const outside = event => {
             if (event.isTrusted && !event.target.closest('.switcher')) request('cancel');
         };
         document.addEventListener('pointerdown', outside);
-        document.documentElement.setAttribute('data-inline-picker', '');
     }
     if (!inline) list.focus();
 }

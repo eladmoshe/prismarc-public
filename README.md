@@ -22,7 +22,7 @@
 
 - **Organize with Spaces.** Give work, personal browsing, or a project its own list of tabs. Drag tabs between Spaces and give each Space a color.
 - **Route tabs with Air Traffic.** In **Settings → Air Traffic**, add a URL pattern, choose a destination Space, and save. Use `example.com/*` for the whole site or `example.com/projects` for an exact path. PrismArc checks rules from top to bottom when a temporary tab opens or navigates.
-- **Keep useful pages within reach.** Drag a tab to the four-column Favorites grid at the top of a Space. Drag a tile to reorder it. Hover or focus a tile to reveal **×**, which removes the Favorite from this Space and keeps an open tab available. Closing the tab keeps its Favorite ready to reopen. Pin project links inside a Space and group them into folders. Space pins are saved as Chrome bookmarks.
+- **Keep useful pages within reach.** Drag a tab to the four-column Favorites grid at the top of a Space. Drag a tile to reorder it. Hover over a tile for 600 ms to reveal **×**. Hold **×** until its ring fills to remove the Favorite from this Space. Releasing early cancels. With the keyboard, focus **×** and hold Space or Enter. Removing a Favorite keeps its open tab available. Closing a tab keeps its Favorite ready to reopen. Pin project links inside a Space and group them into folders. Space pins are saved as Chrome bookmarks.
 - **Clear out old tabs.** Use **Clean** to preview which temporary tabs will close and undo a cleanup if needed. Turn on **Auto-archive** to close idle tabs and restore them later from **Archived Tabs**.
 
 ## Get back to the right page
@@ -34,7 +34,7 @@
 
 <sub>The screenshots show a sample workspace with the optional webpage overlay enabled for both switchers.</sub>
 
-In a full-screen Chrome window, use **Search anything** or your Quick Switcher shortcut to search on the same desktop. This also works on protected pages, with the webpage overlay turned off.
+In full screen, **Search anything**, the Quick Switcher shortcut, and the Recent Tabs shortcut all open their pickers in the current Chrome window. You can search or cycle through tabs from a protected page such as Chrome Settings even with the webpage overlay turned off. Selecting a tab in another window takes you to that window.
 
 ## Copy part of a page
 

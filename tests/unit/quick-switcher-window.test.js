@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { openPickerToolbar } from '../../picker-toolbar.js';
 import { authorizeQuickSwitcherWindow, confirmQuickSwitcherDeletion, forgetQuickSwitcherPrompt, handleFullscreenSearchAction,
     toggleQuickSwitcher } from '../../quick-switcher-window.js';
 
@@ -80,6 +81,30 @@ test('full-screen search uses a compact toolbar popup in the source window even 
     }
     f.api.runtime.getContexts = async () => [];
     assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, sender), {});
+});
+
+test('overlapping picker requests open their own document and restore the sidebar action', async () => {
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const opened = [];
+    let configured;
+    const api = { action: {
+        async setPopup({ popup }) { configured = popup; },
+        async openPopup() {
+            if (configured === 'quick-switcher.html') {
+                entered.resolve();
+                await resume.promise;
+            }
+            opened.push(configured);
+        },
+    } };
+    const search = openPickerToolbar(api, 1, 2, 'quick-switcher.html');
+    await entered.promise;
+    const recent = openPickerToolbar(api, 1, 2, 'tab-switcher.html');
+    resume.resolve();
+    assert.deepEqual(await Promise.all([search, recent]), [true, true]);
+    assert.deepEqual(opened, ['quick-switcher.html', 'tab-switcher.html']);
+    assert.equal(configured, '');
 });
 
 test('full-screen search keeps the permitted page overlay first', async () => {

@@ -1,3 +1,4 @@
+import { hasLiveToolbar, openPickerToolbar } from './picker-toolbar.js';
 import { startDeveloperTrace } from './developer-diagnostics.js';
 import { isTrustedExtensionMessage } from './message-security.js';
 import { activeSwitcherSource, focusOpenTab, recentOpenTabs, TAB_FOCUS_TIMES } from './tab-switcher-tabs.js';
@@ -44,8 +45,28 @@ export class TabSwitcher {
         return stored[TAB_FOCUS_TIMES] ?? {};
     }
 
+    pickerPage() {
+        // runtime.getURL(path) can use the dynamic origin reserved for web-accessible frames.
+        return `chrome-extension://${this.chrome.runtime.id}/${TAB_SWITCHER_PAGE}`;
+    }
+
     pageUrl(token = '') {
-        return `chrome-extension://${this.chrome.runtime.id}/${TAB_SWITCHER_PAGE}#${token}`;
+        return `${this.pickerPage()}#${token}`;
+    }
+
+    fullscreenUrl(session) {
+        return `${this.pickerPage()}?surface=${session.surface}&invocation=${session.token}`;
+    }
+
+    async fullscreenPickerActive(session, documentId) {
+        const source = await this.chrome.windows.get(session.originWindowId, { populate: true }).catch(() => null);
+        if (source?.type !== 'normal' || source.incognito) return false;
+        const active = source.tabs?.find(tab => tab.active);
+        const url = this.fullscreenUrl(session);
+        if (session.surface === 'toolbar') {
+            return active?.id === session.originId && hasLiveToolbar(this.chrome, source, url, documentId);
+        }
+        return source.focused && active && active.id === session.pickerTabId && (active.pendingUrl ?? active.url) === url;
     }
 
     invoke(tab, pressedAt = Date.now()) {
@@ -69,18 +90,24 @@ export class TabSwitcher {
                 await this.move(session, 1);
                 return;
             }
-            if (session && [source.url, source.pendingUrl].includes(this.pageUrl(session.token))) {
+            const fullscreenPicker = session?.surface === 'toolbar' || session?.surface === 'tab';
+            if (fullscreenPicker && source.windowId === session.originWindowId &&
+                (source.id === session.originId || source.id === session.pickerTabId) &&
+                await this.fullscreenPickerActive(session)) {
                 trace?.('existing-picker-advanced');
                 await this.move(session, 1);
                 return;
             }
-            // Chrome can still associate a repeat with the original tab
-            // while transferring shortcut dispatch to the focused picker.
-            if (session && session.originId === source.id &&
-                (pressedAt <= this.popupOpenedAt || (await this.findPopup(session))?.focused)) {
-                trace?.('existing-picker-advanced');
-                await this.move(session, 1);
-                return;
+            if (session && !session.surface) {
+                // Chrome may still dispatch a shortcut repeat to the original tab
+                // during the focus transfer to the standalone picker.
+                const pickerTab = [source.url, source.pendingUrl].includes(this.pageUrl(session.token));
+                if (pickerTab || (session.originId === source.id &&
+                    (pressedAt <= this.popupOpenedAt || (await this.findPopup(session))?.focused))) {
+                    trace?.('existing-picker-advanced');
+                    await this.move(session, 1);
+                    return;
+                }
             }
             if (session) await this.finish(session);
 
@@ -136,6 +163,14 @@ export class TabSwitcher {
         if (this.privateCycle && this.privateCycle.targetWindowId === windowId && this.privateCycle.targetId !== tabId) {
             this.privateCycle = null;
         }
+        return this.run(() => this.dismissInactivePickerTab({ tabId, windowId }));
+    }
+
+    async dismissInactivePickerTab({ tabId, windowId }) {
+        const session = await this.session();
+        if (session?.surface !== 'tab' || session.originWindowId !== windowId || session.pickerTabId === tabId) return;
+        const window = await this.chrome.windows.get(windowId, { populate: true }).catch(() => null);
+        if (window?.tabs?.some(tab => tab.id === tabId && tab.active)) await this.finish(session);
     }
 
     windowFocused(windowId, focusedAt = Date.now()) {
@@ -156,7 +191,7 @@ export class TabSwitcher {
             }
             const session = await this.session();
             if (!session || (session.surface !== 'overlay' && focusedAt <= this.popupOpenedAt)) return;
-            if (session.surface !== 'overlay' || session.originWindowId !== windowId) await this.finish(session);
+            if (!session.surface || session.originWindowId !== windowId) await this.finish(session);
         });
     }
 
@@ -185,13 +220,58 @@ export class TabSwitcher {
                 return;
             }
         }
-        await this.openPopup(session, trace);
+        const window = await this.chrome.windows.get(session.originWindowId).catch(() => null);
+        if (window?.type !== 'normal') {
+            trace?.('source-changed');
+            return this.clear();
+        }
+        if (window.state === 'fullscreen') {
+            try {
+                await this.openFullscreen(session, source, trace);
+            } catch (error) {
+                trace?.('popup-failed');
+                await this.clear();
+                throw error;
+            }
+            return;
+        }
+        await this.openPopup(session, window, trace);
     }
 
-    async openPopup(session, trace) {
+    async openFullscreen(session, source, trace) {
+        trace?.('fullscreen-fallback');
+        if (!await activeSwitcherSource(this.chrome, source)) {
+            trace?.('source-changed');
+            return this.clear();
+        }
+        const toolbar = { ...session, surface: 'toolbar' };
+        await this.save(toolbar);
+        if (await openPickerToolbar(this.chrome, source.id, source.windowId, this.fullscreenUrl(toolbar))) {
+            trace?.('toolbar-opened');
+            return;
+        }
+
+        trace?.('toolbar-unavailable');
+        if (!await activeSwitcherSource(this.chrome, source)) {
+            trace?.('source-changed');
+            return this.clear();
+        }
+        const fallback = { ...session, surface: 'tab' };
+        const tab = await this.chrome.tabs.create({ windowId: source.windowId, openerTabId: source.id,
+            active: true, url: this.fullscreenUrl(fallback) });
+        try {
+            await this.save({ ...fallback, pickerTabId: tab.id });
+            trace?.('picker-tab-opened');
+        } catch (error) {
+            await this.closePickerTab({ ...fallback, pickerTabId: tab.id });
+            throw error;
+        }
+    }
+
+    async openPopup(session, window, trace) {
         trace?.('popup-requested');
         try {
-            const [window] = await Promise.all([this.chrome.windows.get(session.originWindowId), this.save(session)]);
+            await this.save(session);
             const { width, height } = recentTabsPopupSize(session.tabIds.length, window);
             const options = {
                 url: this.pageUrl(session.token), type: 'popup', focused: true,
@@ -219,16 +299,23 @@ export class TabSwitcher {
 
     receive(message, sender) {
         if (message?.type !== TAB_SWITCHER_SESSION) return;
-        const popupSender = isTrustedExtensionMessage(message, sender, this.chrome) && sender.url?.startsWith(this.pageUrl());
+        const popupSender = isTrustedExtensionMessage(message, sender, this.chrome) &&
+            (sender.url?.startsWith(this.pageUrl()) || sender.url?.startsWith(`${this.pickerPage()}?surface=`));
         if (!popupSender && !this.overlay?.isOverlayFrame(sender)) return;
         if (message.action === 'previews') return this.previewResponse(sender);
         return this.run(async () => {
             const session = await this.session();
-            if (!this.isCurrentPicker(session, sender)) return;
+            // Chrome has already removed the native POPUP context when a clicked-away
+            // toolbar reports pagehide. That message may only discard its own session.
+            if (message.action === 'closed' && session?.surface === 'toolbar' && this.toolbarSender(session, sender)) {
+                return this.clear();
+            }
+            if (!await this.isCurrentPicker(session, sender)) return;
             switch (message.action) {
+                case 'authorize': return { authorized: true };
                 case 'next': return this.move(session, 1);
                 case 'previous': return this.move(session, -1);
-                case 'cancel': return this.finish(session, session.originId);
+                case 'cancel': return this.finish(session, session.surface === 'toolbar' ? undefined : session.originId);
                 case 'previewSettings': return this.openPreviewSettings(session);
                 case 'inlinePreviewHint':
                     if (session.surface === 'overlay') this.overlay?.setPreviewHint(session.token, message.visible);
@@ -242,7 +329,23 @@ export class TabSwitcher {
         });
     }
 
-    isCurrentPicker(session, sender) {
+    toolbarSender(session, sender) {
+        return !sender.tab && sender.url === this.fullscreenUrl(session) &&
+            sender.origin === `chrome-extension://${this.chrome.runtime.id}` &&
+            (sender.frameId === undefined || sender.frameId === 0) &&
+            (sender.documentLifecycle === undefined || sender.documentLifecycle === 'active');
+    }
+
+    async isCurrentPicker(session, sender) {
+        if (session?.surface === 'toolbar') {
+            return this.toolbarSender(session, sender) && this.fullscreenPickerActive(session, sender.documentId);
+        }
+        if (session?.surface === 'tab') {
+            return sender.frameId === 0 && sender.documentLifecycle === 'active' && sender.tab &&
+                !sender.tab.incognito && sender.tab.id === session.pickerTabId &&
+                sender.tab.windowId === session.originWindowId && sender.url === this.fullscreenUrl(session) &&
+                this.fullscreenPickerActive(session);
+        }
         if (session?.surface === 'overlay') return this.overlay?.authorizes(session, sender);
         return session && sender.tab && (sender.frameId === undefined || sender.frameId === 0) &&
             Boolean(sender.tab.incognito) === session.incognito && sender.url === this.pageUrl(session.token);
@@ -289,7 +392,7 @@ export class TabSwitcher {
 
     async previewResponse(sender) {
         const session = await this.session();
-        if (!this.isCurrentPicker(session, sender)) return;
+        if (!await this.isCurrentPicker(session, sender)) return;
         const previews = await this.previews?.get(session.tabIds);
         return { previews: previews ?? {} };
     }
@@ -301,6 +404,12 @@ export class TabSwitcher {
         return this.save({ ...session, selectedId });
     }
 
+    async closePickerTab(session) {
+        const tab = await this.chrome.tabs.get(session.pickerTabId).catch(() => null);
+        if (tab && !tab.incognito && tab.windowId === session.originWindowId &&
+            (tab.pendingUrl ?? tab.url) === this.fullscreenUrl(session)) await this.chrome.tabs.remove(tab.id);
+    }
+
     async finish(session, tabId) {
         try {
             if (Number.isInteger(tabId)) {
@@ -309,7 +418,8 @@ export class TabSwitcher {
             }
         } finally {
             if (session.surface === 'overlay') await this.overlay?.close(session.token);
-            else {
+            else if (session.surface === 'tab') await this.closePickerTab(session);
+            else if (!session.surface) {
                 const popup = await this.findPopup(session);
                 if (popup) await this.chrome.windows.remove(popup.id);
             }
@@ -325,8 +435,10 @@ export class TabSwitcher {
                 await this.chrome.storage.session.set({ [TAB_FOCUS_TIMES]: times });
             }
             const session = await this.session();
-            if (!session?.tabIds.includes(tabId)) return;
-            if (session.surface === 'overlay' && session.originId === tabId) {
+            if (!session) return;
+            if (session.surface === 'tab' && session.pickerTabId === tabId) return this.clear();
+            if (!session.tabIds.includes(tabId)) return;
+            if (session.surface && session.originId === tabId) {
                 await this.finish(session);
                 return;
             }
@@ -348,10 +460,13 @@ export class TabSwitcher {
             window.tabs?.some(tab => tab.url === url || tab.pendingUrl === url));
     }
 
-    removeWindow() {
+    removeWindow(windowId) {
         return this.run(async () => {
             const session = await this.session();
-            if (session && session.surface !== 'overlay' && !(await this.findPopup(session))) await this.clear();
+            if (!session) return;
+            if (session.surface === 'toolbar' || session.surface === 'tab') {
+                if (session.originWindowId === windowId) await this.clear();
+            } else if (!session.surface && !(await this.findPopup(session))) await this.clear();
         });
     }
 }

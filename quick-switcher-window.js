@@ -1,4 +1,5 @@
 import { startDeveloperTrace } from './developer-diagnostics.js';
+import { hasLiveToolbar, openPickerToolbar } from './picker-toolbar.js';
 import { activateBrowserResult } from './quick-switcher-search.js';
 import { validPopupToken } from './popup-renderer.js';
 import { activeSwitcherSource } from './tab-switcher-tabs.js';
@@ -25,19 +26,6 @@ function rendererUrl(chromeApi, sender) {
         (sender.documentLifecycle !== undefined && sender.documentLifecycle !== 'active') ||
         (sender.frameId !== undefined && sender.frameId !== 0)) return null;
     return new URL(sender.url);
-}
-
-async function hasLiveToolbar(chromeApi, source, url, documentId) {
-    // A toolbar popup can own macOS keyboard focus while its parent window
-    // reports focused:false. Chrome still tracks the last focused normal window.
-    if (!source.focused) {
-        const last = await chromeApi.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-        if (last?.id !== source.id) return false;
-    }
-    const contexts = await chromeApi.runtime.getContexts({ contextTypes: ['POPUP'], documentUrls: [url] });
-    return contexts.some(ctx => ctx.contextType === 'POPUP' && ctx.frameId === 0 && ctx.documentId &&
-        ctx.documentUrl === url && (!documentId || documentId === ctx.documentId) &&
-        (ctx.windowId === -1 || ctx.windowId === source.id));
 }
 
 async function fullscreenBinding(chromeApi, sender, url) {
@@ -188,16 +176,8 @@ async function openFullscreen(chromeApi, source, active, draft, trace) {
     let toolbarOpened = false;
     if (chromeApi.action?.openPopup) {
         await chromeApi.storage.session.set({ [key]: { ...binding, surface: 'toolbar' } });
-        try {
-            await chromeApi.action.setPopup({ tabId: active.id, popup: url });
-            await chromeApi.action.openPopup({ windowId: source.id });
-            toolbarOpened = true;
-            trace?.('toolbar-opened');
-        } catch {
-            // Chrome 118–126 restricts openPopup to policy-installed extensions.
-        } finally {
-            await chromeApi.action.setPopup({ tabId: active.id, popup: '' }).catch(() => {});
-        }
+        toolbarOpened = await openPickerToolbar(chromeApi, active.id, source.id, url);
+        if (toolbarOpened) trace?.('toolbar-opened');
     }
     if (!toolbarOpened) {
         // Chrome prohibits extension tabs in a spanning extension's Incognito window.

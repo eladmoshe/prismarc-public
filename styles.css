@@ -381,19 +381,81 @@ h3 {
     pointer-events: none;
 }
 
-.favorite-tile:is(:hover, :has(:focus-visible)) .favorite-remove {
+.favorite-tile:where(.favorite-pointer-hover:hover) > .favorite-remove {
+    animation: favorite-remove-reveal 0s 600ms forwards;
+}
+
+.favorite-tile:has(:focus-visible) > .favorite-remove,
+.favorite-tile:hover > .favorite-remove:active,
+.favorite-remove.favorite-remove-holding {
     opacity: 1;
     pointer-events: auto;
 }
 
-@media (hover: none) and (pointer: coarse) and (any-hover: none) {
-    .favorite-remove {
+@keyframes favorite-remove-reveal {
+    to {
         opacity: 1;
         pointer-events: auto;
     }
 }
 
-.pinned-favicons:has(> .favorite-reordering-source, .pinned-favicon.dragging) .favorite-remove {
+@property --favorite-remove-progress {
+    syntax: '<angle>';
+    inherits: false;
+    initial-value: 0turn;
+}
+
+.favorite-remove-holding::after {
+    --favorite-remove-progress: 0.125turn;
+    --favorite-remove-track: color-mix(in srgb, currentColor 35%, transparent);
+    content: '';
+    position: absolute;
+    inset: -2px;
+    padding: 2px;
+    border-radius: 50%;
+    pointer-events: none;
+    background: conic-gradient(currentColor var(--favorite-remove-progress), var(--favorite-remove-track) var(--favorite-remove-progress));
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    animation: favorite-remove-fill var(--favorite-remove-hold-duration) linear forwards;
+}
+
+@keyframes favorite-remove-fill {
+    to { --favorite-remove-progress: 1turn; }
+}
+
+.favorite-remove-confirmed::after {
+    --favorite-remove-progress: 1turn;
+    animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .favorite-remove-holding::after {
+        animation: none;
+        background: none;
+        mask: none;
+        border: 2px dotted currentColor;
+    }
+
+    .favorite-remove-confirmed::after { border-style: solid; }
+}
+
+@media (forced-colors: active) {
+    .favorite-remove-holding::after {
+        --favorite-remove-track: GrayText;
+        color: Highlight;
+        forced-color-adjust: none;
+    }
+}
+
+/* Leave a press that started on the tile with the tile through release. */
+.favorite-tile:has(> .pinned-favicon:active) > .favorite-remove {
+    visibility: hidden;
+}
+
+body:is(.tab-pointer-dragging, :has(.dragging, .dragging-switcher)) .favorite-remove,
+.pinned-favicons:has(> .favorite-drop-slot) .favorite-remove {
+    animation: none;
     visibility: hidden;
 }
 

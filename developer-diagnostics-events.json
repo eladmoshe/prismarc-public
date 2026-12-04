@@ -1,6 +1,7 @@
 {
   "recent-tabs": [
     "existing-picker-advanced",
+    "fullscreen-fallback",
     "host-accepted",
     "invoked",
     "key-probe-received",
@@ -17,6 +18,7 @@
     "overlay-started",
     "overlay-visible",
     "page-ineligible",
+    "picker-tab-opened",
     "placement-disabled",
     "platform-unsupported",
     "popup-bounds-retry",
@@ -29,7 +31,9 @@
     "reveal-unconfirmed",
     "scripting-unavailable",
     "site-permission-missing",
-    "source-changed"
+    "source-changed",
+    "toolbar-opened",
+    "toolbar-unavailable"
   ],
   "quick-switcher": [
     "deletion-confirmation-requested",

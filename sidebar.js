@@ -431,6 +431,113 @@ function openFavoriteContextMenu(event, button, spaceId, favoriteId, removeFavor
     if (session.open(menu)) focusFirstItem();
 }
 
+const FAVORITE_REMOVE_HOLD_MS = 450;
+let favoriteRemovePress = null;
+
+const isFavoriteRemoveHoldKey = key => key === 'Enter' || key === ' ';
+
+function cancelFavoriteRemoveHold() {
+    if (!favoriteRemovePress || favoriteRemovePress.timer === null) return;
+    clearTimeout(favoriteRemovePress.timer);
+    favoriteRemovePress.timer = null;
+    favoriteRemovePress.control.classList.remove('favorite-remove-holding');
+}
+
+function finishFavoriteRemovePress() {
+    if (!favoriteRemovePress) return;
+    cancelFavoriteRemoveHold();
+    favoriteRemovePress.listeners.abort();
+    favoriteRemovePress = null;
+}
+
+function suppressFavoriteRemoveClick(pointerId) {
+    // The held tile can disappear before release. Consume this click even if Chrome retargets it.
+    const listeners = new AbortController();
+    const options = { capture: true, signal: listeners.signal };
+    const reset = () => listeners.abort();
+    document.addEventListener('pointerdown', reset, options);
+    window.addEventListener('blur', reset, { signal: listeners.signal });
+    document.addEventListener('click', event => {
+        if (!event.detail || (event.pointerId !== undefined && event.pointerId !== pointerId)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        reset();
+    }, options);
+}
+
+function beginFavoriteRemoveHold(event, control, canRemove, removeFavorite) {
+    if (favoriteRemovePress || !canRemove()) return;
+    const pointerId = event.type === 'pointerdown' ? event.pointerId : null;
+    const key = pointerId === null ? event.key : null;
+    const listeners = new AbortController();
+    const options = { capture: true, signal: listeners.signal };
+    const timer = setTimeout(async () => {
+        if (!canRemove()) {
+            cancelFavoriteRemoveHold();
+            return;
+        }
+        favoriteRemovePress.timer = null;
+        control.classList.add('favorite-remove-confirmed');
+        try {
+            await removeFavorite();
+        } finally {
+            control.classList.remove('favorite-remove-holding', 'favorite-remove-confirmed');
+        }
+    }, FAVORITE_REMOVE_HOLD_MS);
+    favoriteRemovePress = { control, listeners, timer };
+    control.classList.add('favorite-remove-holding');
+    control.addEventListener('blur', cancelFavoriteRemoveHold, options);
+    window.addEventListener('blur', finishFavoriteRemovePress, { signal: listeners.signal });
+    window.addEventListener('pagehide', finishFavoriteRemovePress, { signal: listeners.signal });
+    document.addEventListener('contextmenu', cancelFavoriteRemoveHold, options);
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') cancelFavoriteRemoveHold();
+        if (pointerId !== null && favoriteRemovePress.timer === null && isFavoriteRemoveHoldKey(event.key)) {
+            finishFavoriteRemovePress();
+            suppressFavoriteRemoveClick(pointerId);
+            return;
+        }
+        if (event.key !== key) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }, options);
+
+    if (pointerId === null) {
+        document.addEventListener('keyup', event => {
+            if (event.key !== key) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            finishFavoriteRemovePress();
+        }, options);
+        return;
+    }
+
+    control.addEventListener('pointerleave', event => {
+        if (event.pointerId === pointerId) cancelFavoriteRemoveHold();
+    }, options);
+    document.addEventListener('pointermove', event => {
+        if (event.pointerId !== pointerId) return;
+        if (!(event.buttons & 1)) {
+            finishFavoriteRemovePress();
+            return;
+        }
+        if (favoriteRemovePress.timer === null) return;
+        const hit = document.elementFromPoint(event.clientX, event.clientY);
+        if (!control.contains(hit)) cancelFavoriteRemoveHold();
+    }, options);
+    document.addEventListener('pointerup', event => {
+        if (event.pointerId !== pointerId || event.button !== 0) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        finishFavoriteRemovePress();
+        suppressFavoriteRemoveClick(pointerId);
+    }, options);
+    document.addEventListener('pointerdown', finishFavoriteRemovePress, options);
+    document.addEventListener('pointercancel', event => {
+        if (event.pointerId === pointerId) finishFavoriteRemovePress();
+    }, options);
+}
+
 function createFavoriteTile(spaceId, favoriteId) {
     const tile = document.createElement('div');
     tile.className = 'favorite-tile';
@@ -459,11 +566,38 @@ function createFavoriteTile(spaceId, favoriteId) {
     remove.type = 'button';
     remove.className = 'favorite-remove';
     remove.textContent = '×';
-    remove.title = 'Remove from Favorites';
+    remove.title = 'Hold to remove from Favorites';
+    remove.setAttribute('aria-describedby', 'favoriteRemoveInstructions');
+    remove.style.setProperty('--favorite-remove-hold-duration', `${FAVORITE_REMOVE_HOLD_MS}ms`);
+    const openMenu = event => openFavoriteContextMenu(event, button, spaceId, favoriteId, removeFavorite);
+    const canHold = () => !removing && !isDraggingTab && !draggedSpaceSwitcherButton && favoriteTileIsCurrent(button, spaceId);
     remove.addEventListener('click', event => {
+        event.preventDefault();
         event.stopPropagation();
-        removeFavorite();
+        // Assistive technology can invoke the menu without emulating a sustained key press.
+        if (event.detail === 0) openMenu(event);
     });
+    remove.addEventListener('contextmenu', openMenu);
+    remove.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        event.preventDefault();
+        remove.focus({ preventScroll: true });
+        beginFavoriteRemoveHold(event, remove, canHold, removeFavorite);
+    });
+    remove.addEventListener('keydown', event => {
+        if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+            openMenu(event);
+            return;
+        }
+        if (!isFavoriteRemoveHoldKey(event.key)) return;
+        event.preventDefault();
+        if (!event.repeat) beginFavoriteRemoveHold(event, remove, canHold, removeFavorite);
+    });
+    // A touch tap can leave :hover set without a hovering pointer.
+    tile.addEventListener('pointerenter', event => {
+        tile.classList.toggle('favorite-pointer-hover', event.pointerType !== 'touch');
+    });
+    tile.addEventListener('pointerleave', () => tile.classList.remove('favorite-pointer-hover'));
 
     button.addEventListener('click', () => {
         if (favoriteTileIsCurrent(button, spaceId)) runFavoriteAction('open', spaceId, { favoriteId });
@@ -471,10 +605,10 @@ function createFavoriteTile(spaceId, favoriteId) {
     button.addEventListener('dblclick', () => {
         if (favoriteTileIsCurrent(button, spaceId) && button.dataset.tabId) runFavoriteAction('reset', spaceId, { favoriteId });
     });
-    button.addEventListener('contextmenu', event => openFavoriteContextMenu(event, button, spaceId, favoriteId, removeFavorite));
+    button.addEventListener('contextmenu', openMenu);
     button.addEventListener('keydown', event => {
         if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
-            openFavoriteContextMenu(event, button, spaceId, favoriteId, removeFavorite);
+            openMenu(event);
         }
     });
     button.addEventListener('mousedown', event => {
@@ -550,6 +684,7 @@ async function setupFavoriteHintDismissal() {
 }
 
 function showFavoriteLoadError(spaceId) {
+    cancelFavoriteRemoveHold();
     const reloadFocus = pinnedFavicons.contains(document.activeElement);
     clearFavoriteDropIndicators();
     pinnedFavicons.querySelectorAll('.favorite-tile').forEach(tile => tile.remove());
@@ -586,6 +721,7 @@ async function updatePinnedFavicons() {
     const spaceId = visibleFavoritesSpaceId();
     if (!spaceId || !currentWindow) return;
     if (pinnedFavicons.dataset.favoriteSpaceId !== spaceId) {
+        cancelFavoriteRemoveHold();
         clearFavoriteDropIndicators();
         pinnedFavicons.inert = true;
         pinnedFavicons.style.visibility = 'hidden';
@@ -615,6 +751,7 @@ async function updatePinnedFavicons() {
         [`${button.dataset.favoriteSpaceId}/${button.dataset.favoriteId}`, button.closest('.favorite-tile')]));
     const nextKeys = pinnedTabs.map(tab => `${spaceId}/${tab.favoriteId}`);
     if (existing.size !== nextKeys.length || [...existing.keys()].some((key, index) => key !== nextKeys[index])) {
+        cancelFavoriteRemoveHold();
         clearFavoriteDropIndicators();
     }
     let previous;

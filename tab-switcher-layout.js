@@ -33,6 +33,14 @@ export function recentTabsLayout(count, viewportWidth, viewportHeight) {
         height: columns * rowHeight + listSpace, rowHeight };
 }
 
+export function recentTabsToolbarSize(count, screen) {
+    // Chrome sizes action popups from the document, up to 800 by 600 CSS pixels.
+    const maxWidth = Math.min(800, screen.availWidth);
+    const maxHeight = Math.min(600, screen.availHeight);
+    const layout = recentTabsLayout(count, maxWidth, maxHeight);
+    return { width: Math.min(maxWidth, layout.width + MARGIN), height: Math.min(maxHeight, layout.height) };
+}
+
 export function recentTabsPopupSize(count, source) {
     // The popup's outer bounds include browser chrome. The renderer adapts to
     // the actual content area after Chrome applies the platform's insets.
