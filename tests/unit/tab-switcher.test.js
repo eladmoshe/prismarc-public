@@ -258,6 +258,21 @@ for (const [description, invalidate] of [
     });
 }
 
+test('an observed source release selects the highlighted tab after an unsuccessful inline reveal', async () => {
+    const f = fixture();
+    f.windows[0].focused = true;
+    f.lookup(1).active = true;
+    const overlay = {
+        isOnTab: () => false,
+        open: async (_source, _token, _pressedAt, prepare) => { await prepare(); return 'released'; },
+        close: async () => {},
+    };
+    await new TabSwitcher(f.chrome, undefined, overlay).invoke({ ...f.lookup(1) });
+    assert.deepEqual(f.updates, [2]);
+    assert.equal(f.picker(), undefined);
+    assert.equal(f.state(), undefined);
+});
+
 test('Recent Tabs uses the native window when the active source cannot present an overlay', async () => {
     const f = fixture();
     f.windows[0].focused = true;

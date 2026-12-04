@@ -1,6 +1,7 @@
 {
   "recent-tabs": [
     "existing-picker-advanced",
+    "focus-handoff",
     "fullscreen-fallback",
     "host-accepted",
     "invoked",
@@ -8,6 +9,7 @@
     "key-probe-unanswered",
     "key-probe-unreachable",
     "listener-reattach",
+    "modifier-released",
     "mount-rejected",
     "navigation-pending",
     "no-other-tabs",
@@ -25,6 +27,7 @@
     "popup-failed",
     "popup-opened",
     "popup-requested",
+    "released-before-fallback",
     "renderer-accepted",
     "renderer-ready-timeout",
     "reveal-timeout",

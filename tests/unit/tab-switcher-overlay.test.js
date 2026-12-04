@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { registerInlineSwitcher } from '../../tab-switcher-inline-registration.js';
 import { TabSwitcherOverlay } from '../../tab-switcher-overlay.js';
 import { INLINE_ACCESS, INLINE_SWITCHER, setInlineSwitcher } from '../../tab-switcher-inline-settings.js';
 import { setPreviewPreferences } from '../../tab-switcher-preview-settings.js';
@@ -85,6 +86,51 @@ test('developer diagnostics report the blocking placement check without recordin
     assert.deepEqual(events, ['page-ineligible', 'placement-disabled', 'site-permission-missing']);
 });
 
+test('only a regular inherited child of the same web origin may claim the key input', async () => {
+    const f = fixture();
+    const opened = f.overlay.open(f.source, 'same-origin-child', Date.now());
+    const nonce = await f.probe;
+    const child = { ...f.tabOnly('child'), frameId: 5, url: 'about:srcdoc' };
+    const probe = bridge(nonce, 'probe');
+    for (const invalid of [{ frameId: 0 }, { origin: 'null' }, { origin: 'https://unrelated.test' },
+        { url: 'data:text/plain,document' }, { url: 'blob:https://other.test/test' }, { url: 'blob:null/test' },
+        { documentLifecycle: 'cached' }]) {
+        assert.equal(await f.overlay.receive(probe, { ...child, ...invalid }), undefined);
+    }
+    assert.deepEqual(await f.overlay.receive(probe, child), {});
+    assert.equal((await f.overlay.receive(bridge(nonce, 'host'), child)).success, false);
+    await f.overlay.close('same-origin-child');
+    assert.equal(await opened, false);
+});
+
+test('a trusted keyboard document can hand release observation to a newly focused frame', async () => {
+    const f = fixture();
+    const events = [];
+    const opened = f.overlay.open(f.source, 'changing-focus', Date.now(), undefined, event => events.push(event));
+    const nonce = await f.probe;
+    const host = f.tabOnly('host');
+    const child = { ...f.tabOnly('child'), frameId: 3, url: 'about:blank' };
+    const send = (action, sender) => f.overlay.receive(bridge(nonce, action), sender);
+    await send('probe', host);
+    await send('host', host);
+    await send('renderer', f.renderer);
+    await send('interactive', f.renderer);
+    assert.equal(await opened, true);
+    assert.equal(await send('release-after-focus', child), undefined);
+    assert.equal(await send('key-blurred', child), undefined);
+    assert.deepEqual(await send('key-blurred', host), {});
+    assert.equal(f.sends.at(-1), 'follow-release');
+    assert.equal(await send('next', child), undefined);
+    assert.equal(await send('commit', child), undefined);
+    assert.deepEqual(await send('release-after-focus', child), {});
+    assert.equal(await send('release-after-focus', child), undefined);
+    await send('release', host);
+    assert.deepEqual(events.slice(-2), ['focus-handoff', 'modifier-released']);
+    assert.deepEqual(f.steps, [['changing-focus', 'commit']]);
+    await f.overlay.close('changing-focus');
+    assert.ok(f.sends.includes('forget-release'));
+});
+
 test('an early release is committed only after the same source prepares a renderer', async () => {
     const f = fixture();
     const opened = f.overlay.open(f.source, 'same-session', Date.now());
@@ -113,6 +159,19 @@ test('Recent Tabs still opens after the former startup deadline and preserves th
     assert.equal(await opened, true);
     assert.deepEqual(f.steps, [['slow-picker', 'commit']]);
     await f.overlay.close('slow-picker');
+});
+
+test('a rejected reveal returns the observed Option-up for the still-active tab controller', async () => {
+    const f = fixture();
+    const opened = f.overlay.open(f.source, 'released', Date.now());
+    const nonce = await f.probe;
+    f.api.tabs.sendMessage = async (_id, message) => message.action !== 'show';
+    await f.overlay.receive(bridge(nonce, 'released-probe'), f.tabOnly('host'));
+    await f.overlay.receive(bridge(nonce, 'host'), f.tabOnly('host'));
+    await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer);
+    await f.overlay.receive(bridge(nonce, 'interactive'), f.renderer);
+    assert.equal(await opened, 'released');
+    assert.equal(f.overlay.current, null);
 });
 
 test('a slow session save gives the inline frame its full readiness window', async t => {
@@ -303,11 +362,14 @@ test('a Chrome host grant is preserved for each explicitly enabled feature', asy
     assert.deepEqual(removals, [{ permissions: ['scripting'] }, { origins: ['<all_urls>'] }]);
 });
 
-function preloadedFrame() {
+function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = false } = {}) {
     const keys = new Map();
     const messages = [];
     const window = { addEventListener(type, listener) { keys.set(type, listener); } };
-    window.top = window;
+    window.top = topUrl ? { get location() {
+        if (denied) throw new Error('Opaque frame');
+        return new URL(topUrl);
+    } } : window;
     let receive;
     const timeOrigin = 100_000;
     let now = timeOrigin + 50;
@@ -322,8 +384,8 @@ function preloadedFrame() {
         storage: { onChanged: { addListener() {} } },
     };
     const script = readFileSync(new URL('../../public/tab-switcher-inline.js', import.meta.url), 'utf8');
-    runInNewContext(script, { window, chrome, navigator: { platform: 'MacIntel' },
-        document: { hasFocus: () => focused }, Date: { now: () => now },
+    runInNewContext(script, { window, chrome, location: new URL(href), navigator: { platform: 'MacIntel' },
+        document: { addEventListener() {}, hasFocus: () => focused }, Date: { now: () => now },
         performance: { timeOrigin, now: () => now - timeOrigin } });
     const option = (type, extra) => keys.get(type)({
         key: 'Alt', altKey: type === 'keydown', isTrusted: true, timeStamp: now - timeOrigin, ...extra,
@@ -334,10 +396,40 @@ function preloadedFrame() {
         return accepted;
     };
     return {
-        messages, keys, option, probe, now: () => now, advance: ms => { now += ms; },
+        messages, keys, option, probe,
+        follow: pressedAt => receive({ ...bridge('focus-transfer', 'follow-release'), pressedAt }, { id: chrome.runtime.id }, () => {}),
+        now: () => now, advance: ms => { now += ms; },
         blur: () => { focused = false; keys.get('blur')(); },
     };
 }
+
+test('origin fallback installs no listeners in top-level, opaque, unrelated or non-web contexts', () => {
+    const topUrl = 'https://source.test/page';
+    for (const config of [{ href: 'about:blank' }, { href: 'data:text/plain,test', topUrl }, { href: 'blob:null/test', topUrl },
+        { href: 'blob:https://other.test/test', topUrl }, { href: 'blob:https://source.test/test' },
+        { href: 'about:srcdoc', topUrl, denied: true }, { href: 'about:blank', topUrl: 'chrome://settings/' },
+        { href: 'about:srcdoc', topUrl: 'https://chromewebstore.google.com/' }]) {
+        assert.equal(preloadedFrame(config).keys.size, 0);
+    }
+    for (const href of ['about:srcdoc', 'blob:https://source.test/test']) {
+        const child = preloadedFrame({ href, topUrl });
+        child.option('keydown');
+        assert.equal(child.probe(), true);
+    }
+});
+
+test('release in the newly focused document is observed on either side of the worker handoff', () => {
+    for (const late of [false, true]) {
+        const frame = preloadedFrame();
+        const pressedAt = frame.now();
+        frame.advance(15);
+        frame.option('keyup', { isTrusted: false });
+        if (!late) frame.follow(pressedAt);
+        frame.option('keyup');
+        if (late) frame.follow(pressedAt);
+        assert.deepEqual(frame.messages, ['release-after-focus']);
+    }
+});
 
 test('the preloaded listener can associate an early Option release with a cold worker callback only once', () => {
     const frame = preloadedFrame();
@@ -360,6 +452,29 @@ test('an Option press processed on a busy page can precede the worker command', 
     frame.option('keyup', { timeStamp: 70 });
     assert.equal(frame.probe(undefined, pressedAt), true);
     assert.deepEqual(frame.messages, ['released-probe']);
+});
+
+test('replayed Option-down events cannot overwrite a later trusted release before the worker probe', () => {
+    const frame = preloadedFrame();
+    const pressedAt = frame.now();
+    frame.option('keydown', { timeStamp: 49.9 });
+    frame.advance(20);
+    frame.option('keyup', { timeStamp: 69.3 });
+    frame.advance(4);
+    for (const timeStamp of [0, 0, 49.9, 69.2, 69.3]) frame.option('keydown', { timeStamp, repeat: false });
+    assert.equal(frame.probe(undefined, pressedAt), true);
+    assert.deepEqual(frame.messages, ['released-probe']);
+});
+
+test('a stale Option-down cannot backdate a held physical press', () => {
+    const frame = preloadedFrame();
+    const earlierCommand = frame.now();
+    frame.advance(12);
+    frame.option('keydown');
+    frame.option('keydown', { timeStamp: 0, repeat: false });
+    assert.equal(frame.probe(undefined, earlierCommand), undefined);
+    assert.equal(frame.probe(), true);
+    assert.deepEqual(frame.messages, ['probe']);
 });
 
 test('an Option release fresh at command time survives a delayed probe', () => {
@@ -389,7 +504,7 @@ test('expired, interrupted, blurred, or ambiguous source Options cannot stand in
         frame => frame.advance(1100),
         frame => frame.keys.get('keydown')({ key: 'j', altKey: false, isTrusted: true }),
         frame => frame.keys.get('pointerdown')({ isTrusted: true }),
-        frame => frame.option('keydown'),
+        frame => { frame.advance(1); frame.option('keydown'); frame.option('keyup'); },
         frame => frame.blur(),
     ]) {
         const frame = preloadedFrame();
@@ -398,6 +513,18 @@ test('expired, interrupted, blurred, or ambiguous source Options cannot stand in
         interrupt(frame);
         assert.equal(frame.probe(), undefined);
     }
+});
+
+test('a fresh held Option after a bare modifier tap can own the current shortcut', () => {
+    const frame = preloadedFrame();
+    frame.option('keydown');
+    frame.option('keyup');
+    frame.advance(120);
+    frame.option('keydown');
+    assert.equal(frame.probe(undefined, frame.now() - 1), undefined);
+    assert.equal(frame.probe(), true);
+    frame.option('keyup');
+    assert.deepEqual(frame.messages, ['probe', 'release']);
 });
 
 test('a non-Option Chrome shortcut falls back even after a recent Option event', async () => {
@@ -455,4 +582,34 @@ test('the native grant is revalidated before enabling the overlay locally', asyn
     };
     assert.equal(await setInlineSwitcher(api, true, undefined, { request: (_name, act) => act() }), false);
     assert.deepEqual(calls, [{ permissions: ['scripting'] }]);
+});
+
+test('macOS upgrades the existing registration and older Chrome keeps the ordinary registration', async () => {
+    for (const existing of [false, true]) {
+        for (const supported of [false, true]) {
+            const calls = [];
+            const listener = { addListener() {} };
+            async function record(action, [script]) {
+                calls.push([action, Boolean(script.matchOriginAsFallback)]);
+                if (!supported && script.matchOriginAsFallback) throw new Error('Unexpected property: matchOriginAsFallback');
+            }
+            const api = {
+                tabs: { async query() { return []; } },
+                storage: { onChanged: listener, local: { async get() { return { [INLINE_SWITCHER]: true }; } } },
+                permissions: { onAdded: listener, onRemoved: listener, async contains() { return true; } },
+                runtime: { async getPlatformInfo() { return { os: 'mac' }; } },
+                scripting: {
+                    async getRegisteredContentScripts() { return existing ? [{ id: 'tab-switcher-inline' }] : []; },
+                    async registerContentScripts(scripts) { return record('register', scripts); },
+                    async updateContentScripts(scripts) { return record('update', scripts); },
+                },
+            };
+            registerInlineSwitcher(api, () => {});
+            await new Promise(resolve => setImmediate(resolve));
+            const action = existing ? 'update' : 'register';
+            const expected = [[action, true]];
+            if (!existing && !supported) expected.push(['register', false]);
+            assert.deepEqual(calls, expected);
+        }
+    }
 });

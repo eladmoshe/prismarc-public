@@ -210,14 +210,19 @@ export class TabSwitcher {
                 await this.save({ ...session, surface: 'overlay' });
                 prepared = true;
             };
-            if (await this.overlay.open(source, session.token, pressedAt, prepare, trace).catch(() => {
+            const opened = await this.overlay.open(source, session.token, pressedAt, prepare, trace).catch(() => {
                 trace?.('overlay-error');
                 return false;
-            })) return;
+            });
+            if (opened === true) return;
             if (!await activeSwitcherSource(this.chrome, source)) {
                 trace?.('source-changed');
                 if (prepared) await this.clear();
                 return;
+            }
+            if (opened === 'released') {
+                trace?.('released-before-fallback');
+                return this.finish({ ...session, surface: 'overlay' }, session.selectedId);
             }
         }
         const window = await this.chrome.windows.get(session.originWindowId).catch(() => null);

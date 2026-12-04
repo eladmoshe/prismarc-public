@@ -31,9 +31,10 @@ export class TabSwitcherOverlay {
     register() {
         registerInlineSwitcher(this.chrome, () => this.reset());
         this.chrome.runtime.onConnect.addListener(port => {
-            if (port.name !== 'recent-tabs-inline-lifetime') return;
+            const keyPort = port.name === 'recent-tabs-inline-keys';
+            if (!keyPort && port.name !== 'recent-tabs-inline-lifetime') return;
             const attempt = this.current;
-            if (!attempt || !this.matchesSource(attempt, port.sender) || port.sender.documentId !== attempt.host) {
+            if (!attempt || !this.matchesSource(attempt, port.sender) || port.sender.documentId !== (keyPort ? attempt.keyDocument : attempt.host)) {
                 port.disconnect();
                 return;
             }
@@ -41,7 +42,7 @@ export class TabSwitcherOverlay {
                 if (this.current !== attempt || nonce !== attempt.nonce) port.disconnect();
             });
             port.onDisconnect.addListener(() => {
-                if (this.current === attempt) this.reset();
+                if (this.current === attempt) this.reset(keyPort);
             });
         });
     }
@@ -90,6 +91,14 @@ export class TabSwitcherOverlay {
         return this.openFrame(source, crypto.randomUUID(), SEARCH_PAGE, undefined, undefined, trace);
     }
 
+    // A failed Recent Tabs reveal can still have seen a genuine source release.
+    // Return that outcome to the tab controller before it opens another surface.
+    unfinished(attempt) {
+        if (attempt.interrupted) return true;
+        if (attempt.page === FRAME_PAGE && attempt.released) return 'released';
+        return false;
+    }
+
     async openFrame(source, token, page, pressedAt, prepare, trace) {
         if (this.current) return unavailable(trace, 'overlay-busy');
         trace?.('overlay-started');
@@ -104,7 +113,7 @@ export class TabSwitcherOverlay {
             await prepare?.();
             if (this.current !== attempt) {
                 trace?.('overlay-interrupted');
-                return attempt.interrupted === true;
+                return this.unfinished(attempt);
             }
             timer = setTimeout(() => settle('renderer-ready-timeout'), PICKER_READY_MS);
             if (page === SEARCH_PAGE) this.mount(attempt);
@@ -114,7 +123,7 @@ export class TabSwitcherOverlay {
             const readyResult = await ready;
             if (readyResult !== true || this.current !== attempt) {
                 trace?.(typeof readyResult === 'string' ? readyResult : 'overlay-interrupted');
-                return attempt.interrupted === true;
+                return this.unfinished(attempt);
             }
             clearTimeout(timer);
             if (attempt.keyDocument) this.send(attempt, 'armed', { documentId: attempt.keyDocument }).catch(() => {});
@@ -128,7 +137,7 @@ export class TabSwitcherOverlay {
                 const focusResult = await focused;
                 if (focusResult !== true || this.current !== attempt) {
                     trace?.(typeof focusResult === 'string' ? focusResult : 'overlay-interrupted');
-                    return attempt.interrupted === true;
+                    return this.unfinished(attempt);
                 }
             }
             attempt.showing = true;
@@ -150,7 +159,7 @@ export class TabSwitcherOverlay {
             if (!attempt.visible) await this.close(token);
         }
         // The host can disappear after revealing the frame but before replying.
-        return attempt.interrupted === true;
+        return this.unfinished(attempt);
     }
 
     async mount(attempt) {
@@ -193,6 +202,7 @@ export class TabSwitcherOverlay {
         attempt.settle(false);
         attempt.focus?.(false);
         attempt.stopShowing?.(false);
+        if (attempt.followingFocus) this.send(attempt, 'forget-release').catch(() => {});
         // A nested input frame must not acknowledge removal of the top frame.
         const documents = new Set([attempt.host, attempt.keyDocument].filter(Boolean));
         const close = documentId => this.send(attempt, 'close', { documentId });
@@ -204,11 +214,11 @@ export class TabSwitcherOverlay {
         });
     }
 
-    reset() {
+    reset(cancelGesture = false) {
         const attempt = this.current;
         if (attempt) {
             this.close(attempt.token);
-            if (attempt.visible || attempt.showing) {
+            if (cancelGesture || attempt.visible || attempt.showing) {
                 attempt.interrupted = true;
                 if (attempt.page === FRAME_PAGE) this.lost(attempt.token);
             }
@@ -261,6 +271,13 @@ export class TabSwitcherOverlay {
             sender.documentLifecycle === 'active' && typeof sender.documentId === 'string';
     }
 
+    recordRelease(attempt) {
+        if (attempt.released) return;
+        attempt.released = true;
+        attempt.trace?.('modifier-released');
+        if (attempt.visible) this.input(attempt.token, 'commit');
+    }
+
     receive(message, sender) {
         const attempt = this.current;
         if (!attempt || message?.type !== INLINE_MESSAGE || message.nonce !== attempt.nonce ||
@@ -290,18 +307,42 @@ export class TabSwitcherOverlay {
                 });
             }
         }
-        if (!inlinePage(sender.url)) return;
+        if (!inlinePage(sender.url)) {
+            // Only keyboard messages may come from inherited child documents.
+            // Chrome supplies the origin, active tab and document identity.
+            if (attempt.page !== FRAME_PAGE || !(sender.frameId > 0) || sender.origin !== new URL(attempt.source.url).origin) return;
+            const inherited = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(sender.url);
+            const sameOriginBlob = sender.url?.startsWith(`blob:${sender.origin}/`);
+            if (!inherited && !sameOriginBlob) return;
+        }
         switch (message.action) {
             case 'probe':
             case 'released-probe':
                 if (attempt.keyDocument) return;
                 attempt.trace?.('key-probe-received');
                 attempt.keyDocument = sender.documentId;
-                attempt.released = message.action === 'released-probe';
+                if (message.action === 'released-probe') this.recordRelease(attempt);
                 this.mount(attempt);
                 return Promise.resolve({});
             case 'host': return this.acceptHost(attempt, sender);
+            case 'key-lost':
+                if (sender.documentId === attempt.keyDocument) this.reset(true);
+                return Promise.resolve({});
+            case 'key-blurred':
+                if (attempt.page !== FRAME_PAGE || !attempt.keyDocument ||
+                    (sender.documentId !== attempt.keyDocument && !attempt.followingFocus)) return;
+                if (!attempt.followingFocus) attempt.trace?.('focus-handoff');
+                attempt.followingFocus = true;
+                this.send(attempt, 'follow-release').catch(() => {});
+                return Promise.resolve({});
+            case 'release-after-focus':
+                if (!attempt.followingFocus || attempt.released) return;
+                this.recordRelease(attempt);
+                return Promise.resolve({});
             case 'release':
+                if (sender.documentId !== attempt.keyDocument) return;
+                this.recordRelease(attempt);
+                return Promise.resolve({});
             case 'next':
             case 'previous':
             case 'commit':
@@ -309,8 +350,7 @@ export class TabSwitcherOverlay {
             case 'previewSettings':
             case 'dismissPreviewHint':
                 if (sender.documentId !== attempt.keyDocument) return;
-                if (message.action === 'release') attempt.released = true;
-                if (attempt.visible) this.input(attempt.token, message.action === 'release' ? 'commit' : message.action);
+                if (attempt.visible) this.input(attempt.token, message.action);
                 return Promise.resolve({});
             case 'lost':
                 if (sender.documentId === attempt.host && !attempt.activating) this.reset();

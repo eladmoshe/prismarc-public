@@ -36,14 +36,27 @@ export function registerInlineSwitcher(chromeApi, permissionChanged) {
             if (registrations.length) await chromeApi.scripting.unregisterContentScripts({ ids: [INLINE_SCRIPT] });
             return;
         }
-        if (!registrations.length) {
-            await chromeApi.scripting.registerContentScripts([{
-                id: INLINE_SCRIPT, js: [INLINE_SCRIPT_FILE], matches: WEB_MATCHES, allFrames: platform.os === 'mac',
-                excludeMatches: ['https://chrome.google.com/*', 'https://chromewebstore.google.com/*'],
-                runAt: 'document_start', persistAcrossSessions: false,
-            }]);
+        const mac = platform.os === 'mac';
+        const script = {
+            id: INLINE_SCRIPT, js: [INLINE_SCRIPT_FILE], matches: WEB_MATCHES, allFrames: mac,
+            excludeMatches: ['https://chrome.google.com/*', 'https://chromewebstore.google.com/*'],
+            runAt: 'document_start', persistAcrossSessions: false,
+        };
+        const upgrade = mac && registrations.length > 0 && !registrations[0].matchOriginAsFallback;
+        let upgraded = false;
+        if (!registrations.length || upgrade) {
+            try {
+                if (upgrade) {
+                    await chromeApi.scripting.updateContentScripts([{ id: INLINE_SCRIPT, matchOriginAsFallback: true }]);
+                    upgraded = true;
+                } else await chromeApi.scripting.registerContentScripts([mac ? { ...script, matchOriginAsFallback: true } : script]);
+            } catch (error) {
+                // Chrome 116–118 supports the ordinary HTTP(S) registration.
+                if (!String(error.message).includes('matchOriginAsFallback')) throw error;
+                if (!registrations.length) await chromeApi.scripting.registerContentScripts([script]);
+            }
         }
-        if (!registrations.length || rearm) {
+        if (!registrations.length || upgraded || rearm) {
             await Promise.allSettled((await tabs()).map(async tab => {
                 if (platform.os !== 'mac') return attachInlineListener(chromeApi, tab.id);
                 try { await attachInlineListener(chromeApi, tab.id, true); } catch { await attachInlineListener(chromeApi, tab.id); }
