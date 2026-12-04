@@ -1,6 +1,6 @@
 # PrismArc privacy policy
 
-Effective November 27, 2026.
+Effective December 4, 2026.
 
 PrismArc organizes your tabs and bookmarks in Chrome. The extension runs on your device. Its maintainer does not receive your browsing history, page images, calendar events, or usage analytics.
 
@@ -17,3 +17,5 @@ Air Traffic stores your URL patterns and destination Spaces on this device. It c
 **Google Calendar.** If you choose to connect a Google account, Google handles sign-in and consent. PrismArc receives a short-lived access token that it keeps in browser-session storage. It requests today's primary calendar events from Google, uses your response status to omit declined events, and displays titles and times. Event data stays in extension memory. Disconnect clears local access and asks Google to revoke the available token. You can also remove the app from your [Google Account connections](https://myaccount.google.com/connections).
 
 **Retention and control.** The clipboard shortcut writes the selected tab's URL to your system clipboard on request. Profile-local extension data lasts until you remove it or uninstall the extension. Native bookmarks, Chrome history, and the system clipboard have their own controls. Debug logging is optional and can show browsing details locally when enabled.
+
+**Unpacked developer diagnostics on macOS.** When a developer installs the local helper and rebuilds PrismArc, Chrome can send switcher events to that helper. It writes the time, a random per-invocation identifier, the switcher name and fixed routing events to owner-only files on the device. It skips Incognito tabs. These files contain no page addresses, titles, search text, images or account details. The current file and one previous file hold up to 512 KiB each. You can delete them in `~/Library/Logs/PrismArc/`.

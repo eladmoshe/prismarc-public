@@ -1,3 +1,4 @@
+import { startDeveloperTrace } from './developer-diagnostics.js';
 import { activateBrowserResult } from './quick-switcher-search.js';
 import { validPopupToken } from './popup-renderer.js';
 import { activeSwitcherSource } from './tab-switcher-tabs.js';
@@ -131,7 +132,8 @@ async function findPopup(chromeApi, source) {
     return popups.find(window => Boolean(window.incognito) === Boolean(source.incognito) && findPickerTab(chromeApi, window));
 }
 
-async function openNative(chromeApi, source, existing, draft) {
+async function openNative(chromeApi, source, existing, draft, trace) {
+    trace?.('popup-requested');
     if (!source.incognito) deletionPrompt = undefined;
     const nonce = crypto.randomUUID();
     const url = popupUrl(chromeApi, source.id, nonce);
@@ -157,21 +159,27 @@ async function openNative(chromeApi, source, existing, draft) {
     } catch (error) {
         // A disconnected display or a virtual test screen can invalidate the bounds.
         if (!/bounds.*visible screen space/i.test(error.message)) throw error;
+        trace?.('popup-bounds-retry');
         opened = await open({ width, height, focused: true });
     }
     const popupId = existing?.id ?? opened?.id;
-    if (!Number.isInteger(popupId)) return false;
+    if (!Number.isInteger(popupId)) {
+        trace?.('popup-failed');
+        return false;
+    }
     try {
         await chromeApi.storage.session.set({ [popupKey(source.incognito)]: { windowId: source.id, nonce, popupId } });
     } catch (error) {
         await chromeApi.windows.remove(popupId).catch(() => {});
         throw error;
     }
+    trace?.(existing ? 'popup-reused' : 'popup-opened');
     if (draft) deletionPrompt = { nonce, draft, popupId };
     return true;
 }
 
-async function openFullscreen(chromeApi, source, active, draft) {
+async function openFullscreen(chromeApi, source, active, draft, trace) {
+    trace?.('fullscreen-fallback');
     if (!active || !source.focused) return false;
     const key = fullscreenKey(source.id);
     const nonce = crypto.randomUUID();
@@ -184,6 +192,7 @@ async function openFullscreen(chromeApi, source, active, draft) {
             await chromeApi.action.setPopup({ tabId: active.id, popup: url });
             await chromeApi.action.openPopup({ windowId: source.id });
             toolbarOpened = true;
+            trace?.('toolbar-opened');
         } catch {
             // Chrome 118–126 restricts openPopup to policy-installed extensions.
         } finally {
@@ -192,7 +201,11 @@ async function openFullscreen(chromeApi, source, active, draft) {
     }
     if (!toolbarOpened) {
         // Chrome prohibits extension tabs in a spanning extension's Incognito window.
-        if (source.incognito || !await activeSwitcherSource(chromeApi, active)) return false;
+        trace?.('toolbar-unavailable');
+        if (source.incognito || !await activeSwitcherSource(chromeApi, active)) {
+            trace?.('source-changed');
+            return false;
+        }
         const tab = await chromeApi.tabs.create({ windowId: source.id, openerTabId: active.id, active: true, url });
         try {
             await chromeApi.storage.session.set({ [key]: { ...binding, surface: 'tab', tabId: tab.id } });
@@ -200,6 +213,7 @@ async function openFullscreen(chromeApi, source, active, draft) {
             await chromeApi.tabs.remove(tab.id).catch(() => {});
             throw error;
         }
+        trace?.('picker-tab-opened');
     }
     if (draft) deletionPrompt = { nonce, draft, popupId: source.id };
     return true;
@@ -212,8 +226,10 @@ export function confirmQuickSwitcherDeletion(chromeApi, tab, draft, verify) {
         const existing = await findPopup(chromeApi, source);
         if (!await verify()) return false;
         const deletion = { ...draft, source: { id: tab.id, url: tab.url } };
-        if (source.state === 'fullscreen') return openFullscreen(chromeApi, source, tab, deletion);
-        return openNative(chromeApi, source, existing, deletion);
+        const trace = startDeveloperTrace('quick-switcher', tab);
+        trace?.('deletion-confirmation-requested');
+        if (source.state === 'fullscreen') return openFullscreen(chromeApi, source, tab, deletion, trace);
+        return openNative(chromeApi, source, existing, deletion, trace);
     });
 }
 
@@ -224,10 +240,14 @@ export function toggleQuickSwitcher(chromeApi = globalThis.chrome, sourceWindowI
             source = await chromeApi.windows.get(sourceWindowId, { populate: true }).catch(() => null);
         } else source = await chromeApi.windows.getLastFocused({ populate: true });
         if (!source) return false;
+        const sourceTab = !source.incognito && source.tabs?.find(tab => tab.active);
+        const trace = startDeveloperTrace('quick-switcher', sourceTab);
+        trace?.('invoked');
         const existing = await findPopup(chromeApi, source);
 
         if (existing?.id === source.id) {
             await chromeApi.windows.remove(existing.id);
+            trace?.('popup-closed');
             return true;
         }
 
@@ -236,12 +256,16 @@ export function toggleQuickSwitcher(chromeApi = globalThis.chrome, sourceWindowI
         if (binding?.surface === 'toolbar' && binding.incognito === Boolean(source.incognito) &&
             source.tabs?.some(tab => tab.active && tab.id === binding.originId) &&
             await hasLiveToolbar(chromeApi, source, popupUrl(chromeApi, source.id, binding.nonce))) {
+            trace?.('toolbar-dismiss-requested');
             await chromeApi.runtime.sendMessage({ type: 'dismissSearchToolbar', windowId: source.id }).catch(() => {});
             return true;
         }
         if (source.type === 'normal' && source.focused === false) {
             const focused = await chromeApi.windows.getLastFocused({ populate: true });
-            if (!focused?.focused || focused.id !== source.id) return false;
+            if (!focused?.focused || focused.id !== source.id) {
+                trace?.('source-changed');
+                return false;
+            }
             source = focused;
         }
         const active = source.focused && source.type === 'normal' && source.tabs?.find(tab => tab.active);
@@ -249,19 +273,33 @@ export function toggleQuickSwitcher(chromeApi = globalThis.chrome, sourceWindowI
             const closesActivePicker = binding.tabId === active.id &&
                 active.url === popupUrl(chromeApi, source.id, binding.nonce);
             await closePickerTab(chromeApi, { ...binding, windowId: source.id }, closesActivePicker);
-            if (closesActivePicker) return true;
+            if (closesActivePicker) {
+                trace?.('picker-tab-closed');
+                return true;
+            }
         }
         if (overlay && active) {
-            if (await overlay.openSearch(active).catch(() => false)) {
+            if (await overlay.openSearch(active, trace).catch(() => {
+                trace?.('overlay-error');
+                return false;
+            })) {
                 if (existing) await chromeApi.windows.remove(existing.id).catch(() => {});
                 return true;
             }
-            if (!await activeSwitcherSource(chromeApi, active)) return false;
+            if (!await activeSwitcherSource(chromeApi, active)) {
+                trace?.('source-changed');
+                return false;
+            }
         }
 
-        if (source.type === 'normal' && source.state === 'fullscreen') {
-            return openFullscreen(chromeApi, source, active);
+        try {
+            if (source.type === 'normal' && source.state === 'fullscreen') {
+                return await openFullscreen(chromeApi, source, active, undefined, trace);
+            }
+            return await openNative(chromeApi, source, existing, undefined, trace);
+        } catch (error) {
+            trace?.('picker-open-failed');
+            throw error;
         }
-        return openNative(chromeApi, source, existing);
     });
 }

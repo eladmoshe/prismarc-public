@@ -1,3 +1,4 @@
+import { startDeveloperTrace } from './developer-diagnostics.js';
 import { isTrustedExtensionMessage } from './message-security.js';
 import { activeSwitcherSource, focusOpenTab, recentOpenTabs, TAB_FOCUS_TIMES } from './tab-switcher-tabs.js';
 import { TAB_PREVIEW_HINT_DISMISSED } from './tab-switcher-preview-settings.js';
@@ -60,12 +61,16 @@ export class TabSwitcher {
         return this.run(async () => {
             const source = tab ?? (await this.chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
             if (!source) return;
+            const trace = startDeveloperTrace('recent-tabs', source);
+            trace?.('invoked');
             const session = await this.session();
             if (session?.surface === 'overlay' && session.originId === source.id && this.overlay?.isOnTab(source.id)) {
+                trace?.('existing-picker-advanced');
                 await this.move(session, 1);
                 return;
             }
             if (session && [source.url, source.pendingUrl].includes(this.pageUrl(session.token))) {
+                trace?.('existing-picker-advanced');
                 await this.move(session, 1);
                 return;
             }
@@ -73,21 +78,28 @@ export class TabSwitcher {
             // while transferring shortcut dispatch to the focused picker.
             if (session && session.originId === source.id &&
                 (pressedAt <= this.popupOpenedAt || (await this.findPopup(session))?.focused)) {
+                trace?.('existing-picker-advanced');
                 await this.move(session, 1);
                 return;
             }
             if (session) await this.finish(session);
 
             const tabs = await recentOpenTabs(this.chrome, source, this.tabFocusTimes());
-            if (tabs[0]?.id !== source.id) return;
+            if (tabs[0]?.id !== source.id) {
+                trace?.('source-changed');
+                return;
+            }
             if (source.incognito) {
                 await this.switchPrivate(source, tabs, pressedAt);
                 return;
             }
             this.privateCycle = null;
             const tabIds = tabs.slice(0, TAB_SWITCHER_LIMIT).map(tab => tab.id);
-            if (tabIds.length < 2) return;
-            await this.open(tabIds, tabs[0].windowId, source, pressedAt);
+            if (tabIds.length < 2) {
+                trace?.('no-other-tabs');
+                return;
+            }
+            await this.open(tabIds, tabs[0].windowId, source, pressedAt, trace);
         });
     }
 
@@ -148,7 +160,7 @@ export class TabSwitcher {
         });
     }
 
-    async open(tabIds, windowId, source, pressedAt) {
+    async open(tabIds, windowId, source, pressedAt, trace) {
         const session = {
             token: crypto.randomUUID(),
             originId: tabIds[0],
@@ -163,16 +175,21 @@ export class TabSwitcher {
                 await this.save({ ...session, surface: 'overlay' });
                 prepared = true;
             };
-            if (await this.overlay.open(source, session.token, pressedAt, prepare).catch(() => false)) return;
+            if (await this.overlay.open(source, session.token, pressedAt, prepare, trace).catch(() => {
+                trace?.('overlay-error');
+                return false;
+            })) return;
             if (!await activeSwitcherSource(this.chrome, source)) {
+                trace?.('source-changed');
                 if (prepared) await this.clear();
                 return;
             }
         }
-        await this.openPopup(session);
+        await this.openPopup(session, trace);
     }
 
-    async openPopup(session) {
+    async openPopup(session, trace) {
+        trace?.('popup-requested');
         try {
             const [window] = await Promise.all([this.chrome.windows.get(session.originWindowId), this.save(session)]);
             const { width, height } = recentTabsPopupSize(session.tabIds.length, window);
@@ -188,10 +205,13 @@ export class TabSwitcher {
                 });
             } catch (error) {
                 if (!/bounds.*visible screen space/i.test(error.message)) throw error;
+                trace?.('popup-bounds-retry');
                 await this.chrome.windows.create(options);
             }
             this.popupOpenedAt = Date.now();
+            trace?.('popup-opened');
         } catch (error) {
+            trace?.('popup-failed');
             await this.finish(session);
             throw error;
         }

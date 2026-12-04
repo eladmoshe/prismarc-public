@@ -44,7 +44,8 @@ const bridge = (nonce, action) => ({ type: 'recent-tabs-inline', nonce, action }
 
 test('only the renderer that proves the isolated host capability can access the picker', async () => {
     const f = fixture();
-    const opened = f.overlay.open(f.source, 'picker-token', Date.now());
+    const events = [];
+    const opened = f.overlay.open(f.source, 'picker-token', Date.now(), undefined, event => events.push(event));
     const nonce = await f.probe;
     assert.equal(await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer), undefined);
     await f.overlay.receive(bridge(nonce, 'probe'), f.tabOnly('host'));
@@ -63,10 +64,25 @@ test('only the renderer that proves the isolated host capability can access the 
     assert.deepEqual(await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer), { token: 'picker-token' });
     await f.overlay.receive(bridge(nonce, 'interactive'), f.renderer);
     assert.equal(await opened, true);
+    assert.deepEqual(events, ['overlay-started', 'key-probe-received', 'host-accepted', 'renderer-accepted', 'overlay-visible']);
     assert.equal(f.overlay.authorizes({ token: 'picker-token' }, f.renderer), true);
     assert.equal(f.overlay.authorizes({ token: 'picker-token' }, { ...f.renderer, documentId: 'independent' }), false);
     await f.overlay.close('picker-token');
     assert.ok(!f.overlay.authorizes({ token: 'picker-token' }, f.renderer));
+});
+
+test('developer diagnostics report the blocking placement check without recording the page', async () => {
+    const f = fixture();
+    const events = [];
+    const trace = event => events.push(event);
+    assert.equal(await f.overlay.openSearch({ ...f.source, url: 'chrome://settings/' }, trace), false);
+    f.api.storage.local.get = async () => ({ [INLINE_SWITCHER]: false });
+    assert.equal(await f.overlay.openSearch(f.source, trace), false);
+    f.api.storage.local.get = async () => ({ [INLINE_SWITCHER]: true });
+    f.api.permissions.contains = async () => false;
+    assert.equal(await f.overlay.openSearch(f.source, trace), false);
+    assert.equal(await f.overlay.openSearch({ ...f.source, incognito: true }, trace), false);
+    assert.deepEqual(events, ['page-ineligible', 'placement-disabled', 'site-permission-missing']);
 });
 
 test('an early release is committed only after the same source prepares a renderer', async () => {
@@ -143,7 +159,8 @@ test('a host lost while revealing Recent Tabs dismisses the prepared gesture', a
 test('an unanswered reveal cannot open a second surface or stall the gesture', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const f = fixture();
-    const opened = f.overlay.open(f.source, 'unanswered-picker', Date.now());
+    const events = [];
+    const opened = f.overlay.open(f.source, 'unanswered-picker', Date.now(), undefined, event => events.push(event));
     const nonce = await f.probe;
     await f.overlay.receive(bridge(nonce, 'probe'), f.tabOnly('host'));
     await f.overlay.receive(bridge(nonce, 'host'), f.tabOnly('host'));
@@ -160,6 +177,8 @@ test('an unanswered reveal cannot open a second surface or stall the gesture', a
     t.mock.timers.tick(600);
     assert.equal(await opened, true);
     assert.deepEqual(f.steps, [['lost', 'unanswered-picker']]);
+    assert.equal(events.at(-1), 'reveal-timeout');
+    assert.ok(!events.includes('overlay-visible'));
     assert.equal(f.overlay.current, null);
 });
 

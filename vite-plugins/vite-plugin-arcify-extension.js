@@ -2,6 +2,7 @@ import { resolve } from 'path';
 import { readFileSync } from 'node:fs';
 import fs from 'fs-extra';
 import { isCalendarClientId } from '../calendar-config.js';
+import { developerDiagnosticsEnabled, localManifest } from '../scripts/fork/developer-build.js';
 import { storeBuildDirectory, storeIcon, storeManifest } from '../scripts/fork/chrome-web-store-build.js';
 
 function calendarBuildClientId() {
@@ -64,7 +65,7 @@ function getExtensionOutput(isDev = false) {
 /**
  * Get PrismArc build plugins
  */
-function getExtensionPlugins({ isStore = false, outDir }) {
+function getExtensionPlugins({ isStore = false, diagnostics = false, outDir }) {
   // Manifest and runtime code load these by their original URLs.
   const staticFiles = [
     'styles.css',
@@ -96,9 +97,8 @@ function getExtensionPlugins({ isStore = false, outDir }) {
       },
       writeBundle: async () => {
         const manifestPath = resolve(outDir, 'manifest.json');
-        const manifest = isStore
-          ? fs.writeJson(manifestPath, storeManifest(await fs.readJson('manifest.json')), { spaces: 2 })
-          : fs.copy('manifest.json', manifestPath);
+        const source = await fs.readJson('manifest.json');
+        const manifest = fs.writeJson(manifestPath, isStore ? storeManifest(source) : localManifest(source, diagnostics), { spaces: 2 });
         await Promise.all([manifest, ...staticFiles.map(file => fs.copy(file, resolve(outDir, file)))]);
         console.log(`✅ PrismArc extension built to ${outDir}/`);
       }
@@ -111,10 +111,12 @@ function getExtensionPlugins({ isStore = false, outDir }) {
  */
 export function createArcifyConfig(options = {}) {
   const { isDev = false, isStore = false } = options;
+  const diagnostics = !isStore && developerDiagnosticsEnabled();
   const outDir = isStore ? storeBuildDirectory : isDev ? 'dist-dev' : 'dist';
 
   const config = {
     define: {
+      __PRISMARC_DEVELOPER_DIAGNOSTICS__: diagnostics,
       __PRISMARC_INCLUDE_CALENDAR__: !isStore,
       __PRISMARC_CALENDAR_CLIENT_ID__: JSON.stringify(isStore ? '' : calendarBuildClientId()),
     },
@@ -129,7 +131,7 @@ export function createArcifyConfig(options = {}) {
       minify: !isDev,
       sourcemap: isDev
     },
-    plugins: getExtensionPlugins({ isStore, outDir }),
+    plugins: getExtensionPlugins({ isStore, diagnostics, outDir }),
     server: {
       port: 3000,
       open: false,

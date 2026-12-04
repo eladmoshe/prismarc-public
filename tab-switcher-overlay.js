@@ -10,6 +10,11 @@ const PICKER_READY_MS = 1500;
 const SEARCH_FOCUS_MS = 600;
 const HOST_REPLY_MS = 500;
 
+function unavailable(trace, reason) {
+    trace?.(reason);
+    return false;
+}
+
 function waitForHost(reply, timeoutValue) {
     let timer;
     const timeout = new Promise(resolve => { timer = setTimeout(resolve, HOST_REPLY_MS, timeoutValue); });
@@ -41,19 +46,23 @@ export class TabSwitcherOverlay {
         });
     }
 
-    async available(source, page = FRAME_PAGE) {
-        if (!source || source.incognito || !inlinePage(source.url) || source.pendingUrl || !this.chrome.scripting) return false;
+    async available(source, page = FRAME_PAGE, trace) {
+        if (!source || source.incognito) return false;
+        if (!inlinePage(source.url)) return unavailable(trace, 'page-ineligible');
+        if (source.pendingUrl) return unavailable(trace, 'navigation-pending');
+        if (!this.chrome.scripting) return unavailable(trace, 'scripting-unavailable');
         const url = new URL(source.url);
         const origin = url.protocol + '//' + url.hostname;
         const settings = await this.chrome.storage.local.get(INLINE_SWITCHER);
-        if (settings[INLINE_SWITCHER] !== true) return false;
-        if (page === SEARCH_PAGE) return this.chrome.permissions.contains({ origins: [origin + '/*'], permissions: ['scripting'] });
+        if (settings[INLINE_SWITCHER] !== true) return unavailable(trace, 'placement-disabled');
+        const siteAccess = this.chrome.permissions.contains({ origins: [origin + '/*'], permissions: ['scripting'] });
+        if (page === SEARCH_PAGE) return await siteAccess || unavailable(trace, 'site-permission-missing');
         const [permission, commands, platform] = await Promise.all([
-            this.chrome.permissions.contains({ origins: [origin + '/*'], permissions: ['scripting'] }),
-            this.chrome.commands.getAll(),
-            this.chrome.runtime.getPlatformInfo(),
+            siteAccess, this.chrome.commands.getAll(), this.chrome.runtime.getPlatformInfo(),
         ]);
-        return platform.os === 'mac' && permission && usesOptionShortcut(commands);
+        if (!permission) return unavailable(trace, 'site-permission-missing');
+        if (platform.os !== 'mac') return unavailable(trace, 'platform-unsupported');
+        return usesOptionShortcut(commands) || unavailable(trace, 'option-shortcut-missing');
     }
 
     send(attempt, action, options, extra = {}) {
@@ -61,57 +70,81 @@ export class TabSwitcherOverlay {
         return this.chrome.tabs.sendMessage(source.id, { type: INLINE_MESSAGE, action, nonce, pressedAt, ...extra }, options);
     }
 
-    async open(source, token, pressedAt, prepare = () => {}) {
-        if (!await this.available(source)) return false;
+    async open(source, token, pressedAt, prepare = () => {}, trace) {
+        if (!await this.available(source, FRAME_PAGE, trace)) return false;
         if (this.current?.page === SEARCH_PAGE) await this.close(this.current.token);
-        return this.openFrame(source, token, FRAME_PAGE, pressedAt, prepare);
+        return this.openFrame(source, token, FRAME_PAGE, pressedAt, prepare, trace);
     }
 
-    async openSearch(source) {
+    async openSearch(source, trace) {
         if (this.current?.page === SEARCH_PAGE) {
             const sameTab = this.current.source.id === source?.id;
             await this.close(this.current.token);
-            if (sameTab) return true;
+            if (sameTab) {
+                trace?.('overlay-closed');
+                return true;
+            }
         }
-        if (!await this.available(source, SEARCH_PAGE)) return false;
+        if (!await this.available(source, SEARCH_PAGE, trace)) return false;
         if (this.current?.page === FRAME_PAGE) await this.input(this.current.token, 'cancel');
-        return this.openFrame(source, crypto.randomUUID(), SEARCH_PAGE);
+        return this.openFrame(source, crypto.randomUUID(), SEARCH_PAGE, undefined, undefined, trace);
     }
 
-    async openFrame(source, token, page, pressedAt, prepare) {
-        if (this.current) return false;
+    async openFrame(source, token, page, pressedAt, prepare, trace) {
+        if (this.current) return unavailable(trace, 'overlay-busy');
+        trace?.('overlay-started');
         let settle;
         const ready = new Promise(resolve => { settle = resolve; });
         let focus;
         const focused = page === SEARCH_PAGE ? new Promise(resolve => { focus = resolve; }) : null;
-        const attempt = { source, token, page, nonce: crypto.randomUUID(), pressedAt, settle, focus };
+        const attempt = { source, token, page, nonce: crypto.randomUUID(), pressedAt, settle, focus, trace };
         this.current = attempt;
         let timer;
         try {
             await prepare?.();
-            if (this.current !== attempt) return attempt.interrupted === true;
-            timer = setTimeout(() => settle(false), PICKER_READY_MS);
+            if (this.current !== attempt) {
+                trace?.('overlay-interrupted');
+                return attempt.interrupted === true;
+            }
+            timer = setTimeout(() => settle('renderer-ready-timeout'), PICKER_READY_MS);
             if (page === SEARCH_PAGE) this.mount(attempt);
-            else this.send(attempt, 'probe').then(found => { if (!found) settle(false); }, () => settle(false));
-            if (!await ready || this.current !== attempt) return attempt.interrupted === true;
+            else this.send(attempt, 'probe').then(found => {
+                if (!found) settle('key-probe-unanswered');
+            }, () => settle('key-probe-unreachable'));
+            const readyResult = await ready;
+            if (readyResult !== true || this.current !== attempt) {
+                trace?.(typeof readyResult === 'string' ? readyResult : 'overlay-interrupted');
+                return attempt.interrupted === true;
+            }
             clearTimeout(timer);
             if (attempt.keyDocument) this.send(attempt, 'armed', { documentId: attempt.keyDocument }).catch(() => {});
             const host = { documentId: attempt.host };
             if (focused) {
                 // Keyboard focus has its own deadline. The overlay stays transparent until input is ready.
-                timer = setTimeout(() => focus(false), SEARCH_FOCUS_MS);
-                this.send(attempt, 'focus', host).then(accepted => { if (!accepted) focus(false); }, () => focus(false));
-                if (!await focused || this.current !== attempt) return attempt.interrupted === true;
+                timer = setTimeout(() => focus('focus-timeout'), SEARCH_FOCUS_MS);
+                this.send(attempt, 'focus', host).then(accepted => {
+                    if (!accepted) focus('focus-rejected');
+                }, () => focus('focus-unreachable'));
+                const focusResult = await focused;
+                if (focusResult !== true || this.current !== attempt) {
+                    trace?.(typeof focusResult === 'string' ? focusResult : 'overlay-interrupted');
+                    return attempt.interrupted === true;
+                }
             }
             attempt.showing = true;
             const stopped = new Promise(resolve => { attempt.stopShowing = resolve; });
             const shown = await waitForHost(Promise.race([this.send(attempt, 'show', host).catch(() => false), stopped]), null);
-            if (shown === null && this.current === attempt) this.reset();
+            if (shown === null && this.current === attempt) {
+                trace?.('reveal-timeout');
+                this.reset();
+            }
             if (shown && this.current === attempt) {
+                trace?.('overlay-visible');
                 attempt.visible = true;
                 if (attempt.released) this.input(attempt.token, 'commit');
                 return true;
             }
+            if (shown !== null) trace?.(attempt.interrupted ? 'overlay-interrupted' : 'reveal-unconfirmed');
         } finally {
             clearTimeout(timer);
             if (!attempt.visible) await this.close(token);
@@ -124,11 +157,12 @@ export class TabSwitcherOverlay {
         const extra = attempt.page === SEARCH_PAGE ? { page: SEARCH_PAGE } : {};
         const mounted = await this.send(attempt, 'mount', { frameId: 0 }, extra).catch(error => {
             if (/Receiving end does not exist/i.test(error?.message)) {
+                attempt.trace?.('listener-reattach');
                 return this.attachHost(attempt, extra).catch(() => false);
             }
             return false;
         });
-        if (!mounted) attempt.settle(false);
+        if (!mounted) attempt.settle('mount-rejected');
     }
 
     async attachHost(attempt, extra) {
@@ -261,6 +295,7 @@ export class TabSwitcherOverlay {
             case 'probe':
             case 'released-probe':
                 if (attempt.keyDocument) return;
+                attempt.trace?.('key-probe-received');
                 attempt.keyDocument = sender.documentId;
                 attempt.released = message.action === 'released-probe';
                 this.mount(attempt);
@@ -297,6 +332,7 @@ export class TabSwitcherOverlay {
                 return { success: false };
             }
         }
+        attempt.trace?.('host-accepted');
         attempt.host = sender.documentId;
         this.covered = attempt;
         this.coverVersion = (this.coverVersion || 0) + 1;
@@ -341,6 +377,7 @@ export class TabSwitcherOverlay {
     async acceptRenderer(attempt, sender) {
         if (!attempt.host || attempt.renderer || !this.isOverlayFrame(sender, attempt.page) || !await this.stillOnSource(attempt) ||
             this.current !== attempt || attempt.renderer) return;
+        attempt.trace?.('renderer-accepted');
         attempt.renderer = sender.documentId;
         attempt.open = true;
         return attempt.page === SEARCH_PAGE

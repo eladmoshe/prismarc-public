@@ -111,8 +111,9 @@ export function updateTabAudioIndicator(element, tab, { live = true, chromeApi =
     if (state && host) {
         if (!indicator) {
             indicator = createAudioButton(element, tab, chromeApi, toggleMute);
-            const close = favorite ? null : host.querySelector(':scope > .tab-close, :scope > .tab-remove');
-            host.insertBefore(indicator, close);
+            const trailingControl = host.querySelector(favorite
+                ? ':scope > .favorite-remove' : ':scope > .tab-close, :scope > .tab-remove');
+            host.insertBefore(indicator, trailingControl);
         }
         const name = element.querySelector('.tab-title-display')?.textContent || tab.title || '';
         const action = state === 'muted' ? 'Unmute tab' : 'Mute tab';

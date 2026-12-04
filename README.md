@@ -22,7 +22,7 @@
 
 - **Organize with Spaces.** Give work, personal browsing, or a project its own list of tabs. Drag tabs between Spaces and give each Space a color.
 - **Route tabs with Air Traffic.** In **Settings → Air Traffic**, add a URL pattern, choose a destination Space, and save. Use `example.com/*` for the whole site or `example.com/projects` for an exact path. PrismArc checks rules from top to bottom when a temporary tab opens or navigates.
-- **Keep useful pages within reach.** Drag a tab to the Favorites grid at the top of a Space. Each tile takes up one of four columns, even when it’s the only Favorite. Closing a tab leaves its Favorite ready to reopen. Pin project links inside a Space and group them into folders. Space pins are saved as Chrome bookmarks.
+- **Keep useful pages within reach.** Drag a tab to the four-column Favorites grid at the top of a Space. Drag a tile to reorder it. Hover or focus a tile to reveal **×**, which removes the Favorite from this Space and keeps an open tab available. Closing the tab keeps its Favorite ready to reopen. Pin project links inside a Space and group them into folders. Space pins are saved as Chrome bookmarks.
 - **Clear out old tabs.** Use **Clean** to preview which temporary tabs will close and undo a cleanup if needed. Turn on **Auto-archive** to close idle tabs and restore them later from **Archived Tabs**.
 
 ## Get back to the right page
@@ -60,6 +60,8 @@ npm run build:local
 3. Open Chrome’s **Extensions** menu and pin **PrismArc** to the toolbar. Click its icon to open the sidebar.
 
 To update, pull the latest source, run the install and build commands again, then click **Reload** on the PrismArc card in `chrome://extensions`.
+
+On macOS, developers can record why Recent Tabs or Quick Switcher opened a separate window. After building, run `python3 scripts/fork/install-developer-diagnostics.py dist`, rebuild with `npm run build:local`, then reload the unpacked extension. The helper registers only that unpacked directory. Read recent events with `tail -n 60 ~/Library/Logs/PrismArc/developer-diagnostics.jsonl`. Events from one invocation share a trace ID. A regular local build on an unconfigured machine and every Chrome Web Store build omit the log writer. To build without it on a configured Mac, run `PRISMARC_DEVELOPER_DIAGNOSTICS=0 npm run build:local` and reload.
 
 ## First steps
 

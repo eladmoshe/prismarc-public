@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
+import { developerDiagnosticsEnabled, localManifest } from './developer-build.js';
 import { storeBuildDirectory, storeManifest } from './chrome-web-store-build.js';
 
 const isStore = process.argv.includes('--chrome-web-store');
@@ -27,7 +28,7 @@ async function requireFile(reference, from = path.join(dist, 'manifest.json')) {
 async function verifyBuild() {
   const manifest = await readJson(path.join(dist, 'manifest.json'));
   const source = await readJson(path.join(root, 'manifest.json'));
-  assert(isDeepStrictEqual(manifest, isStore ? storeManifest(source) : source),
+  assert(isDeepStrictEqual(manifest, isStore ? storeManifest(source) : localManifest(source, developerDiagnosticsEnabled())),
     'Built manifest differs from source; rebuild before installing.');
   assert.equal(manifest.manifest_version, 3, 'Expected a Manifest V3 extension.');
 
@@ -72,6 +73,11 @@ async function verifyBuild() {
   }
   for (const entry of entries) {
     const file = path.join(dist, entry);
+    if ((isStore || !manifest.permissions.includes('nativeMessaging')) && entry.endsWith('.js')) {
+      const script = await readFile(file, 'utf8');
+      assert(!/sendNativeMessage|org\.prismarc\.developer_diagnostics/.test(script),
+        `Developer log writer in a regular build: ${entry}`);
+    }
     if (isStore) {
       assert(!/\.gif$/i.test(entry), `Unreviewed animation in store build: ${entry}`);
       assert(!/(^|\/)calendar-/.test(entry), `Calendar file in store build: ${entry}`);

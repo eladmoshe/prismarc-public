@@ -96,7 +96,9 @@ h3 {
     gap: 8px;
     /* Three rows of four; preserve access to native pins beyond Arcify's limit. */
     max-height: 160px;
+    overflow-x: hidden;
     overflow-y: auto;
+    scrollbar-width: thin;
 }
 
 .tab-preview-hint {
@@ -267,7 +269,7 @@ h3 {
     white-space: nowrap;
 }
 
-.favorite-drop-slot {
+:is(.favorite-drop-slot, .favorite-drag-ghost) {
     display: grid;
     place-items: center;
     min-width: 0;
@@ -276,6 +278,16 @@ h3 {
     background: color-mix(in srgb, currentColor 9%, transparent);
     box-shadow: inset 0 0 0 2px color-mix(in srgb, currentColor 38%, transparent);
     pointer-events: none;
+}
+
+.favorite-drag-ghost {
+    background-color: var(--space-bg-color);
+    background-image: linear-gradient(var(--drag-ghost-row-fill), var(--drag-ghost-row-fill));
+}
+
+.favorite-reorder-slot {
+    position: relative;
+    z-index: 1;
 }
 
 .favorite-load-error {
@@ -290,7 +302,7 @@ h3 {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-    .favorite-drop-slot {
+    .favorite-drop-slot:not(.favorite-reorder-slot) {
         animation: favorite-drop-arrive 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
     }
 
@@ -307,6 +319,18 @@ h3 {
 .favorite-tile {
     position: relative;
     min-width: 0;
+}
+
+.pinned-favicons:has(> .favorite-reordering-source) {
+    overflow-anchor: none;
+}
+
+.favorite-reordering-source {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 0;
+    opacity: 0;
+    pointer-events: none;
 }
 
 .pinned-favicon {
@@ -342,31 +366,44 @@ h3 {
     position: absolute;
     inset-block-start: 2px;
     inset-inline-end: 2px;
+    display: grid;
+    place-items: center;
     width: 20px;
+    max-width: calc(50% - 1px);
     height: 20px;
-    padding: 0;
     border: 0;
     border-radius: 50%;
-    color: inherit;
-    background: var(--space-control-active-bg);
     font: inherit;
     line-height: 1;
     cursor: pointer;
+    /* Keep the button in the keyboard order while hiding its pointer target. */
+    opacity: 0;
+    pointer-events: none;
 }
 
-.favorite-remove:focus-visible { outline: 2px solid currentColor; }
-
-@media (hover: hover) {
-    .favorite-tile:not(:hover):not(:focus-within) .favorite-remove { visibility: hidden; }
+.favorite-tile:is(:hover, :has(:focus-visible)) .favorite-remove {
+    opacity: 1;
+    pointer-events: auto;
 }
 
-:is(.pinned-favicon, .favorite-drop-slot) .sidebar-favicon {
+@media (hover: none) and (pointer: coarse) and (any-hover: none) {
+    .favorite-remove {
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
+
+.pinned-favicons:has(> .favorite-reordering-source, .pinned-favicon.dragging) .favorite-remove {
+    visibility: hidden;
+}
+
+:is(.pinned-favicon, .favorite-drop-slot, .favorite-drag-ghost) .sidebar-favicon {
     width: 20px;
     height: 20px;
     margin-inline-end: 0;
 }
 
-:is(.pinned-favicon, .favorite-drop-slot) .sidebar-favicon::before { inset: -6px; }
+:is(.pinned-favicon, .favorite-drop-slot, .favorite-drag-ghost) .sidebar-favicon::before { inset: -6px; }
 
 .context-menu {
     display: block;
@@ -1408,13 +1445,15 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
     padding: 0;
     border: 0;
     border-radius: 50%;
+    cursor: pointer;
+}
+:is(.tab-audio-indicator, .favorite-remove) {
     background: #f3f0f4;
     color: #39434a;
     box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .12);
-    cursor: pointer;
 }
-.tab-audio-indicator:hover { filter: brightness(.92); }
-.tab-audio-indicator:focus-visible {
+:is(.tab-audio-indicator, .favorite-remove):hover { filter: brightness(.92); }
+:is(.tab-audio-indicator, .favorite-remove):focus-visible {
     outline: 2px solid currentColor;
     outline-offset: -3px;
 }
@@ -1427,7 +1466,11 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
     bottom: 0;
     max-width: calc(50% - 1px);
 }
-body:has(> .sidebar-container[data-space-theme="prismarc"]) .tab-audio-indicator { background: #38404a; color: #eceff1; box-shadow: 0 0 0 1px rgba(255, 255, 255, .18); }
+body:has(> .sidebar-container[data-space-theme="prismarc"]) :is(.tab-audio-indicator, .favorite-remove) {
+    background: #38404a;
+    color: #eceff1;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, .18);
+}
 
 /* Arc-like: when a pinned tab has navigated away, favicon becomes a back-to-pinned button */
 .tab-favicon.pinned-back {

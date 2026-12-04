@@ -46,15 +46,17 @@ export class TabPointerDrag {
             event.preventDefault();
             event.stopImmediatePropagation();
         }, true);
+        document.documentElement.addEventListener('mouseleave', () => this.cancel());
         document.defaultView.addEventListener('blur', () => this.cancel());
     }
 
-    prepare(event, row) {
-        if (event.button !== 0 || !row.draggable || event.target.closest('button, input, .tab-close, .tab-remove, .pinned-back')) return;
+    prepare(event, row, createGhost) {
+        const control = event.target.closest('button, input, .tab-close, .tab-remove, .pinned-back');
+        if (event.button !== 0 || (!row.draggable && !createGhost) || (control && control !== row)) return;
         this.cancel();
         this.suppressClick = false;
         const rect = row.getBoundingClientRect();
-        this.session = { row, draggable: row.draggable,
+        this.session = { row, draggable: row.draggable, createGhost,
             section: row.closest('[data-tab-type]'), folderId: row.closest('.folder')?.dataset.bookmarkId,
             startX: event.clientX, startY: event.clientY,
             offsetX: event.clientX - rect.left, offsetY: event.clientY - rect.top, width: rect.width };
@@ -93,8 +95,9 @@ export class TabPointerDrag {
                 return;
             }
             this.document.getSelection()?.removeAllRanges();
-            this.ghost = this.preview.slot.cloneNode(true);
-            this.ghost.className = 'tab-drag-ghost';
+            this.ghost = s.createGhost ? s.createGhost(s.row) : this.preview.slot.cloneNode(true);
+            this.ghost.classList.remove('tab-drag-slot');
+            this.ghost.classList.add('tab-drag-ghost');
             this.ghost.style.width = `${s.width}px`;
             const style = this.document.defaultView.getComputedStyle(s.row);
             this.ghost.style.setProperty('--space-bg-color', style.getPropertyValue('--space-bg-color'));
@@ -153,6 +156,8 @@ export class TabPointerDrag {
 
     cancel() {
         const session = this.session;
+        if (session?.started && this.lastTarget) dispatchPointerDrag(this.lastTarget, 'dragleave', {
+            relatedTarget: null, dataTransfer: session.transfer });
         this.reset();
         if (session?.started) {
             this.suppressClick = true;
