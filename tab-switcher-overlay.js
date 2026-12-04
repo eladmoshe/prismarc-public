@@ -1,8 +1,8 @@
 import { INLINE_SWITCHER } from './tab-switcher-inline-settings.js';
-import { INLINE_MESSAGE, attachInlineListener, inlinePage, registerInlineSwitcher } from './tab-switcher-inline-registration.js';
+import { INLINE_MESSAGE, attachInlineListener, inlinePage, registerInlineSwitcher, updateChildSearchFocus } from './tab-switcher-inline-registration.js';
 import { confirmQuickSwitcherDeletion } from './quick-switcher-window.js';
 import { historyDestinationIdentity } from './quick-switcher-search.js';
-import { activeSwitcherSource, usesOptionShortcut } from './tab-switcher-tabs.js';
+import { activeSwitcherSource, activeSwitcherTab, usesOptionShortcut } from './tab-switcher-tabs.js';
 
 const FRAME_PAGE = 'tab-switcher.html';
 const SEARCH_PAGE = 'quick-switcher.html';
@@ -42,7 +42,7 @@ export class TabSwitcherOverlay {
                 if (this.current !== attempt || nonce !== attempt.nonce) port.disconnect();
             });
             port.onDisconnect.addListener(() => {
-                if (this.current === attempt) this.reset(keyPort);
+                if (this.current === attempt) this.reset(true);
             });
         });
     }
@@ -77,7 +77,7 @@ export class TabSwitcherOverlay {
         return this.openFrame(source, token, FRAME_PAGE, pressedAt, prepare, trace);
     }
 
-    async openSearch(source, trace) {
+    async openSearch(source, trace, invokedAt = Date.now()) {
         if (this.current?.page === SEARCH_PAGE) {
             const sameTab = this.current.source.id === source?.id;
             await this.close(this.current.token);
@@ -88,15 +88,47 @@ export class TabSwitcherOverlay {
         }
         if (!await this.available(source, SEARCH_PAGE, trace)) return false;
         if (this.current?.page === FRAME_PAGE) await this.input(this.current.token, 'cancel');
-        return this.openFrame(source, crypto.randomUUID(), SEARCH_PAGE, undefined, undefined, trace);
+        return this.openFrame(source, crypto.randomUUID(), SEARCH_PAGE, invokedAt, undefined, trace);
     }
 
     // A failed Recent Tabs reveal can still have seen a genuine source release.
     // Return that outcome to the tab controller before it opens another surface.
-    unfinished(attempt) {
+    async unfinished(attempt) {
+        if (this.current === attempt && (attempt.host || attempt.loading)) {
+            // Host acknowledgement can precede the lifetime port. A page that
+            // blocks the renderer can still answer. A replaced document cannot.
+            const intact = attempt.host && await this.checkActiveSource(attempt, attempt.host, false);
+            if (!intact && this.current === attempt) {
+                attempt.trace?.('source-changed');
+                this.reset(true);
+            }
+        }
         if (attempt.interrupted) return true;
         if (attempt.page === FRAME_PAGE && attempt.released) return 'released';
         return false;
+    }
+
+    async fallbackOnSource(attempt) {
+        const { source } = attempt;
+        const tab = await activeSwitcherSource(this.chrome, source);
+        if (!tab || !await this.available(tab, attempt.page).catch(() => false)) return false;
+        // An unbound probe can fail before Chrome announces a same-URL reload.
+        // Check the original document after session storage and overlay cleanup.
+        const documentId = attempt.host || attempt.intendedHost;
+        const target = documentId ? { documentId } : { frameId: 0 };
+        const reply = await waitForHost(this.send(attempt, 'confirm-fallback', target, { url: source.url })
+            .catch(error => /Receiving end does not exist/i.test(error?.message) ? 'missing-listener' : false), false);
+        if (reply !== 'missing-listener' || documentId || attempt.triedFallbackAttachment) return reply === true;
+
+        // An existing tab can predate content-script registration. Repair only
+        // a missing receiver, then address Chrome's exact injected document.
+        attempt.triedFallbackAttachment = true;
+        if (!await activeSwitcherSource(this.chrome, source) || !await this.available(source, attempt.page).catch(() => false)) return false;
+        const [injected] = await attachInlineListener(this.chrome, source.id).catch(() => []);
+        if (injected?.frameId !== 0 || !injected.documentId) return false;
+        attempt.trace?.('listener-reattach');
+        attempt.intendedHost = injected.documentId;
+        return this.fallbackOnSource(attempt);
     }
 
     async openFrame(source, token, page, pressedAt, prepare, trace) {
@@ -110,25 +142,30 @@ export class TabSwitcherOverlay {
         this.current = attempt;
         let timer;
         try {
-            await prepare?.();
+            await prepare?.(() => this.fallbackOnSource(attempt));
             if (this.current !== attempt) {
                 trace?.('overlay-interrupted');
-                return this.unfinished(attempt);
+                return await this.unfinished(attempt);
             }
             timer = setTimeout(() => settle('renderer-ready-timeout'), PICKER_READY_MS);
             if (page === SEARCH_PAGE) this.mount(attempt);
             else this.send(attempt, 'probe').then(found => {
-                if (!found) settle('key-probe-unanswered');
+                if (found === 'document-replaced' && this.current === attempt) this.reset(true);
+                else if (!found) settle('key-probe-unanswered');
             }, () => settle('key-probe-unreachable'));
             const readyResult = await ready;
             if (readyResult !== true || this.current !== attempt) {
                 trace?.(typeof readyResult === 'string' ? readyResult : 'overlay-interrupted');
-                return this.unfinished(attempt);
+                return await this.unfinished(attempt);
             }
             clearTimeout(timer);
             if (attempt.keyDocument) this.send(attempt, 'armed', { documentId: attempt.keyDocument }).catch(() => {});
             const host = { documentId: attempt.host };
             if (focused) {
+                if (attempt.childFocused) {
+                    attempt.focusDocument = await waitForHost(updateChildSearchFocus(this.chrome, source.id, attempt.nonce, 'save'));
+                    if (this.current !== attempt) return await this.unfinished(attempt);
+                }
                 // Keyboard focus has its own deadline. The overlay stays transparent until input is ready.
                 timer = setTimeout(() => focus('focus-timeout'), SEARCH_FOCUS_MS);
                 this.send(attempt, 'focus', host).then(accepted => {
@@ -137,7 +174,7 @@ export class TabSwitcherOverlay {
                 const focusResult = await focused;
                 if (focusResult !== true || this.current !== attempt) {
                     trace?.(typeof focusResult === 'string' ? focusResult : 'overlay-interrupted');
-                    return this.unfinished(attempt);
+                    return await this.unfinished(attempt);
                 }
             }
             attempt.showing = true;
@@ -154,17 +191,21 @@ export class TabSwitcherOverlay {
                 return true;
             }
             if (shown !== null) trace?.(attempt.interrupted ? 'overlay-interrupted' : 'reveal-unconfirmed');
+            return await this.unfinished(attempt);
         } finally {
             clearTimeout(timer);
             if (!attempt.visible) await this.close(token);
         }
-        // The host can disappear after revealing the frame but before replying.
-        return this.unfinished(attempt);
     }
 
     async mount(attempt) {
         const extra = attempt.page === SEARCH_PAGE ? { page: SEARCH_PAGE } : {};
-        const mounted = await this.send(attempt, 'mount', { frameId: 0 }, extra).catch(error => {
+        const target = attempt.intendedHost ? { documentId: attempt.intendedHost } : { frameId: 0 };
+        const mounted = await this.send(attempt, 'mount', target, extra).catch(error => {
+            if (attempt.intendedHost) {
+                if (this.current === attempt) this.reset(true);
+                return false;
+            }
             if (/Receiving end does not exist/i.test(error?.message)) {
                 attempt.trace?.('listener-reattach');
                 return this.attachHost(attempt, extra).catch(() => false);
@@ -184,8 +225,36 @@ export class TabSwitcherOverlay {
         return this.send(attempt, 'mount', { documentId: injected.documentId }, extra);
     }
 
-    async stillOnSource({ source }) {
-        return Boolean(!source.incognito && !source.pendingUrl && await activeSwitcherSource(this.chrome, source));
+    stillOnSource(attempt) {
+        // Renderer setup, tab updates and activation may see one route change
+        // concurrently. They must all wait for the same document verification.
+        attempt.sourceCheck ??= this.checkActiveSource(attempt).finally(() => { attempt.sourceCheck = null; });
+        return attempt.sourceCheck;
+    }
+
+    async checkActiveSource(attempt, candidateDocument, verifyPrior = Boolean(candidateDocument)) {
+        const { source } = attempt;
+        if (source.incognito || source.pendingUrl) return false;
+        const tab = await activeSwitcherTab(this.chrome, source);
+        if (!tab || this.current !== attempt) return false;
+        if (tab.url === attempt.source.url && !candidateDocument) return true;
+        const documentId = candidateDocument || attempt.host || attempt.intendedHost;
+        const origin = new URL(source.url).origin;
+        const onSite = tab => inlinePage(tab?.url) && new URL(tab.url).origin === origin;
+        if (!documentId || !onSite(tab)) return false;
+        // Once the exact top document owns this nonce, its origin remains
+        // stable even if the page replaces its path again during the handshake.
+        const [confirmed, eligible] = await Promise.all([
+            waitForHost(this.send(attempt, 'confirm-document', { documentId }, {
+                origin, before: verifyPrior ? attempt.pressedAt : undefined,
+            }).catch(() => false), false),
+            this.available(tab, attempt.page).catch(() => false),
+        ]);
+        if (!eligible || confirmed !== true || this.current !== attempt) return false;
+        const latest = await activeSwitcherTab(this.chrome, source);
+        if (!onSite(latest) || this.current !== attempt) return false;
+        attempt.source = latest;
+        return true;
     }
 
     async confirmsInlineRoute(attempt, documentId) {
@@ -205,8 +274,12 @@ export class TabSwitcherOverlay {
         if (attempt.followingFocus) this.send(attempt, 'forget-release').catch(() => {});
         // A nested input frame must not acknowledge removal of the top frame.
         const documents = new Set([attempt.host, attempt.keyDocument].filter(Boolean));
-        const close = documentId => this.send(attempt, 'close', { documentId });
-        return waitForHost(Promise.allSettled([...documents].map(close))).then(() => {
+        const close = documentId => this.send(attempt, 'close', { documentId }, { restoreFocus: !attempt.focusDeparted });
+        return waitForHost(Promise.allSettled([...documents].map(close))).then(async () => {
+            if (attempt.focusDocument) {
+                await waitForHost(updateChildSearchFocus(this.chrome, attempt.source.id, attempt.nonce,
+                    attempt.focusDeparted ? 'forget' : 'restore', attempt.focusDocument));
+            }
             if (this.covered === attempt) {
                 this.covered = null;
                 this.coverVersion++;
@@ -225,9 +298,10 @@ export class TabSwitcherOverlay {
         }
     }
 
-    ownsGesture(token) {
+    async ownsGesture(token) {
         const attempt = this.current;
-        return attempt?.token === token && attempt.visible === true;
+        if (attempt?.token !== token || !attempt.visible) return false;
+        return (!attempt.sourceCheck || await attempt.sourceCheck) && this.current === attempt;
     }
 
     isOnTab(tabId) {
@@ -238,7 +312,22 @@ export class TabSwitcherOverlay {
         const attempt = this.current;
         if (attempt?.source.id !== tabId) return;
         // A loading notification alone does not identify a different document.
-        if (!change || change.discarded || tab?.pendingUrl || tab?.url !== attempt.source.url) this.reset();
+        // If no original receiver survives it, don't reopen on a same-URL reload.
+        if (change?.status === 'loading') attempt.loading = true;
+        if (!change || change.discarded || tab?.pendingUrl || !tab || !inlinePage(tab.url) ||
+            new URL(tab.url).origin !== new URL(attempt.source.url).origin) {
+            this.reset(true);
+        } else if (tab.url !== attempt.source.url) {
+            if (!attempt.host && !attempt.intendedHost) {
+                // The host reply can follow the URL notification. Keep the
+                // original URL until that exact document proves ownership.
+                attempt.unboundRoute = true;
+                return;
+            }
+            return this.stillOnSource(attempt).then(valid => {
+                if (!valid && this.current === attempt) this.reset(true);
+            });
+        }
     }
 
     tabActivated({ tabId, windowId }) {
@@ -283,6 +372,14 @@ export class TabSwitcherOverlay {
         if (!attempt || message?.type !== INLINE_MESSAGE || message.nonce !== attempt.nonce ||
             !this.matchesSource(attempt, sender)) return;
         if (message.action === 'renderer') return this.acceptRenderer(attempt, sender);
+        if (message.action === 'focus-lost' && attempt.visible && !attempt.activating &&
+            (sender.documentId === attempt.host || (attempt.page === SEARCH_PAGE &&
+                sender.documentId === attempt.renderer && this.isOverlayFrame(sender, SEARCH_PAGE)))) {
+            attempt.trace?.('picker-focus-lost');
+            attempt.focusDeparted = true;
+            this.reset(true);
+            return Promise.resolve({});
+        }
         if (message.action === 'interactive' && attempt.renderer === sender.documentId &&
             this.isOverlayFrame(sender, attempt.page)) {
             attempt.settle(true);
@@ -321,10 +418,12 @@ export class TabSwitcherOverlay {
                 if (attempt.keyDocument) return;
                 attempt.trace?.('key-probe-received');
                 attempt.keyDocument = sender.documentId;
+                if (sender.frameId === 0 && (sender.url === attempt.source.url ||
+                    (attempt.unboundRoute && sender.origin === new URL(attempt.source.url).origin))) attempt.intendedHost = sender.documentId;
                 if (message.action === 'released-probe') this.recordRelease(attempt);
                 this.mount(attempt);
                 return Promise.resolve({});
-            case 'host': return this.acceptHost(attempt, sender);
+            case 'host': return this.acceptHost(attempt, sender, message.childFocused, message.newlyActive);
             case 'key-lost':
                 if (sender.documentId === attempt.keyDocument) this.reset(true);
                 return Promise.resolve({});
@@ -353,16 +452,29 @@ export class TabSwitcherOverlay {
                 if (attempt.visible) this.input(attempt.token, message.action);
                 return Promise.resolve({});
             case 'lost':
-                if (sender.documentId === attempt.host && !attempt.activating) this.reset();
+                if (sender.documentId === attempt.host && !attempt.activating) this.reset(true);
                 return Promise.resolve({});
         }
     }
 
-    async acceptHost(attempt, sender) {
+    async acceptHost(attempt, sender, childFocused, newlyActive) {
         if (sender.frameId !== 0 || attempt.host || (attempt.intendedHost && sender.documentId !== attempt.intendedHost)) {
             return { success: false };
         }
-        if (sender.url !== attempt.source.url) {
+        if (newlyActive === true) {
+            this.reset(true);
+            return { success: false };
+        }
+        if (attempt.unboundRoute || (sender.tab.url && sender.tab.url !== attempt.source.url)) {
+            // The Chrome URL from document creation anchors a previously
+            // unbound host. A known top keyboard document supplies its own proof.
+            const known = sender.documentId === attempt.intendedHost;
+            if ((!known && sender.url !== attempt.source.url) ||
+                sender.origin !== new URL(attempt.source.url).origin || !await this.checkActiveSource(attempt, sender.documentId)) {
+                if (this.current === attempt && attempt.unboundRoute) this.reset(true);
+                return { success: false };
+            }
+        } else if (sender.url !== attempt.source.url) {
             // On a single-page route Chrome retains the original sender.url.
             // Verify Chrome's current tab URL AND the exact current route in the
             // active top document that received this invocation's capability.
@@ -372,7 +484,9 @@ export class TabSwitcherOverlay {
                 return { success: false };
             }
         }
+        if (this.current !== attempt || attempt.host) return { success: false };
         attempt.trace?.('host-accepted');
+        attempt.childFocused = attempt.page === SEARCH_PAGE && childFocused === true;
         attempt.host = sender.documentId;
         this.covered = attempt;
         this.coverVersion = (this.coverVersion || 0) + 1;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { registerInlineSwitcher } from '../../tab-switcher-inline-registration.js';
+import { registerInlineSwitcher, updateChildSearchFocus } from '../../tab-switcher-inline-registration.js';
 import { TabSwitcherOverlay } from '../../tab-switcher-overlay.js';
 import { INLINE_ACCESS, INLINE_SWITCHER, setInlineSwitcher } from '../../tab-switcher-inline-settings.js';
 import { setPreviewPreferences } from '../../tab-switcher-preview-settings.js';
@@ -135,7 +135,7 @@ test('an early release is committed only after the same source prepares a render
     const f = fixture();
     const opened = f.overlay.open(f.source, 'same-session', Date.now());
     const nonce = await f.probe;
-    await f.overlay.receive(bridge(nonce, 'released-probe'), f.tabOnly('source-key-frame'));
+    await f.overlay.receive(bridge(nonce, 'released-probe'), { ...f.tabOnly('source-key-frame'), frameId: 3 });
     await f.overlay.receive(bridge(nonce, 'host'), f.tabOnly('top-host'));
     assert.deepEqual(f.steps, []);
     await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer);
@@ -255,7 +255,8 @@ test('Quick Switcher reveals only after focus is confirmed, even past the initia
         return record(id, message);
     };
     const picker = { ...f.renderer, url: 'chrome-extension://dynamic/quick-switcher.html' };
-    const open = f.overlay.openSearch(f.source);
+    const events = [];
+    const open = f.overlay.openSearch(f.source, event => events.push(event));
     const nonce = await mounted;
     await f.overlay.receive(bridge(nonce, 'host'), f.tabOnly('top-host'));
     assert.equal(await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer), undefined);
@@ -270,8 +271,43 @@ test('Quick Switcher reveals only after focus is confirmed, even past the initia
     await f.overlay.receive(bridge(nonce, 'focused'), picker);
     assert.equal(await open, true);
     assert.deepEqual(f.sends, ['mount', 'focus', 'show']);
-    await f.overlay.receive(bridge(nonce, 'dismiss'), picker);
+    assert.equal(await f.overlay.receive(bridge(nonce, 'focus-lost'), { ...picker, documentId: 'other' }), undefined);
+    await f.overlay.receive(bridge(nonce, 'focus-lost'), picker);
+    assert.equal(events.at(-1), 'picker-focus-lost');
     assert.equal(await f.overlay.receive(bridge(nonce, 'activate'), picker), undefined);
+});
+
+test('search restores a child-local element only in the exact eligible document that regained focus', async () => {
+    for (const scenario of ['restore', 'forget', 'other-input', 'inactive', 'removed', 'srcdoc', 'blob', 'opaque', 'store']) {
+        const original = { tagName: 'INPUT', isConnected: true, focus() { this.restored = true; } };
+        const state = {
+            chrome: { extension: { inIncognitoContext: false } },
+            location: new URL(scenario === 'srcdoc' ? 'about:srcdoc' : scenario === 'blob' ? 'blob:https://site.test/editor' : 'https://child.test/editor'),
+            window: { origin: scenario === 'opaque' ? 'null' : 'https://site.test', top: { location: new URL('https://site.test/page') } },
+            document: { body: { tagName: 'BODY' }, activeElement: original, hasFocus: () => true },
+        };
+        if (scenario === 'store') state.location = new URL('https://chromewebstore.google.com/page');
+        const targets = [];
+        const api = { scripting: { async executeScript({ target, func, args }) {
+            targets.push(target);
+            state.args = args;
+            const result = runInNewContext(`(${func})(...args)`, state);
+            return [{ frameId: 2, documentId: 'child-document', result }];
+        } } };
+        const documentId = await updateChildSearchFocus(api, 9, 'first', 'save');
+        if (['store', 'opaque'].includes(scenario)) {
+            assert.equal(documentId, undefined);
+            continue;
+        }
+        assert.equal(documentId, 'child-document');
+        state.document.activeElement = scenario === 'other-input' ? { tagName: 'INPUT' } : state.document.body;
+        state.document.hasFocus = () => scenario !== 'inactive';
+        original.isConnected = scenario !== 'removed';
+        await updateChildSearchFocus(api, 9, 'first', scenario === 'forget' ? 'forget' : 'restore', documentId);
+        assert.deepEqual(targets, [{ tabId: 9, allFrames: true }, { tabId: 9, documentIds: ['child-document'] }]);
+        assert.equal(Boolean(original.restored), ['restore', 'srcdoc', 'blob'].includes(scenario));
+        assert.equal(state.prismArcSearchFocus, undefined);
+    }
 });
 
 test('a same-document search route requires exact live tab and top-document confirmation', async () => {
@@ -307,7 +343,125 @@ test('a same-document search route requires exact live tab and top-document conf
     f.overlay.sourceChanged(f.source.id, { status: 'loading' }, f.source);
     assert.equal(f.overlay.current.host, host.documentId);
     f.overlay.sourceChanged(f.source.id, { discarded: true }, f.source);
-    assert.equal(await open, false);
+    assert.equal(await open, true); // Departure consumed the invocation; no second surface.
+});
+
+test('losing an authenticated document before reveal never reopens on a same-URL replacement', async () => {
+    for (const stage of ['missing-target', 'newly-active', 'host-lost']) {
+        const f = fixture();
+        const send = f.api.tabs.sendMessage;
+        f.api.tabs.sendMessage = async (id, message, options) => {
+            if (stage === 'missing-target' && message.action === 'mount') {
+                assert.deepEqual(options, { documentId: 'original' });
+                throw new Error('Receiving end does not exist.');
+            }
+            return send(id, message, options);
+        };
+        const opened = f.overlay.open(f.source, 'gesture', Date.now());
+        const nonce = await f.probe;
+        const host = f.tabOnly('original');
+        await f.overlay.receive(bridge(nonce, 'probe'), host);
+        if (stage !== 'missing-target') {
+            const claimed = await f.overlay.receive({ ...bridge(nonce, 'host'), newlyActive: stage === 'newly-active' }, host);
+            if (stage === 'newly-active') assert.equal(claimed.success, false);
+            else await f.overlay.receive(bridge(nonce, 'lost'), host);
+        }
+        assert.equal(await opened, true);
+        assert.deepEqual(f.steps, [['lost', 'gesture']]);
+        assert.equal(f.overlay.current, null);
+    }
+});
+
+test('a renderer timeout can fall back only while its authenticated top document still answers', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const intact of [false, true]) {
+        const f = fixture();
+        const opened = f.overlay.open(f.source, 'gesture', Date.now());
+        const nonce = await f.probe;
+        const host = f.tabOnly('original');
+        await f.overlay.receive(bridge(nonce, 'probe'), host);
+        await f.overlay.receive(bridge(nonce, 'host'), host);
+        f.overlay.sourceChanged(f.source.id, { status: 'loading' }, f.source);
+        const send = f.api.tabs.sendMessage;
+        f.api.tabs.sendMessage = (id, message, target) => {
+            if (message.action !== 'confirm-document') return send(id, message, target);
+            assert.deepEqual(target, { documentId: host.documentId });
+            return Promise.resolve(intact);
+        };
+        t.mock.timers.tick(1501);
+        assert.equal(await opened, !intact);
+        assert.deepEqual(f.steps, intact ? [] : [['lost', 'gesture']]);
+    }
+});
+
+test('a mounted picker follows continuous same-document routes only after the bound host confirms the live source', async () => {
+    for (const failure of [null, 'document-replaced', 'departed', 'permission-removed', 'navigation-pending']) {
+        const f = fixture();
+        let live = { ...f.source };
+        let focused = true;
+        f.api.windows.get = async () => ({ type: 'normal', focused, incognito: false, tabs: [live] });
+        const opened = f.overlay.open(f.source, 'gesture', Date.now());
+        const nonce = await f.probe;
+        const host = f.tabOnly('top-host');
+        await f.overlay.receive(bridge(nonce, 'probe'), host);
+        await f.overlay.receive(bridge(nonce, 'host'), host);
+        await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer);
+        await f.overlay.receive(bridge(nonce, 'interactive'), f.renderer);
+        assert.equal(await opened, true);
+        live = { ...live, url: 'https://source.test/new-path' };
+        let challenges = 0;
+        const send = f.api.tabs.sendMessage;
+        f.api.tabs.sendMessage = async (id, message, target) => {
+            if (message.action !== 'confirm-document') return send(id, message, target);
+            challenges++;
+            assert.deepEqual(target, { documentId: host.documentId });
+            assert.equal(message.origin, host.origin);
+            live = { ...live, url: 'https://source.test/new-path#again' };
+            if (failure === 'departed') focused = false;
+            if (failure === 'navigation-pending') live.pendingUrl = 'https://source.test/next';
+            return failure !== 'document-replaced';
+        };
+        f.api.permissions.contains = async () => failure !== 'permission-removed';
+        await f.overlay.sourceChanged(live.id, { url: live.url }, live);
+        assert.equal(challenges, 1);
+        assert.equal(await f.overlay.ownsGesture('gesture'), !failure);
+        if (!failure) assert.equal(f.overlay.current.source.url, live.url);
+        await f.overlay.close('gesture');
+    }
+});
+
+test('a URL update before the first host acknowledgement requires the original document to predate the command', async () => {
+    for (const scenario of ['same-document', 'new-document', 'restored-document']) {
+        const f = fixture();
+        const initial = { ...f.source };
+        const live = { ...initial, url: initial.url + '#jump' };
+        let at = initial;
+        f.api.windows.get = async () => ({ type: 'normal', focused: true, incognito: false, tabs: [at] });
+        let mount;
+        const mounted = new Promise(resolve => { mount = resolve; });
+        const invokedAt = Date.now();
+        f.api.tabs.sendMessage = async (_id, message, target) => {
+            if (message.action === 'mount') mount(message.nonce);
+            if (message.action === 'confirm-document') {
+                assert.deepEqual(target, { documentId: 'candidate-host' });
+                assert.equal(message.before, invokedAt);
+                return scenario !== 'restored-document';
+            }
+            return true;
+        };
+        const opened = f.overlay.openSearch(initial, undefined, invokedAt);
+        const nonce = await mounted;
+        at = live;
+        await f.overlay.sourceChanged(live.id, { url: live.url }, live);
+        const sender = { ...f.tabOnly('candidate-host'), tab: live, url: scenario === 'new-document' ? live.url : initial.url };
+        const accepted = await f.overlay.receive(bridge(nonce, 'host'), sender);
+        assert.equal(accepted.success === false, scenario !== 'same-document');
+        if (scenario === 'same-document') {
+            assert.equal(f.overlay.current.source.url, live.url);
+            await f.overlay.close(f.overlay.current.token);
+        }
+        await opened;
+    }
 });
 
 test('a missing search listener is attached once and mounted only in the recovered top document', async () => {
@@ -362,7 +516,7 @@ test('a Chrome host grant is preserved for each explicitly enabled feature', asy
     assert.deepEqual(removals, [{ permissions: ['scripting'] }, { origins: ['<all_urls>'] }]);
 });
 
-function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = false } = {}) {
+function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = false, parsedAt, visibleAt } = {}) {
     const keys = new Map();
     const messages = [];
     const window = { addEventListener(type, listener) { keys.set(type, listener); } };
@@ -372,7 +526,7 @@ function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = fa
     } } : window;
     let receive;
     const timeOrigin = 100_000;
-    let now = timeOrigin + 50;
+    let now = timeOrigin;
     let focused = true;
     const chrome = {
         extension: { inIncognitoContext: false },
@@ -385,8 +539,12 @@ function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = fa
     };
     const script = readFileSync(new URL('../../public/tab-switcher-inline.js', import.meta.url), 'utf8');
     runInNewContext(script, { window, chrome, location: new URL(href), navigator: { platform: 'MacIntel' },
-        document: { addEventListener() {}, hasFocus: () => focused }, Date: { now: () => now },
-        performance: { timeOrigin, now: () => now - timeOrigin } });
+        document: { visibilityState: 'visible', addEventListener() {}, hasFocus: () => focused }, Date: { now: () => now },
+        performance: { timeOrigin, now: () => now - timeOrigin, getEntriesByType(type) {
+            if (type === 'navigation') return [{ domInteractive: parsedAt }];
+            return visibleAt === undefined ? [] : [{ startTime: visibleAt }];
+        } } });
+    now += 50;
     const option = (type, extra) => keys.get(type)({
         key: 'Alt', altKey: type === 'keydown', isTrusted: true, timeStamp: now - timeOrigin, ...extra,
     });
@@ -397,11 +555,90 @@ function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = fa
     };
     return {
         messages, keys, option, probe,
+        confirmFallback(pressedAt, url = href) {
+            let confirmed;
+            receive({ ...bridge('test', 'confirm-fallback'), pressedAt, url }, { id: chrome.runtime.id }, value => { confirmed = value; });
+            return confirmed;
+        },
         follow: pressedAt => receive({ ...bridge('focus-transfer', 'follow-release'), pressedAt }, { id: chrome.runtime.id }, () => {}),
         now: () => now, advance: ms => { now += ms; },
         blur: () => { focused = false; keys.get('blur')(); },
     };
 }
+
+test('a native fallback can only continue on the visible original top document', () => {
+    const frame = preloadedFrame();
+    const pressedAt = frame.now();
+    assert.equal(frame.confirmFallback(pressedAt), true);
+    assert.equal(frame.confirmFallback(pressedAt, 'https://source.test/elsewhere'), false);
+    const child = preloadedFrame({ topUrl: 'https://source.test/page' });
+    assert.equal(child.confirmFallback(pressedAt), false);
+    frame.advance(5);
+    frame.keys.get('pageshow')({ isTrusted: true, persisted: true });
+    assert.equal(frame.confirmFallback(pressedAt), false);
+});
+
+test('a late attachment cannot claim a cached document newly made visible after invocation', () => {
+    const late = preloadedFrame({ parsedAt: 2, visibleAt: 45 });
+    assert.equal(late.confirmFallback(late.now() - 10), false);
+    assert.equal(late.confirmFallback(late.now()), true);
+});
+
+test('a lost probe rechecks the live top document even if Chrome has not announced its reload', async () => {
+    const f = fixture();
+    let verify;
+    let intact = true;
+    const pressedAt = Date.now();
+    f.api.tabs.sendMessage = async (id, message, options) => {
+        if (message.action === 'probe') throw new Error('Receiving end does not exist');
+        assert.equal(id, f.source.id);
+        assert.equal(message.action, 'confirm-fallback');
+        assert.equal(message.url, f.source.url);
+        assert.equal(message.pressedAt, pressedAt);
+        assert.deepEqual(options, { frameId: 0 });
+        return intact;
+    };
+    assert.equal(await f.overlay.open(f.source, 'cold-command', pressedAt, guard => { verify = guard; }), false);
+    assert.equal(await verify(), true);
+    intact = false;
+    assert.equal(await verify(), false);
+});
+
+test('a missing fallback listener is repaired once and can only confirm its exact original document', async () => {
+    for (const intact of [true, false]) {
+        const f = fixture();
+        let verify;
+        let injections = 0;
+        f.api.tabs.sendMessage = async (_id, message, options) => {
+            if (message.action === 'probe' || !options.documentId) throw new Error('Receiving end does not exist');
+            assert.equal(message.action, 'confirm-fallback');
+            assert.equal(options.documentId, 'repaired-top');
+            return intact;
+        };
+        f.api.scripting.executeScript = async spec => {
+            injections++;
+            assert.deepEqual(spec.target, { tabId: f.source.id, frameIds: [0] });
+            assert.deepEqual(spec.files, ['tab-switcher-inline.js']);
+            return [{ frameId: 0, documentId: 'repaired-top' }];
+        };
+        assert.equal(await f.overlay.open(f.source, 'test', Date.now(), guard => { verify = guard; }), false);
+        assert.equal(await verify(), intact);
+        assert.equal(await verify(), intact);
+        assert.equal(injections, 1);
+    }
+});
+
+test('a newly active top document rejects a delayed probe instead of opening a fallback', async () => {
+    const frame = preloadedFrame();
+    frame.keys.get('pageshow')({ isTrusted: true, persisted: true });
+    assert.equal(frame.probe(undefined, frame.now() - 1), 'document-replaced');
+    assert.deepEqual(frame.messages, []);
+    const f = fixture();
+    const send = f.api.tabs.sendMessage;
+    f.api.tabs.sendMessage = (...args) => args[1].action === 'probe' ? Promise.resolve('document-replaced') : send(...args);
+    assert.equal(await f.overlay.open(f.source, 'departed-gesture', Date.now()), true);
+    assert.deepEqual(f.steps, [['lost', 'departed-gesture']]);
+});
 
 test('origin fallback installs no listeners in top-level, opaque, unrelated or non-web contexts', () => {
     const topUrl = 'https://source.test/page';
@@ -502,7 +739,7 @@ test('a long-stalled command cannot replay an old completed Option press', () =>
 test('expired, interrupted, blurred, or ambiguous source Options cannot stand in for a new switcher gesture', () => {
     for (const interrupt of [
         frame => frame.advance(1100),
-        frame => frame.keys.get('keydown')({ key: 'j', altKey: false, isTrusted: true }),
+        frame => frame.keys.get('keydown')({ key: 'j', altKey: false, isTrusted: true, timeStamp: 51 }),
         frame => frame.keys.get('pointerdown')({ isTrusted: true }),
         frame => { frame.advance(1); frame.option('keydown'); frame.option('keyup'); },
         frame => frame.blur(),
@@ -525,6 +762,38 @@ test('a fresh held Option after a bare modifier tap can own the current shortcut
     assert.equal(frame.probe(), true);
     frame.option('keyup');
     assert.deepEqual(frame.messages, ['probe', 'release']);
+});
+
+test('an Option-click preserves a real hold through either side of the worker probe', () => {
+    for (const released of [false, true]) {
+        const frame = preloadedFrame();
+        const click = () => frame.keys.get('pointerdown')({ isTrusted: true, altKey: true });
+        click();
+        assert.equal(frame.probe(), undefined);
+        frame.option('keydown');
+        click();
+        if (released) frame.option('keyup');
+        assert.equal(frame.probe(), true);
+        if (!released) frame.option('keyup');
+        assert.deepEqual(frame.messages, released ? ['released-probe'] : ['probe', 'release']);
+    }
+    const frame = preloadedFrame();
+    frame.option('keydown');
+    frame.keys.get('pointerdown')({ isTrusted: true, altKey: false });
+    assert.equal(frame.probe(), undefined);
+});
+
+test('Option is tracked across overlapping modifiers and their stale replays', () => {
+    for (const modifier of ['metaKey', 'ctrlKey']) {
+        const frame = preloadedFrame();
+        frame.option('keydown', { [modifier]: true });
+        const pressedAt = frame.now();
+        frame.advance(10);
+        frame.option('keyup');
+        frame.keys.get('keydown')({ key: modifier === 'metaKey' ? 'Meta' : 'Control', isTrusted: true, timeStamp: 0 });
+        assert.equal(frame.probe(undefined, pressedAt), true);
+        assert.deepEqual(frame.messages, ['released-probe']);
+    }
 });
 
 test('a non-Option Chrome shortcut falls back even after a recent Option event', async () => {

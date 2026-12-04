@@ -16,6 +16,47 @@ export function attachInlineListener(chromeApi, tabId, allFrames = false) {
         files: [INLINE_SCRIPT_FILE], injectImmediately: true });
 }
 
+// Executed once on invocation from a focused child, then in that exact document
+// on close. The element reference stays in Chrome's isolated world.
+function childSearchFocus(nonce, action) {
+    if (window === window.top || chrome.extension.inIncognitoContext || window.origin === 'null') return false;
+    let web = location;
+    if (!/^https?:$/.test(web.protocol)) {
+        // Match the same-origin embedded editor scope of the isolated listener.
+        const inherited = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(location.href);
+        if (!inherited && location.protocol !== 'blob:') return false;
+        try {
+            web = window.top.location;
+            if (!/^https?:$/.test(web.protocol) || (location.protocol === 'blob:' && location.origin !== web.origin)) return false;
+        } catch {
+            return false;
+        }
+    }
+    if (['https://chrome.google.com', 'https://chromewebstore.google.com'].includes(web.origin)) return false;
+    if (action !== 'save') {
+        const saved = globalThis.prismArcSearchFocus;
+        if (saved?.nonce !== nonce) return false;
+        delete globalThis.prismArcSearchFocus;
+        const element = saved.element.deref();
+        if (action === 'restore' && document.hasFocus() && document.activeElement === document.body && element?.isConnected) {
+            element.focus({ preventScroll: true });
+        }
+        return true;
+    }
+    if (!document.hasFocus()) return false;
+    let element = document.activeElement;
+    while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+    if (!element || ['IFRAME', 'FRAME', 'BODY', 'HTML'].includes(element.tagName)) return false;
+    globalThis.prismArcSearchFocus = { nonce, element: new WeakRef(element) };
+    return true;
+}
+
+export async function updateChildSearchFocus(chromeApi, tabId, nonce, action, documentId) {
+    const target = action === 'save' ? { tabId, allFrames: true } : { tabId, documentIds: [documentId] };
+    const matches = await chromeApi.scripting.executeScript({ target, func: childSearchFocus, args: [nonce, action] }).catch(() => []);
+    return matches.find(frame => frame.frameId > 0 && frame.result === true)?.documentId;
+}
+
 export function registerInlineSwitcher(chromeApi, permissionChanged) {
     let work = Promise.resolve();
     async function configure(rearm) {

@@ -17,12 +17,15 @@ const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const labels = { tab: 'Open tab', bookmark: 'Bookmark', history: 'History' };
 let contextReady, sendInline, fullscreenSurface;
 let context, filtered = [], selected = 0, version = 0, timer, activating = false, deleting = false, deleteFeedback = null;
+let nativeRefreshPending = false;
+let routeRefresh;
 let selectionExplicit = false;
 let confirmingHistory = false;
 let pointer = { x: -1, y: -1 };
 let historyExit, pendingDeletion;
 
 function closePicker() {
+    routeRefresh = null;
     if (sendInline) {
         document.documentElement.removeAttribute('data-picker-ready');
         return sendInline('dismiss');
@@ -138,7 +141,14 @@ async function activate(index, newTab = false) {
     if (!item || activating || deleting) return;
     const searchingGoogle = item.source === 'google';
     const openingUrl = item.source === 'url';
-    if (isSearchAction(item) ? item.query !== input.value.trim() : results.getAttribute('aria-busy') !== 'false') return;
+    if (isSearchAction(item)) {
+        if (item.query !== input.value.trim()) return;
+    } else if (results.getAttribute('aria-busy') !== 'false') {
+        // A page can update its address between displaying a result and Enter.
+        // Honor the choice only if this same-query refresh confirms its destination.
+        if (routeRefresh) routeRefresh.choice = { item, newTab };
+        return;
+    }
     activating = true;
     ++version;
     clearTimeout(timer);
@@ -479,9 +489,10 @@ function retainMatchingRows(query) {
     });
 }
 
-function requestSearch(delay = 120, preserveSelection = false) {
+function requestSearch(delay = 120, preserveSelection = false, routeOnly = false) {
     if (activating) return;
     const request = ++version;
+    routeRefresh = routeOnly && !results.hasAttribute('data-typing') ? {} : null;
     const query = input.value;
     clearTimeout(timer);
     const started = results.hasAttribute('aria-busy');
@@ -500,6 +511,8 @@ function requestSearch(delay = 120, preserveSelection = false) {
     const preserveNativeSelection = preserveSelection && !results.hasAttribute('data-typing');
     if (deleting) { setStatus('Deleting from browser history…'); return; }
     timer = setTimeout(async () => {
+        // Chrome changes delivered before this lookup starts are included in it.
+        nativeRefreshPending = false;
         try {
             context = await contextReady;
             if (!context) throw new Error('No browser window');
@@ -513,8 +526,15 @@ function requestSearch(delay = 120, preserveSelection = false) {
                 // A native event may schedule a fresher lookup during the exit.
                 if (request !== version || activating) return;
             }
+            const choice = routeRefresh?.choice;
+            routeRefresh = null;
             render(response, query, preserveNativeSelection);
             clearHistoryExit();
+            if (choice && query === input.value) {
+                const index = filtered.findIndex(item => item.id === choice.item.id &&
+                    item.url === choice.item.url && item.tabId === choice.item.tabId);
+                if (index >= 0) activate(index, choice.newTab);
+            }
         } catch {
             if (request !== version || activating) return;
             if (historyExit || results.hasAttribute('data-typing')) {
@@ -529,6 +549,8 @@ function requestSearch(delay = 120, preserveSelection = false) {
             results.removeAttribute('data-typing');
             results.setAttribute('aria-busy', 'false');
             setStatus(deleteFeedback?.error ? `${deleteFeedback.text} Could not refresh results. Reopen the palette.` : 'Could not search Chrome. Reopen the palette to try again.', true);
+        } finally {
+            if (request === version && nativeRefreshPending && !activating && !deleting) requestSearch(0, true, true);
         }
     }, delay);
 }
@@ -610,15 +632,29 @@ function startPicker(windowId, inlineClient, incognito = false, deletion, surfac
         }
     });
     const refresh = () => { if (!deleting) requestSearch(160, true); };
-    for (const event of [chrome.tabs.onCreated, chrome.tabs.onRemoved, chrome.tabs.onUpdated,
+    const refreshRoute = () => {
+        if (activating || deleting) return;
+        if (historyExit) return refresh();
+        // A busy page can change its URL faster than a debounce interval.
+        // Complete the current lookup and coalesce subsequent events into one follow-up.
+        if (results.getAttribute('aria-busy') === 'true') nativeRefreshPending = true;
+        else requestSearch(0, true, true);
+    };
+    chrome.tabs.onUpdated.addListener(refreshRoute);
+    chrome.history?.onVisited?.addListener(refreshRoute);
+    for (const event of [chrome.tabs.onCreated, chrome.tabs.onRemoved,
         chrome.bookmarks.onCreated, chrome.bookmarks.onRemoved, chrome.bookmarks.onChanged,
-        chrome.bookmarks.onMoved, chrome.history?.onVisited, chrome.history?.onVisitRemoved]) event?.addListener(refresh);
+        chrome.bookmarks.onMoved, chrome.history?.onVisitRemoved]) event?.addListener(refresh);
     function focusInput() {
         if (activating) return;
         input.focus({ preventScroll: true });
         if (inlineClient && document.hasFocus() && document.activeElement === input) inlineClient('focused');
     }
     window.addEventListener('focus', focusInput);
+    if (inlineClient) window.addEventListener('blur', () => {
+        // Moving between controls in this document keeps its window focused.
+        setTimeout(() => { if (!activating && !document.hasFocus()) inlineClient('focus-lost'); }, 0);
+    });
     if (inlineClient || surface === 'tab') {
         document.addEventListener('pointerdown', event => {
             if (event.isTrusted && !event.target.closest('.palette')) closePicker();

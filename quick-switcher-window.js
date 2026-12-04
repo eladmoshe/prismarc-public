@@ -214,6 +214,7 @@ export function confirmQuickSwitcherDeletion(chromeApi, tab, draft, verify) {
 }
 
 export function toggleQuickSwitcher(chromeApi = globalThis.chrome, sourceWindowId, overlay) {
+    const invokedAt = Date.now();
     return run(async () => {
         let source;
         if (Number.isInteger(sourceWindowId) && sourceWindowId >= 0) {
@@ -259,7 +260,7 @@ export function toggleQuickSwitcher(chromeApi = globalThis.chrome, sourceWindowI
             }
         }
         if (overlay && active) {
-            if (await overlay.openSearch(active, trace).catch(() => {
+            if (await overlay.openSearch(active, trace, invokedAt).catch(() => {
                 trace?.('overlay-error');
                 return false;
             })) {

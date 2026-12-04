@@ -204,9 +204,11 @@ export class TabSwitcher {
             selectedId: tabIds[1],
             incognito: false,
         };
+        let verifyFallback;
         if (this.overlay && source) {
             let prepared = false;
-            const prepare = async () => {
+            const prepare = async verify => {
+                verifyFallback = verify;
                 await this.save({ ...session, surface: 'overlay' });
                 prepared = true;
             };
@@ -221,6 +223,7 @@ export class TabSwitcher {
                 return;
             }
             if (opened === 'released') {
+                if (!await this.canOpenFallback(verifyFallback, trace)) return;
                 trace?.('released-before-fallback');
                 return this.finish({ ...session, surface: 'overlay' }, session.selectedId);
             }
@@ -232,7 +235,7 @@ export class TabSwitcher {
         }
         if (window.state === 'fullscreen') {
             try {
-                await this.openFullscreen(session, source, trace);
+                await this.openFullscreen(session, source, trace, verifyFallback);
             } catch (error) {
                 trace?.('popup-failed');
                 await this.clear();
@@ -240,10 +243,17 @@ export class TabSwitcher {
             }
             return;
         }
-        await this.openPopup(session, window, trace);
+        await this.openPopup(session, window, trace, verifyFallback);
     }
 
-    async openFullscreen(session, source, trace) {
+    async canOpenFallback(verifyFallback, trace) {
+        if (!verifyFallback || await verifyFallback()) return true;
+        trace?.('source-changed');
+        await this.clear();
+        return false;
+    }
+
+    async openFullscreen(session, source, trace, verifyFallback) {
         trace?.('fullscreen-fallback');
         if (!await activeSwitcherSource(this.chrome, source)) {
             trace?.('source-changed');
@@ -251,7 +261,7 @@ export class TabSwitcher {
         }
         const toolbar = { ...session, surface: 'toolbar' };
         await this.save(toolbar);
-        if (await openPickerToolbar(this.chrome, source.id, source.windowId, this.fullscreenUrl(toolbar))) {
+        if (await openPickerToolbar(this.chrome, source.id, source.windowId, this.fullscreenUrl(toolbar), verifyFallback)) {
             trace?.('toolbar-opened');
             return;
         }
@@ -261,6 +271,7 @@ export class TabSwitcher {
             trace?.('source-changed');
             return this.clear();
         }
+        if (!await this.canOpenFallback(verifyFallback, trace)) return;
         const fallback = { ...session, surface: 'tab' };
         const tab = await this.chrome.tabs.create({ windowId: source.windowId, openerTabId: source.id,
             active: true, url: this.fullscreenUrl(fallback) });
@@ -273,10 +284,11 @@ export class TabSwitcher {
         }
     }
 
-    async openPopup(session, window, trace) {
-        trace?.('popup-requested');
+    async openPopup(session, window, trace, verifyFallback) {
         try {
             await this.save(session);
+            if (!await this.canOpenFallback(verifyFallback, trace)) return;
+            trace?.('popup-requested');
             const { width, height } = recentTabsPopupSize(session.tabIds.length, window);
             const options = {
                 url: this.pageUrl(session.token), type: 'popup', focused: true,
@@ -290,6 +302,7 @@ export class TabSwitcher {
                 });
             } catch (error) {
                 if (!/bounds.*visible screen space/i.test(error.message)) throw error;
+                if (!await this.canOpenFallback(verifyFallback, trace)) return;
                 trace?.('popup-bounds-retry');
                 await this.chrome.windows.create(options);
             }
@@ -359,7 +372,7 @@ export class TabSwitcher {
     inlineInput(token, action) {
         return this.run(async () => {
             const session = await this.session();
-            if (session?.surface !== 'overlay' || session.token !== token || !this.overlay?.ownsGesture(token)) return;
+            if (session?.surface !== 'overlay' || session.token !== token || !await this.overlay?.ownsGesture(token)) return;
             if (action === 'commit') await this.finish(session, session.selectedId);
             else if (action === 'cancel') await this.finish(session);
             else if (action === 'next' || action === 'previous') await this.move(session, action === 'next' ? 1 : -1);

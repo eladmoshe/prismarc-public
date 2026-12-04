@@ -2,11 +2,12 @@
 // installed until Chrome opens that document and restores the sidebar action.
 let opening = Promise.resolve();
 
-export function openPickerToolbar(chromeApi, tabId, windowId, url) {
+export function openPickerToolbar(chromeApi, tabId, windowId, url, verifySource) {
     if (!chromeApi.action?.openPopup) return Promise.resolve(false);
     const result = opening.then(async () => {
         try {
             await chromeApi.action.setPopup({ tabId, popup: url });
+            if (verifySource && !await verifySource()) return false;
             await chromeApi.action.openPopup({ windowId });
             return true;
         } catch {

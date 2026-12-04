@@ -273,6 +273,27 @@ test('an observed source release selects the highlighted tab after an unsuccessf
     assert.equal(f.state(), undefined);
 });
 
+test('an eligible original page must survive the final native session write', async () => {
+    const f = fixture();
+    f.windows[0].focused = true;
+    f.lookup(1).active = true;
+    let sameDocument = true;
+    const set = f.chrome.storage.session.set;
+    f.chrome.storage.session.set = async values => {
+        await set(values);
+        const session = values[TAB_SWITCHER_SESSION];
+        if (session && !session.surface) sameDocument = false;
+    };
+    const overlay = { isOnTab: () => false, async open(_source, _token, _pressedAt, prepare) {
+        await prepare(async () => sameDocument);
+        return false;
+    } };
+    await new TabSwitcher(f.chrome, undefined, overlay).invoke({ ...f.lookup(1) });
+    assert.equal(sameDocument, false);
+    assert.equal(f.picker(), undefined);
+    assert.equal(f.state(), undefined);
+});
+
 test('Recent Tabs uses the native window when the active source cannot present an overlay', async () => {
     const f = fixture();
     f.windows[0].focused = true;

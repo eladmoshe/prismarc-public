@@ -37,11 +37,18 @@
     let lastOptionUpStamp = -Infinity;
     let sheet;
     let mounting;
+    // A late attachment can still identify an already-parsed document. At
+    // document_start the script's own arrival marks the active document.
+    const parsedAt = performance.getEntriesByType?.('navigation')[0]?.domInteractive;
+    // A late attachment can also land on a restored, previously hidden
+    // document. Chrome's visibility timing predates this isolated listener.
+    const visibleAt = parsedAt && performance.getEntriesByType('visibility-state').at(-1)?.startTime;
+    let activeSince = parsedAt ? performance.timeOrigin + Math.max(parsedAt, visibleAt || 0) : Date.now();
     let enabled = true;
     globalThis.prismArcInlineActivate = () => { enabled = true; };
 
-    function send(action, nonce) {
-        return chrome.runtime.sendMessage({ type, action, nonce }).catch(() => null);
+    function send(action, nonce, extra) {
+        return chrome.runtime.sendMessage({ type, action, nonce, ...extra }).catch(() => null);
     }
 
     function focusedElement() {
@@ -50,25 +57,31 @@
         return active;
     }
 
+    function inFront(host) {
+        const view = window.visualViewport;
+        const x = view.offsetLeft + view.width / 2;
+        const y = view.offsetTop + view.height / 2;
+        return document.elementFromPoint(x, y) === host;
+    }
+
     function presentFrame(picker) {
         const { host, dialog, frame } = picker;
         frame.style.visibility = 'visible';
         frame.style.pointerEvents = 'auto';
-        const inFront = () => document.elementFromPoint(innerWidth / 2, innerHeight / 2) === host;
         // A page's modal or fullscreen subtree can make a sibling popover inert.
         // Promote the same extension frame without navigating or replacing it.
-        if (inFront()) return true;
+        if (inFront(host)) return true;
         if (!dialog.matches(':modal')) {
             host.removeAttribute('popover');
             dialog.close();
             dialog.showModal();
-            if (inFront()) return true;
+            if (inFront(host)) return true;
         }
         frame.style.visibility = 'hidden';
         return false;
     }
 
-    function hide(nonce) {
+    function hide(nonce, restoreFocus = true) {
         if (mounting === nonce) mounting = null;
         let previousFocus = watch?.nonce === nonce ? watch.focus : null;
         if (watch?.nonce === nonce) {
@@ -77,24 +90,26 @@
         }
         if (releaseFollow === nonce) releaseFollow = null;
         if (sheet?.nonce === nonce) {
-            const { host, frame, dialog, observer, port, heartbeat } = sheet;
-            if (focusedElement() === host) {
+            const { host, frame, dialog, observer, port, heartbeat, listeners } = sheet;
+            if (restoreFocus && focusedElement() === host) {
                 previousFocus = sheet.focus || previousFocus;
                 if (sheet.search) frame.blur();
             }
             sheet = null;
+            listeners.abort();
             observer.disconnect();
             clearInterval(heartbeat);
-            if (dialog.open) dialog.close();
+            if (restoreFocus && dialog.open) dialog.close();
             host.remove();
             port.disconnect();
         }
-        if (previousFocus?.isConnected && previousFocus !== document.body) {
-            requestAnimationFrame(() => {
+        if (restoreFocus && previousFocus?.isConnected && previousFocus !== document.body) {
+            return new Promise(resolve => requestAnimationFrame(() => {
                 if (document.hasFocus() && document.activeElement === document.body) {
                     previousFocus.focus({ preventScroll: true });
                 }
-            });
+                resolve();
+            }));
         }
     }
 
@@ -113,7 +128,18 @@
         host.style.cssText = layerStyle;
         dialog.style.cssText = layerStyle;
         // Both picker documents use this same canvas scheme so Chromium can composite them transparently.
-        frame.style.cssText = 'all:initial;color-scheme:only light;display:block;width:100%;height:100%;border:0;visibility:hidden;pointer-events:auto;';
+        frame.style.cssText = 'all:initial;color-scheme:only light;position:absolute;display:block;border:0;visibility:hidden;pointer-events:auto;';
+        const view = window.visualViewport;
+        const fitViewport = () => {
+            frame.style.left = view.offsetLeft + 'px';
+            frame.style.top = view.offsetTop + 'px';
+            frame.style.width = view.width + 'px';
+            frame.style.height = view.height + 'px';
+        };
+        const listeners = new AbortController();
+        view.addEventListener('scroll', fitViewport, { signal: listeners.signal });
+        view.addEventListener('resize', fitViewport, { signal: listeners.signal });
+        fitViewport();
         frame.addEventListener('load', () => {
             if (sheet?.nonce !== nonce) return;
             const dynamicOrigin = frame.src.slice(0, frame.src.lastIndexOf('/'));
@@ -137,8 +163,16 @@
         const keepPresent = () => {
             try { port.postMessage(nonce); } catch { hide(nonce); }
         };
-        sheet = { nonce, host, frame, search, dialog, observer, port, fullscreen: document.fullscreenElement,
+        sheet = { nonce, host, frame, search, dialog, observer, port, listeners, fullscreen: document.fullscreenElement,
             heartbeat: setInterval(keepPresent, 20_000) };
+        // If a new page modal takes focus above a visible picker, cancel while
+        // the page owns the keyboard. Never commit a hidden selection behind it.
+        document.addEventListener('focusin', () => {
+            if (sheet?.nonce === nonce && sheet.visible && !inFront(host)) {
+                sheet.visible = false;
+                send('focus-lost', nonce);
+            }
+        }, { capture: true, signal: listeners.signal });
         port.onDisconnect.addListener(() => hide(nonce));
         keepPresent();
         document.documentElement.append(host);
@@ -164,12 +198,12 @@
         if (isOption(event)) {
             // Chrome can replay the original Option-down after delivering its
             // release, even with repeat=false. Compare raw document timestamps.
-            if (event.timeStamp <= lastOptionUpStamp || event.repeat || event.ctrlKey || event.metaKey) return;
+            if (event.timeStamp <= lastOptionUpStamp || event.repeat) return;
             if (gesture && !gesture.ended && event.timeStamp <= gesture.startStamp) return;
             const started = inputTime(event);
             const ambiguous = Boolean(gesture && !gesture.used && gesture.ended && started - gesture.ended <= releaseFreshMs);
             gesture = { started, startStamp: event.timeStamp, ended: 0, used: false, ambiguous };
-        } else if (gesture?.ended) {
+        } else if (gesture?.ended && event.timeStamp > lastOptionUpStamp) {
             gesture = null;
         }
     }, true);
@@ -188,14 +222,19 @@
         }
     }, true);
     if (recentKeys) window.addEventListener('pointerdown', event => {
-        if (event.isTrusted && !watch) gesture = null;
+        // A click can interrupt a finished tap while the worker is waking,
+        // but a click with Option still held belongs to the same physical hold.
+        if (event.isTrusted && !watch && (gesture?.ended || !event.altKey)) gesture = null;
     }, true);
-    function deactivate() {
-        enabled = false;
-        if (sheet) hide(sheet.nonce);
-        if (watch) hide(watch.nonce);
+    function clearDocumentState(restoreFocus) {
+        if (sheet) hide(sheet.nonce, restoreFocus);
+        if (watch) hide(watch.nonce, restoreFocus);
         gesture = watch = mounting = releaseFollow = null;
         lastOptionUp = lastOptionUpStamp = -Infinity;
+    }
+    function deactivate() {
+        enabled = false;
+        clearDocumentState(true);
     }
     window.addEventListener('blur', () => {
         if (watch || releaseFollow) send('key-blurred', watch?.nonce || releaseFollow);
@@ -208,11 +247,17 @@
         // Entry can be queued before mount and delivered after the picker opens.
         if (sheet && document.fullscreenElement !== sheet.fullscreen) send('lost', sheet.nonce);
     });
-    window.addEventListener('pagehide', () => {
+    window.addEventListener('pagehide', event => {
+        if (!event.isTrusted) return;
+        activeSince = Infinity;
         if (sheet) send('lost', sheet.nonce);
         if (watch && window.top !== window) send('key-lost', watch.nonce);
-        gesture = null;
+        // A cached document can freeze before the worker's close reply arrives.
+        clearDocumentState(false);
+        delete globalThis.prismArcSearchFocus;
     });
+    window.addEventListener('pageshow', event => { if (event.isTrusted && event.persisted) activeSince = Date.now(); });
+    document.addEventListener('prerenderingchange', () => { activeSince = Date.now(); });
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local' || !changes.tabSwitcherInline) return;
         if (changes.tabSwitcherInline.newValue !== true) deactivate();
@@ -227,7 +272,11 @@
         if (typeof message.nonce !== 'string') return;
         const { action, nonce, pressedAt, page } = message;
         if (action === 'close') {
-            hide(nonce);
+            const restoring = hide(nonce, message.restoreFocus !== false);
+            if (restoring) {
+                restoring.then(() => respond(true));
+                return true;
+            }
             respond(true);
         } else if (action === 'forget-release') {
             if (releaseFollow === nonce) releaseFollow = null;
@@ -239,6 +288,10 @@
                 send('release-after-focus', nonce);
                 releaseFollow = null;
             }
+        } else if (enabled && action === 'probe' && window.top === window && activeSince > pressedAt) {
+            // A cold worker can first probe after a same-URL reload commits.
+            // The replacement saw no physical press and must not open a popup.
+            respond('document-replaced');
         } else if (enabled && action === 'probe' && gesture && !gesture.used && !(gesture.ambiguous && gesture.ended) &&
             document.hasFocus() && !document.hidden && !['IFRAME', 'FRAME'].includes(document.activeElement?.tagName) &&
             gesture.started <= pressedAt && (!gesture.ended ||
@@ -273,15 +326,21 @@
                 if (watch?.nonce === nonce) watch.open = true;
                 if (!sheet.search && sheet.dialog.matches(':modal')) sheet.frame.focus({ preventScroll: true });
                 sheet.frame.style.opacity = '';
+                sheet.visible = true;
             }
             respond(visible);
-        } else if (action === 'confirm-route') {
-            const owns = mounting === nonce || sheet?.nonce === nonce;
+        } else if (action === 'confirm-fallback') {
+            respond(Boolean(enabled && window.top === window && document.visibilityState === 'visible' &&
+                location.href === message.url && activeSince < pressedAt));
+        } else if (action === 'confirm-route' || action === 'confirm-document') {
+            const owns = mounting === nonce || sheet?.nonce === nonce || watch?.nonce === nonce;
             respond(Boolean(enabled && owns && window.top === window && document.visibilityState === 'visible' &&
-                location.href === message.url));
+                (message.before === undefined || activeSince < message.before) &&
+                (action === 'confirm-route' ? location.href === message.url : location.origin === message.origin)));
         } else if (action === 'mount' && enabled && window.top === window) {
             mounting = nonce;
-            send('host', nonce).then(response => {
+            const childFocused = page === 'quick-switcher.html' && ['IFRAME', 'FRAME'].includes(focusedElement()?.tagName);
+            send('host', nonce, { childFocused, newlyActive: activeSince > pressedAt }).then(response => {
                 if (response?.success && mounting === nonce) mount(nonce, page);
             }).finally(() => { if (mounting === nonce) mounting = null; });
             respond(true);
