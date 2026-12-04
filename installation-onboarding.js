@@ -178,7 +178,7 @@ async function loadShortcuts() {
         showShortcut('pin', pin);
         showShortcut('copy', copy);
 
-        el('quick-suggestion').textContent = mac ? '⌘⇧K' : 'Ctrl+Shift+K';
+        el('quick-suggestion').textContent = mac ? '⌃T' : 'Ctrl+Shift+K';
         el('recent-suggestion').textContent = mac ? '⌥A' : 'Ctrl+Shift+Y';
         el('quick-setup-note').hidden = Boolean(quick);
         el('recent-setup-note').hidden = Boolean(recent);

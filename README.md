@@ -64,7 +64,7 @@ To update, pull the latest source, run the install and build commands again, the
 ## First steps
 
 1. Select **+** beside the Space chips to create a Space. Drag tabs into it and right-click a tab to pin it.
-2. Click **Search anything** in the sidebar to try Quick Switcher. Open **Settings → Getting started** to see your assigned shortcuts and practice using them.
+2. Click **Search anything** in the sidebar to try Quick Switcher. Its default shortcut is **Control+T** on macOS and **Ctrl+Shift+K** on Windows and Linux. Open **Settings → Getting started** to see your assigned shortcuts and practice using them.
 3. On macOS, try **Option+A** for **Cycle through open tabs**, or keep **Option+Tab** if it already works. Tap the shortcut to return to your previous tab. Hold **Option** and repeat the shortcut to choose another, then release **Option** to switch.
 
 If a shortcut is missing or conflicts with Chrome, choose **Keyboard shortcuts…** from the active Space’s three-dot menu or **Settings → Recent Tabs & Quick Switcher**. Chrome opens its shortcut editor, where you can assign PrismArc commands. The getting-started guide is available anytime from PrismArc Settings.
