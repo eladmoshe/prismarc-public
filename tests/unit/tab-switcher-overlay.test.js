@@ -103,6 +103,58 @@ test('only a regular inherited child of the same web origin may claim the key in
     assert.equal(await opened, false);
 });
 
+test('only a proven side panel in the source window can complete a gesture before the webpage reveals it', async () => {
+    const f = fixture();
+    const proof = 'da625f8f-f041-4a5d-a033-ddc710b488a9';
+    const url = f.api.runtime.getURL('sidebar.html');
+    const sender = { id: 'prismarc', url, origin: 'chrome-extension://prismarc' };
+    let probed;
+    const probing = new Promise(resolve => { probed = resolve; });
+    const panelMessages = [];
+    f.api.runtime.getContexts = async filter => {
+        assert.deepEqual(filter.contextTypes, ['SIDE_PANEL']);
+        assert.equal(filter.incognito, false);
+        if (filter.documentUrls[0] === url) return [
+            { documentId: 'panel', windowId: -1 }, { documentId: 'other', windowId: 99 },
+        ];
+        return [{ documentId: filter.documentUrls[0] === url + '#' + proof ? 'panel' : 'other' }];
+    };
+    f.api.runtime.sendMessage = async message => {
+        panelMessages.push(message.action);
+        if (message.action === 'probe') {
+            assert.equal(message.windowId, f.source.windowId);
+            assert.equal(message.tabId, f.source.id);
+            assert.equal(message.sidebarKeys, true);
+            probed(message.nonce);
+        }
+        return true;
+    };
+    f.api.tabs.sendMessage = async (_id, message) => message.action !== 'probe';
+    const events = [];
+    const opened = f.overlay.open(f.source, 'sidebar-session', Date.now(), undefined, event => events.push(event));
+    const nonce = await probing;
+    const key = (action, sidebarProof = proof) => ({ ...bridge(nonce, action), sidebarProof });
+    for (const invalid of [{ ...sender, tab: f.source }, { ...sender, url: url + '?ordinary-tab' },
+        { ...sender, id: 'other-extension' }, { ...sender, origin: 'null' }]) {
+        assert.equal(await f.overlay.receive(key('released-probe'), invalid), undefined);
+    }
+    assert.equal(await f.overlay.receive(key('released-probe', '00000000-0000-0000-0000-000000000000'), sender), undefined);
+    assert.deepEqual(await f.overlay.receive(key('released-probe'), sender), {});
+    assert.equal(await f.overlay.receive(key('host'), sender), undefined);
+    assert.equal(await f.overlay.receive(key('renderer'), sender), undefined);
+    assert.equal(await f.overlay.receive(bridge(nonce, 'release'), sender), undefined);
+    await f.overlay.receive(bridge(nonce, 'host'), f.tabOnly('host'));
+    await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer);
+    await f.overlay.receive(bridge(nonce, 'interactive'), f.renderer);
+    assert.equal(await opened, true);
+    await f.overlay.receive(key('release'), sender);
+    assert.deepEqual(f.steps, [['sidebar-session', 'commit']]);
+    assert.deepEqual(events, ['overlay-started', 'sidebar-key-probe', 'modifier-released',
+        'host-accepted', 'renderer-accepted', 'overlay-visible']);
+    await f.overlay.close('sidebar-session');
+    assert.deepEqual(panelMessages, ['probe', 'armed', 'close']);
+});
+
 test('a trusted keyboard document can hand release observation to a newly focused frame', async () => {
     const f = fixture();
     const events = [];
@@ -516,7 +568,7 @@ test('a Chrome host grant is preserved for each explicitly enabled feature', asy
     assert.deepEqual(removals, [{ permissions: ['scripting'] }, { origins: ['<all_urls>'] }]);
 });
 
-function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = false, parsedAt, visibleAt } = {}) {
+function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = false, panelWindowId, parsedAt, visibleAt } = {}) {
     const keys = new Map();
     const messages = [];
     const window = { addEventListener(type, listener) { keys.set(type, listener); } };
@@ -530,12 +582,14 @@ function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = fa
     let focused = true;
     const chrome = {
         extension: { inIncognitoContext: false },
+        windows: { async getCurrent() { return { id: panelWindowId, focused: true }; } },
         runtime: {
-            id: 'prismarc',
+            id: 'prismarc', getURL: path => 'chrome-extension://prismarc/' + path,
+            getManifest: () => ({ background: { service_worker: 'background.js' } }),
             onMessage: { addListener(listener) { receive = listener; } },
             async sendMessage(message) { messages.push(message.action); },
         },
-        storage: { onChanged: { addListener() {} } },
+        storage: { onChanged: { addListener() {} }, local: { async get() { return { tabSwitcherInline: true }; } } },
     };
     const script = readFileSync(new URL('../../public/tab-switcher-inline.js', import.meta.url), 'utf8');
     runInNewContext(script, { window, chrome, location: new URL(href), navigator: { platform: 'MacIntel' },
@@ -555,6 +609,8 @@ function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = fa
     };
     return {
         messages, keys, option, probe,
+        panelMessage: (action, windowId, respond) => receive({ ...bridge('another-session', action), sidebarKeys: true,
+            pressedAt: now, windowId, tabId: 42 }, { id: chrome.runtime.id, url: chrome.runtime.getURL('background.js') }, respond),
         confirmFallback(pressedAt, url = href) {
             let confirmed;
             receive({ ...bridge('test', 'confirm-fallback'), pressedAt, url }, { id: chrome.runtime.id }, value => { confirmed = value; });
@@ -565,6 +621,21 @@ function preloadedFrame({ href = 'https://source.test/page', topUrl, denied = fa
         blur: () => { focused = false; keys.get('blur')(); },
     };
 }
+
+test('an unrelated side panel never answers broadcast probes, arm or close for another window', async () => {
+    const panel = preloadedFrame({ href: 'chrome-extension://prismarc/sidebar.html', panelWindowId: 7 });
+    await new Promise(resolve => setImmediate(resolve));
+    // Even if this document still reports focus and has a fresh Option-down,
+    // it must leave the response channel to the panel in window 8.
+    panel.option('keydown');
+    const responses = [];
+    for (const action of ['probe', 'armed', 'close']) {
+        assert.equal(panel.panelMessage(action, 8, value => responses.push(value)), undefined);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(responses, []);
+    assert.deepEqual(panel.messages, []);
+});
 
 test('a native fallback can only continue on the visible original top document', () => {
     const frame = preloadedFrame();

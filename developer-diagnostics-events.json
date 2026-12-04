@@ -34,6 +34,7 @@
     "reveal-timeout",
     "reveal-unconfirmed",
     "scripting-unavailable",
+    "sidebar-key-probe",
     "site-permission-missing",
     "source-changed",
     "toolbar-opened",

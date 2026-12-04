@@ -1,7 +1,9 @@
-// Runs only in Chrome's isolated world on opted-in, permitted web documents.
+// The webpage and extension sidebar share the same trusted Option gesture rules.
 (() => {
     if (chrome.extension.inIncognitoContext) return;
-    if (!/^https?:$/.test(location.protocol)) {
+    const sidebar = location.protocol === 'chrome-extension:' && window === window.top &&
+        location.href === chrome.runtime.getURL('sidebar.html');
+    if (!sidebar && !/^https?:$/.test(location.protocol)) {
         // Origin fallback can also select opaque documents. Only a same-origin
         // blank, srcdoc or blob child of an eligible website may watch a shortcut there.
         const inherited = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(location.href);
@@ -44,11 +46,17 @@
     // document. Chrome's visibility timing predates this isolated listener.
     const visibleAt = parsedAt && performance.getEntriesByType('visibility-state').at(-1)?.startTime;
     let activeSince = parsedAt ? performance.timeOrigin + Math.max(parsedAt, visibleAt || 0) : Date.now();
-    let enabled = true;
+    let enabled = !sidebar;
+    let panelWindow;
+    if (sidebar) {
+        chrome.windows.getCurrent().then(owner => { panelWindow = owner.id; });
+        chrome.storage.local.get('tabSwitcherInline').then(settings => { enabled = settings.tabSwitcherInline === true; });
+    }
     globalThis.prismArcInlineActivate = () => { enabled = true; };
 
     function send(action, nonce, extra) {
-        return chrome.runtime.sendMessage({ type, action, nonce, ...extra }).catch(() => null);
+        const panel = sidebar && watch?.proof ? { sidebarProof: watch.proof } : {};
+        return chrome.runtime.sendMessage({ type, action, nonce, ...panel, ...extra }).catch(() => null);
     }
 
     function focusedElement() {
@@ -251,7 +259,7 @@
         if (!event.isTrusted) return;
         activeSince = Infinity;
         if (sheet) send('lost', sheet.nonce);
-        if (watch && window.top !== window) send('key-lost', watch.nonce);
+        if (watch && (sidebar || window.top !== window)) send('key-lost', watch.nonce);
         // A cached document can freeze before the worker's close reply arrives.
         clearDocumentState(false);
         delete globalThis.prismArcSearchFocus;
@@ -261,10 +269,14 @@
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local' || !changes.tabSwitcherInline) return;
         if (changes.tabSwitcherInline.newValue !== true) deactivate();
+        else if (sidebar) enabled = true;
     });
 
     chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if (sender.id !== chrome.runtime.id || message?.type !== type) return;
+        if (sidebar && (!message.sidebarKeys || sender.tab ||
+            sender.url !== chrome.runtime.getURL(chrome.runtime.getManifest().background.service_worker))) return;
+        if (sidebar && (message.action === 'probe' ? panelWindow !== message.windowId : watch?.nonce !== message.nonce)) return;
         if (message.action === 'off') {
             deactivate();
             return;
@@ -288,7 +300,7 @@
                 send('release-after-focus', nonce);
                 releaseFollow = null;
             }
-        } else if (enabled && action === 'probe' && window.top === window && activeSince > pressedAt) {
+        } else if (enabled && action === 'probe' && !sidebar && window.top === window && activeSince > pressedAt) {
             // A cold worker can first probe after a same-URL reload commits.
             // The replacement saw no physical press and must not open a popup.
             respond('document-replaced');
@@ -296,20 +308,42 @@
             document.hasFocus() && !document.hidden && !['IFRAME', 'FRAME'].includes(document.activeElement?.tagName) &&
             gesture.started <= pressedAt && (!gesture.ended ||
                 (pressedAt - gesture.ended <= releaseFreshMs && Date.now() - gesture.ended <= maxReleasedAgeMs))) {
-            gesture.used = true;
-            watch = { nonce, focus: focusedElement() };
-            send(gesture.ended ? 'released-probe' : 'probe', nonce).then(reply => {
-                if (window === window.top || watch?.nonce !== nonce || !reply?.success) return;
-                watch.lifetime = chrome.runtime.connect({ name: 'recent-tabs-inline-keys' });
-                watch.lifetime.postMessage(nonce);
-            });
-            respond(true);
+            const claim = proof => {
+                gesture.used = true;
+                watch = { nonce, proof, focus: focusedElement() };
+                if (proof) history.replaceState(history.state, '', '#' + proof);
+                send(gesture.ended ? 'released-probe' : 'probe', nonce).then(reply => {
+                    if (proof && location.hash === '#' + proof) history.replaceState(history.state, '', location.pathname);
+                    if (watch?.nonce !== nonce) return;
+                    if (!reply?.success) {
+                        if (sidebar) hide(nonce);
+                        return;
+                    }
+                    if (!sidebar && window === window.top) return;
+                    if (sidebar && gesture?.ended) send('release', nonce);
+                    const name = sidebar ? 'recent-tabs-sidebar:' + proof : 'recent-tabs-inline-keys';
+                    watch.lifetime = chrome.runtime.connect({ name });
+                    watch.lifetime.postMessage(nonce);
+                });
+                respond(true);
+            };
+            if (sidebar) {
+                const pressed = gesture;
+                chrome.windows.getCurrent({ populate: true }).then(owner => {
+                    if (enabled && pressed === gesture && !pressed.used && document.hasFocus() && !document.hidden &&
+                        owner.focused && !owner.incognito && owner.id === message.windowId &&
+                        owner.tabs?.some(tab => tab.active && tab.id === message.tabId)) claim(crypto.randomUUID());
+                    else respond(false);
+                }).catch(() => respond(false));
+                return true;
+            }
+            claim();
         } else if (action === 'previewHint' && watch?.nonce === nonce) {
             watch.previewHint = message.visible === true;
             respond(true);
         } else if (action === 'armed' && watch?.nonce === nonce) {
-            watch.open = true;
-            respond(true);
+            watch.open = !sidebar || (document.hasFocus() && !document.hidden);
+            respond(watch.open);
         } else if (action === 'focus' && sheet?.nonce === nonce && sheet.search && sheet.host.isConnected) {
             sheet.focus = focusedElement();
             // Check the interactive surface while the renderer is transparent.
@@ -319,12 +353,12 @@
             if (visible) sheet.frame.focus({ preventScroll: true });
             respond(visible);
         } else if (action === 'show' && sheet?.nonce === nonce && sheet.host.isConnected &&
-            document.hasFocus() && (!sheet.search || focusedElement() === sheet.host)) {
+            (document.hasFocus() || (message.fromSidebar && !document.hidden)) && (!sheet.search || focusedElement() === sheet.host)) {
             sheet.focus ??= focusedElement();
             const visible = presentFrame(sheet);
             if (visible) {
                 if (watch?.nonce === nonce) watch.open = true;
-                if (!sheet.search && sheet.dialog.matches(':modal')) sheet.frame.focus({ preventScroll: true });
+                if (!sheet.search && (message.fromSidebar || sheet.dialog.matches(':modal'))) sheet.frame.focus({ preventScroll: true });
                 sheet.frame.style.opacity = '';
                 sheet.visible = true;
             }
@@ -337,7 +371,7 @@
             respond(Boolean(enabled && owns && window.top === window && document.visibilityState === 'visible' &&
                 (message.before === undefined || activeSince < message.before) &&
                 (action === 'confirm-route' ? location.href === message.url : location.origin === message.origin)));
-        } else if (action === 'mount' && enabled && window.top === window) {
+        } else if (action === 'mount' && !sidebar && enabled && window.top === window) {
             mounting = nonce;
             const childFocused = page === 'quick-switcher.html' && ['IFRAME', 'FRAME'].includes(focusedElement()?.tagName);
             send('host', nonce, { childFocused, newlyActive: activeSince > pressedAt }).then(response => {

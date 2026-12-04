@@ -31,10 +31,13 @@ export class TabSwitcherOverlay {
     register() {
         registerInlineSwitcher(this.chrome, () => this.reset());
         this.chrome.runtime.onConnect.addListener(port => {
-            const keyPort = port.name === 'recent-tabs-inline-keys';
-            if (!keyPort && port.name !== 'recent-tabs-inline-lifetime') return;
             const attempt = this.current;
-            if (!attempt || !this.matchesSource(attempt, port.sender) || port.sender.documentId !== (keyPort ? attempt.keyDocument : attempt.host)) {
+            const panelPort = Boolean(attempt?.sidebarProof && port.name === 'recent-tabs-sidebar:' + attempt.sidebarProof &&
+                this.isPanelSender(port.sender, attempt.sidebarProof));
+            const keyPort = panelPort || port.name === 'recent-tabs-inline-keys';
+            if (!keyPort && port.name !== 'recent-tabs-inline-lifetime') return;
+            if (!attempt || (!panelPort && (!this.matchesSource(attempt, port.sender) ||
+                port.sender.documentId !== (keyPort ? attempt.keyDocument : attempt.host)))) {
                 port.disconnect();
                 return;
             }
@@ -68,7 +71,57 @@ export class TabSwitcherOverlay {
 
     send(attempt, action, options, extra = {}) {
         const { source, nonce, pressedAt } = attempt;
+        if (options?.documentId && options.documentId === attempt.sidebarDocument) {
+            return this.chrome.runtime.sendMessage({ type: INLINE_MESSAGE, sidebarKeys: true, action, nonce, pressedAt, ...extra });
+        }
         return this.chrome.tabs.sendMessage(source.id, { type: INLINE_MESSAGE, action, nonce, pressedAt, ...extra }, options);
+    }
+
+    async probeKeys(attempt) {
+        let missing = 'key-probe-unanswered';
+        try {
+            const found = await this.send(attempt, 'probe');
+            if (found === 'document-replaced' && this.current === attempt) this.reset(true);
+            if (found || this.current !== attempt) return;
+        } catch { missing = 'key-probe-unreachable'; }
+        // The invoking window's real side panel can own a gesture that never
+        // reached the webpage. Chrome supplies that document's identity.
+        const runtime = this.chrome.runtime;
+        const panels = await runtime.getContexts?.({ contextTypes: ['SIDE_PANEL'],
+            documentUrls: [runtime.getURL('sidebar.html')], incognito: false });
+        if (this.current !== attempt) return;
+        // Chromium can report WINDOW_ID_NONE for a native side panel. Its
+        // packaged listener checks its own current window and active tab.
+        attempt.sidebarCandidates = new Set(panels?.filter(panel => panel.windowId === -1 ||
+            panel.windowId === attempt.source.windowId).map(panel => panel.documentId).filter(Boolean));
+        if (attempt.sidebarCandidates.size) {
+            const { source, nonce, pressedAt } = attempt;
+            const probed = await runtime.sendMessage({ type: INLINE_MESSAGE, sidebarKeys: true,
+                action: 'probe', nonce, pressedAt, windowId: source.windowId, tabId: source.id }).catch(() => false);
+            if (probed) return;
+        }
+        attempt.settle(missing);
+    }
+
+    isPanelSender(sender, proof) {
+        const url = this.chrome.runtime.getURL('sidebar.html');
+        return sender.id === this.chrome.runtime.id && !sender.tab &&
+            (sender.url === url || sender.url === url + '#' + proof) && sender.origin === `chrome-extension://${this.chrome.runtime.id}`;
+    }
+
+    async claimSidebar(attempt, message, sender) {
+        const proof = message.sidebarProof;
+        if (!attempt.sidebarCandidates?.size || attempt.keyDocument || !this.isPanelSender(sender, proof) ||
+            typeof proof !== 'string' || !/^[a-f0-9-]{36}$/.test(proof)) return;
+        // Non-tab Chrome senders can omit documentId and lifecycle. The
+        // claimant marks its own URL until this independent check completes.
+        const panels = await this.chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'], incognito: false,
+            documentUrls: [this.chrome.runtime.getURL('sidebar.html') + '#' + proof] });
+        if (this.current !== attempt || attempt.keyDocument || panels.length !== 1 ||
+            !attempt.sidebarCandidates.has(panels[0].documentId)) return;
+        attempt.sidebarProof = proof;
+        attempt.sidebarDocument = panels[0].documentId;
+        return this.receive(message, sender);
     }
 
     async open(source, token, pressedAt, prepare = () => {}, trace) {
@@ -149,17 +202,21 @@ export class TabSwitcherOverlay {
             }
             timer = setTimeout(() => settle('renderer-ready-timeout'), PICKER_READY_MS);
             if (page === SEARCH_PAGE) this.mount(attempt);
-            else this.send(attempt, 'probe').then(found => {
-                if (found === 'document-replaced' && this.current === attempt) this.reset(true);
-                else if (!found) settle('key-probe-unanswered');
-            }, () => settle('key-probe-unreachable'));
+            else this.probeKeys(attempt).catch(() => settle('key-probe-unreachable'));
             const readyResult = await ready;
             if (readyResult !== true || this.current !== attempt) {
                 trace?.(typeof readyResult === 'string' ? readyResult : 'overlay-interrupted');
                 return await this.unfinished(attempt);
             }
             clearTimeout(timer);
-            if (attempt.keyDocument) this.send(attempt, 'armed', { documentId: attempt.keyDocument }).catch(() => {});
+            const fromSidebar = Boolean(attempt.sidebarDocument && attempt.keyDocument === attempt.sidebarDocument);
+            if (attempt.keyDocument) {
+                const armed = this.send(attempt, 'armed', { documentId: attempt.keyDocument }).catch(() => false);
+                if (fromSidebar && (!await waitForHost(armed, false) || !await this.stillOnSource(attempt) || this.current !== attempt)) {
+                    if (this.current === attempt) this.reset(true);
+                    return true;
+                }
+            }
             const host = { documentId: attempt.host };
             if (focused) {
                 if (attempt.childFocused) {
@@ -179,7 +236,7 @@ export class TabSwitcherOverlay {
             }
             attempt.showing = true;
             const stopped = new Promise(resolve => { attempt.stopShowing = resolve; });
-            const shown = await waitForHost(Promise.race([this.send(attempt, 'show', host).catch(() => false), stopped]), null);
+            const shown = await waitForHost(Promise.race([this.send(attempt, 'show', host, { fromSidebar }).catch(() => false), stopped]), null);
             if (shown === null && this.current === attempt) {
                 trace?.('reveal-timeout');
                 this.reset();
@@ -369,8 +426,16 @@ export class TabSwitcherOverlay {
 
     receive(message, sender) {
         const attempt = this.current;
-        if (!attempt || message?.type !== INLINE_MESSAGE || message.nonce !== attempt.nonce ||
-            !this.matchesSource(attempt, sender)) return;
+        if (!attempt || message?.type !== INLINE_MESSAGE || message.nonce !== attempt.nonce) return;
+        const sidebar = Boolean(attempt.sidebarProof && message.sidebarProof === attempt.sidebarProof &&
+            this.isPanelSender(sender, attempt.sidebarProof));
+        if (!sidebar && message.sidebarProof && (message.action === 'probe' || message.action === 'released-probe')) {
+            return this.claimSidebar(attempt, message, sender);
+        }
+        if (sidebar) sender = { ...sender, documentId: attempt.sidebarDocument };
+        if (!sidebar && !this.matchesSource(attempt, sender)) return;
+        if (sidebar && !['probe', 'released-probe', 'release', 'key-lost', 'key-blurred', 'cancel', 'commit',
+            'next', 'previous', 'previewSettings', 'dismissPreviewHint'].includes(message.action)) return;
         if (message.action === 'renderer') return this.acceptRenderer(attempt, sender);
         if (message.action === 'focus-lost' && attempt.visible && !attempt.activating &&
             (sender.documentId === attempt.host || (attempt.page === SEARCH_PAGE &&
@@ -404,7 +469,7 @@ export class TabSwitcherOverlay {
                 });
             }
         }
-        if (!inlinePage(sender.url)) {
+        if (!sidebar && !inlinePage(sender.url)) {
             // Only keyboard messages may come from inherited child documents.
             // Chrome supplies the origin, active tab and document identity.
             if (attempt.page !== FRAME_PAGE || !(sender.frameId > 0) || sender.origin !== new URL(attempt.source.url).origin) return;
@@ -416,7 +481,7 @@ export class TabSwitcherOverlay {
             case 'probe':
             case 'released-probe':
                 if (attempt.keyDocument) return;
-                attempt.trace?.('key-probe-received');
+                attempt.trace?.(sidebar ? 'sidebar-key-probe' : 'key-probe-received');
                 attempt.keyDocument = sender.documentId;
                 if (sender.frameId === 0 && (sender.url === attempt.source.url ||
                     (attempt.unboundRoute && sender.origin === new URL(attempt.source.url).origin))) attempt.intendedHost = sender.documentId;
