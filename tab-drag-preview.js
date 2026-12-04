@@ -36,7 +36,7 @@ export class TabDragPreview {
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
-            } else if (!event.target.closest('[data-tab-type]')) this.clear();
+            } else if (!event.target.closest('[data-tab-type], .pinned-tabs > .placeholder-container')) this.clear();
         }, true);
         addDragListener(document, 'drop', event => {
             if (this.cancelled) {
@@ -88,12 +88,19 @@ export class TabDragPreview {
             const box = row.getBoundingClientRect();
             return y < box.top + box.height / 2;
         }) || null;
+        // The pointer can stay outside the card while still targeting this gap.
+        // Keep the existing slot and let nearby rows finish moving into place.
+        if (this.slot.parentElement === container && this.slot.nextElementSibling === before) return true;
+
+        const pinned = container.closest('[data-tab-type="pinned"]');
+        const pinning = pinned && this.rows.some(row => row.closest('[data-tab-type="temporary"]'));
         const parents = new Set([...this.rows.map(row => row.parentElement), this.slot.parentElement, container]);
         const positions = new Map([...parents].filter(Boolean).flatMap(parent => [...parent.children])
             .filter(row => row.matches('.tab, .folder') && !this.rows.includes(row))
             .map(row => [row, row.getBoundingClientRect().top]));
         this.stopAnimations();
         this.rows.forEach(row => row.classList.add('tab-drag-source'));
+        this.slot.classList.toggle('space-pin-drag-slot', Boolean(pinning));
         container.insertBefore(this.slot, before);
         if (!this.document.defaultView.matchMedia('(prefers-reduced-motion: reduce)').matches) {
             for (const [row, top] of positions) {

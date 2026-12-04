@@ -385,12 +385,12 @@ export async function favoriteRequest(action, payload = {}) {
 
 // Choose the nearest row first, then the nearest button in that row. An X-only
 // search cannot distinguish matching columns in a multi-row grid.
-export function getFavoriteDropTarget(container, x, y) {
-    const elements = [...container.querySelectorAll('.pinned-favicon:not(.dragging)')];
+export function getFavoriteDropTarget(container, x, y, bounds = element => element.getBoundingClientRect()) {
+    const elements = [...container.querySelectorAll('.pinned-favicon:not(.dragging)')].filter(element => !element.parentElement?.hidden);
     if (!elements.length) return container.querySelector('.pinned-placeholder-container');
     const distance = (position, start, end) => Math.max(start - position, position - end, 0);
     return elements.reduce((best, element) => {
-        const rect = element.getBoundingClientRect();
+        const rect = bounds(element);
         const dy = distance(y, rect.top, rect.bottom);
         const dx = distance(x, rect.left, rect.right);
         return !best || dy < best.dy || (dy === best.dy && dx < best.dx) ? { element, dy, dx } : best;

@@ -26,23 +26,33 @@ function rendererUrl(chromeApi, sender) {
     return new URL(sender.url);
 }
 
+async function hasLiveToolbar(chromeApi, source, url, documentId) {
+    // A toolbar popup can own macOS keyboard focus while its parent window
+    // reports focused:false. Chrome still tracks the last focused normal window.
+    if (!source.focused) {
+        const last = await chromeApi.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+        if (last?.id !== source.id) return false;
+    }
+    const contexts = await chromeApi.runtime.getContexts({ contextTypes: ['POPUP'], documentUrls: [url] });
+    return contexts.some(ctx => ctx.contextType === 'POPUP' && ctx.frameId === 0 && ctx.documentId &&
+        ctx.documentUrl === url && (!documentId || documentId === ctx.documentId) &&
+        (ctx.windowId === -1 || ctx.windowId === source.id));
+}
+
 async function fullscreenBinding(chromeApi, sender, url) {
     const windowId = Number(url.searchParams.get('windowId'));
     const key = fullscreenKey(windowId);
     const { [key]: binding } = await chromeApi.storage.session.get(key);
     if (!validPopupToken(binding?.nonce) || sender.url !== popupUrl(chromeApi, windowId, binding.nonce)) return;
     const source = await chromeApi.windows.get(windowId, { populate: true }).catch(() => null);
-    if (!source?.focused || source.type !== 'normal' || Boolean(source.incognito) !== binding.incognito) return;
+    if (source?.type !== 'normal' || Boolean(source.incognito) !== binding.incognito) return;
     const active = source.tabs?.find(tab => tab.active);
     if (binding.surface === 'toolbar') {
         if (sender.tab || active?.id !== binding.originId) return;
         // Chrome may supply only id, url and origin for a toolbar sender. Resolve
         // its native view by the exact URL we assigned to this invocation.
-        const contexts = await chromeApi.runtime.getContexts({ contextTypes: ['POPUP'], documentUrls: [sender.url] });
-        if (!contexts.some(ctx => ctx.contextType === 'POPUP' && ctx.frameId === 0 && ctx.documentId &&
-            ctx.documentUrl === sender.url && (!sender.documentId || sender.documentId === ctx.documentId) &&
-            (ctx.windowId === -1 || ctx.windowId === windowId))) return;
-    } else if (binding.surface !== 'tab' || sender.frameId !== 0 || !sender.tab ||
+        if (!await hasLiveToolbar(chromeApi, source, sender.url, sender.documentId)) return;
+    } else if (binding.surface !== 'tab' || !source.focused || sender.frameId !== 0 || !sender.tab ||
         sender.tab.id !== binding.tabId || sender.tab.windowId !== windowId || sender.tab.incognito ||
         active?.id !== binding.tabId || active.pendingUrl || active.url !== sender.url) return;
     return { ...binding, windowId };
@@ -221,29 +231,25 @@ export function toggleQuickSwitcher(chromeApi = globalThis.chrome, sourceWindowI
             return true;
         }
 
+        const key = fullscreenKey(source.id);
+        const { [key]: binding } = source.type === 'normal' ? await chromeApi.storage.session.get(key) : {};
+        if (binding?.surface === 'toolbar' && binding.incognito === Boolean(source.incognito) &&
+            source.tabs?.some(tab => tab.active && tab.id === binding.originId) &&
+            await hasLiveToolbar(chromeApi, source, popupUrl(chromeApi, source.id, binding.nonce))) {
+            await chromeApi.runtime.sendMessage({ type: 'dismissSearchToolbar', windowId: source.id }).catch(() => {});
+            return true;
+        }
         if (source.type === 'normal' && source.focused === false) {
             const focused = await chromeApi.windows.getLastFocused({ populate: true });
             if (!focused?.focused || focused.id !== source.id) return false;
             source = focused;
         }
         const active = source.focused && source.type === 'normal' && source.tabs?.find(tab => tab.active);
-        if (active) {
-            const key = fullscreenKey(source.id);
-            const { [key]: binding } = await chromeApi.storage.session.get(key);
-            if (binding?.surface === 'tab') {
-                const closesActivePicker = binding.tabId === active.id &&
-                    active.url === popupUrl(chromeApi, source.id, binding.nonce);
-                await closePickerTab(chromeApi, { ...binding, windowId: source.id }, closesActivePicker);
-                if (closesActivePicker) return true;
-            } else if (binding?.surface === 'toolbar' && binding.originId === active.id) {
-                const url = popupUrl(chromeApi, source.id, binding.nonce);
-                const contexts = await chromeApi.runtime.getContexts({ contextTypes: ['POPUP'], documentUrls: [url] });
-                const open = contexts.find(context => context.contextType === 'POPUP' && context.documentUrl === url);
-                if (open) {
-                    await chromeApi.runtime.sendMessage({ type: 'dismissSearchToolbar', windowId: source.id }).catch(() => {});
-                    return true;
-                }
-            }
+        if (active && binding?.surface === 'tab') {
+            const closesActivePicker = binding.tabId === active.id &&
+                active.url === popupUrl(chromeApi, source.id, binding.nonce);
+            await closePickerTab(chromeApi, { ...binding, windowId: source.id }, closesActivePicker);
+            if (closesActivePicker) return true;
         }
         if (overlay && active) {
             if (await overlay.openSearch(active).catch(() => false)) {

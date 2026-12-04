@@ -35,6 +35,7 @@ import { EditSessionRegistry } from './edit-sessions.js';
 import { setupCleanPreview, closeCleanPreview, reconcileCleanPreview, removeCleanCandidate } from './sidebar-clean.js';
 import { setupCleanArchiveControls } from './sidebar-auto-archive.js';
 import { favoriteRequest, getFavoriteDropTarget } from './native-favorites.js';
+import { FavoriteDropPreview } from './favorite-drop-preview.js';
 import { selectWindowSpaceTabs, mergeVisibleOrder, mergeCapturedTemporaryOrder, saveBookmarkOperation } from './sidebar-tabs.js';
 import { ownerOf, resolveDefaultSpace } from './space-store.js';
 import { canCreateFolder, canMoveFolder, createFolder } from './folder-policy.js';
@@ -78,6 +79,8 @@ const spaceSwitcher = document.getElementById('spaceSwitcher');
 const addSpaceBtn = document.getElementById('addSpaceBtn');
 const spaceTemplate = document.getElementById('spaceTemplate');
 const pinnedFavicons = document.getElementById('pinnedFavicons');
+const favoriteHint = pinnedFavicons.querySelector('.pinned-placeholder-container');
+const favoriteDropPreview = new FavoriteDropPreview(pinnedFavicons);
 
 // Global state
 let spaces = [];
@@ -474,14 +477,53 @@ function createFavoriteTile(spaceId, favoriteId) {
 }
 
 const tabAudioEvents = new TabAudioEvents();
+const FAVORITE_HINT_DISMISSED = 'sidebarFavoriteHintDismissed';
 let favoriteRead = 0;
+let favoriteDropCommitting = false;
+let favoriteHintDismissed = false;
+
+function refreshFavoriteHint() {
+    const hidden = favoriteHintDismissed || !pinnedFavicons.dataset.favoriteSpaceId ||
+        !pinnedFavicons.classList.contains('empty') || Boolean(pinnedFavicons.querySelector('.favorite-load-error'));
+    const moveFocus = hidden && favoriteHint.contains(document.activeElement);
+    favoriteHint.hidden = hidden;
+    if (moveFocus) {
+        const next = pinnedFavicons.querySelector('.pinned-favicon') || spacesList.querySelector('.space.active .space-toggle-chevron');
+        next?.focus({ preventScroll: true });
+    }
+}
+
+async function setupFavoriteHintDismissal() {
+    const dismiss = favoriteHint.querySelector('.placeholder-close-btn');
+    dismiss.addEventListener('click', () => {
+        favoriteHintDismissed = true;
+        refreshFavoriteHint();
+        if (!currentWindow.incognito) {
+            chrome.storage.local.set({ [FAVORITE_HINT_DISMISSED]: true }).catch(Logger.warn);
+        }
+    });
+    if (currentWindow.incognito) return;
+
+    let receivedChange = false;
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !changes[FAVORITE_HINT_DISMISSED]) return;
+        receivedChange = true;
+        favoriteHintDismissed = changes[FAVORITE_HINT_DISMISSED].newValue === true;
+        refreshFavoriteHint();
+    });
+    try {
+        const settings = await chrome.storage.local.get(FAVORITE_HINT_DISMISSED);
+        if (!receivedChange) favoriteHintDismissed = settings[FAVORITE_HINT_DISMISSED] === true;
+    } catch (error) {
+        Logger.warn('Could not read Favorites hint preference:', error);
+    }
+}
 
 function showFavoriteLoadError(spaceId) {
     const reloadFocus = pinnedFavicons.contains(document.activeElement);
     clearFavoriteDropIndicators();
     pinnedFavicons.querySelectorAll('.favorite-tile').forEach(tile => tile.remove());
-    pinnedFavicons.querySelector('.pinned-placeholder-container').style.display = 'none';
-    pinnedFavicons.style.setProperty('--favorite-columns', '1');
+    favoriteHint.hidden = true;
     pinnedFavicons.classList.add('empty');
     pinnedFavicons.dataset.favoriteSpaceId = spaceId;
     pinnedFavicons.inert = false;
@@ -509,10 +551,12 @@ function showFavoriteLoadError(spaceId) {
 }
 
 async function updatePinnedFavicons() {
+    if (favoriteDropCommitting) return;
     const revision = ++favoriteRead;
     const spaceId = visibleFavoritesSpaceId();
     if (!spaceId || !currentWindow) return;
     if (pinnedFavicons.dataset.favoriteSpaceId !== spaceId) {
+        clearFavoriteDropIndicators();
         pinnedFavicons.inert = true;
         pinnedFavicons.style.visibility = 'hidden';
         if (__PRISMARC_INCLUDE_CALENDAR__) calendarPreview?.close();
@@ -521,17 +565,16 @@ async function updatePinnedFavicons() {
     try {
         pinnedTabs = await tabAudioEvents.read(() => requestFavorite('get', spaceId));
     } catch (error) {
-        if (revision === favoriteRead && spaceId === visibleFavoritesSpaceId()) {
+        if (!favoriteDropCommitting && revision === favoriteRead && spaceId === visibleFavoritesSpaceId()) {
             Logger.warn('Could not load Space Favorites:', error);
             showFavoriteLoadError(spaceId);
         }
         return;
     }
-    if (revision !== favoriteRead || spaceId !== visibleFavoritesSpaceId()) return;
+    if (favoriteDropCommitting || revision !== favoriteRead || spaceId !== visibleFavoritesSpaceId()) return;
     pinnedFavicons.dataset.favoriteSpaceId = spaceId;
     pinnedFavicons.inert = false;
     pinnedFavicons.style.visibility = '';
-    pinnedFavicons.style.setProperty('--favorite-columns', Math.max(1, Math.min(4, pinnedTabs.length)));
     pinnedFavicons.classList.toggle('empty', pinnedTabs.length === 0);
     const errorNotice = pinnedFavicons.querySelector('.favorite-load-error');
     const errorFocus = errorNotice?.contains(document.activeElement);
@@ -539,12 +582,17 @@ async function updatePinnedFavicons() {
 
     const existing = new Map([...pinnedFavicons.querySelectorAll('.pinned-favicon')].map(button =>
         [`${button.dataset.favoriteSpaceId}/${button.dataset.favoriteId}`, button.closest('.favorite-tile')]));
+    const nextKeys = pinnedTabs.map(tab => `${spaceId}/${tab.favoriteId}`);
+    if (existing.size !== nextKeys.length || [...existing.keys()].some((key, index) => key !== nextKeys[index])) {
+        clearFavoriteDropIndicators();
+    }
     let previous;
     for (const tab of pinnedTabs) {
         const key = `${spaceId}/${tab.favoriteId}`;
         const tile = existing.get(key) || createFavoriteTile(spaceId, tab.favoriteId);
         existing.delete(key);
-        const next = previous ? previous.nextElementSibling : pinnedFavicons.querySelector('.favorite-tile');
+        let next = previous ? previous.nextElementSibling : pinnedFavicons.querySelector('.favorite-tile');
+        while (next && !next.classList.contains('favorite-tile')) next = next.nextElementSibling;
         if (next !== tile) pinnedFavicons.insertBefore(tile, next);
         previous = tile;
         const existingElement = tile.querySelector('.pinned-favicon');
@@ -606,20 +654,17 @@ async function updatePinnedFavicons() {
     }
     if (__PRISMARC_INCLUDE_CALENDAR__) calendarPreview?.position();
 
-    // Show/hide placeholder based on whether there are pinned tabs
-    const placeholderContainer = pinnedFavicons.querySelector('.pinned-placeholder-container');
-    if (placeholderContainer) placeholderContainer.style.display = pinnedTabs.length ? 'none' : 'block';
+    refreshFavoriteHint();
 }
 
-function clearFavoriteDropIndicators() {
-    hideAllDropIndicators();
-    pinnedFavicons.classList.remove('drag-over');
-    pinnedFavicons.querySelector('.pinned-placeholder-container')?.classList.remove('drag-over');
+function clearFavoriteDropIndicators(options) {
+    pinnedFavicons.querySelector('.drop-indicator-vertical')?.classList.remove('drop-indicator-vertical', 'left', 'right');
+    favoriteDropPreview.clear(options);
 }
 
 function favoriteDragSource() {
     const spaceId = visibleFavoritesSpaceId();
-    if (pinnedFavicons.dataset.favoriteSpaceId !== spaceId || pinnedFavicons.inert ||
+    if (favoriteDropCommitting || pinnedFavicons.dataset.favoriteSpaceId !== spaceId || pinnedFavicons.inert ||
         pinnedFavicons.querySelector('.favorite-load-error')) return null;
     const source = document.querySelector('.dragging');
     if (source?.dataset.favoriteId) return source.dataset.favoriteSpaceId === spaceId ? source : null;
@@ -628,28 +673,35 @@ function favoriteDragSource() {
 
 function setupFavoriteDrop() {
     addDragListener(pinnedFavicons, 'dragover', event => {
-        if (!favoriteDragSource()) return;
+        const source = favoriteDragSource();
+        if (!source) return;
         event.preventDefault();
-        clearFavoriteDropIndicators();
+        if (!source.dataset.favoriteId) {
+            const rows = tabDragPreview.rows.includes(source) ? tabDragPreview.rows : [source];
+            if (!favoriteDropPreview.move(rows, event.clientX, event.clientY) && event.dataTransfer) {
+                event.dataTransfer.dropEffect = 'none';
+            }
+            return;
+        }
         pinnedFavicons.classList.add('drag-over');
         const target = getFavoriteDropTarget(pinnedFavicons, event.clientX, event.clientY);
-        if (target?.classList.contains('pinned-placeholder-container')) target.classList.add('drag-over');
-        else if (target) showDropIndicator(target, getDropPosition(target, event.clientX, event.clientY, true), true);
+        if (target?.dataset.favoriteId) showDropIndicator(target, getDropPosition(target, event.clientX, event.clientY, true), true);
     });
     addDragListener(pinnedFavicons, 'dragleave', event => {
-        if (!pinnedFavicons.contains(event.relatedTarget)) clearFavoriteDropIndicators();
+        if (!favoriteDropCommitting && !pinnedFavicons.contains(event.relatedTarget)) {
+            clearFavoriteDropIndicators({ animate: true });
+        }
     });
     addDragListener(pinnedFavicons, 'drop', async event => {
         const source = favoriteDragSource();
-        clearFavoriteDropIndicators();
         if (!source) return;
         event.preventDefault();
         const spaceId = visibleFavoritesSpaceId();
-        const target = getFavoriteDropTarget(pinnedFavicons, event.clientX, event.clientY);
-        const targetId = target?.dataset.favoriteId;
-        const after = targetId && getDropPosition(target, event.clientX, event.clientY, true) === 'right';
+        const before = favoriteDropPreview.insertionTarget(event.clientX, event.clientY);
+        const targetId = before?.firstElementChild.dataset.favoriteId;
         const favoriteId = source.dataset.favoriteId;
         const tabIds = draggingTabIds.length > 1 ? [...draggingTabIds] : [Number(source.dataset.tabId)];
+        favoriteDropCommitting = true;
         tabDropCommitting = true;
         pendingMutationCount++;
         try {
@@ -664,21 +716,27 @@ function setupFavoriteDrop() {
             }
             const order = favoriteIds.filter(id => !moving.includes(id));
             const index = order.indexOf(targetId);
-            order.splice(index < 0 ? order.length : index + Number(after), 0, ...moving);
+            order.splice(index < 0 ? order.length : index, 0, ...moving);
             if (order.some((id, index) => id !== favoriteIds[index])) {
                 await requestFavorite('reorder', spaceId, { favoriteIds: order });
             }
             if (spaceId !== activeSpaceId) await setActiveSpace(spaceId, false, { source: 'drop' });
         } catch (error) {
             Logger.warn('Could not drop into Favorites:', error);
+            clearFavoriteDropIndicators();
             alert(error.message);
         } finally {
+            favoriteDropCommitting = false;
             tabDropCommitting = false;
-            pendingMutationCount--;
             endSpaceDragPreview();
             restoreDragFolders();
-            refreshCoordinator.schedule();
-            await updatePinnedFavicons();
+            try {
+                await updatePinnedFavicons();
+            } finally {
+                clearFavoriteDropIndicators();
+                pendingMutationCount--;
+                refreshCoordinator.schedule();
+            }
         }
     });
 }
@@ -857,16 +915,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Setup Quick Pin listener
     setupQuickPinListener(moveTabToSpace, moveTabToPinned, moveTabToTemp, activeSpaceId, setActiveSpace, activatePinnedTabByURL);
 
-    // Tab navigation listener
-    // Add event listener for placeholder close button
-    const closePlaceholderBtn = document.querySelector('.placeholder-close-btn');
-    const placeholderContainer = document.querySelector('.pinned-placeholder-container');
-    if (closePlaceholderBtn && placeholderContainer) {
-        closePlaceholderBtn.addEventListener('click', () => {
-            placeholderContainer.style.display = 'none';
-        });
-    }
-
     spaceSwitcher.addEventListener('mouseup', async (event) => {
         if (event.button !== MOUSE_BUTTON.BACK && event.button !== MOUSE_BUTTON.FORWARD) {
             return;
@@ -1003,6 +1051,7 @@ async function initSidebar() {
     defaultSpaceName = settings.defaultSpaceName || 'Home';
     showAllOpenTabsInCollapsedFolders = Boolean(settings.showAllOpenTabsInCollapsedFolders);
     currentWindow = await chrome.windows.getCurrent({ populate: false });
+    await setupFavoriteHintDismissal();
     try {
         const theme = await getAppearanceTheme(currentWindow.id);
         document.documentElement.dataset.appearance ??= theme;
@@ -1532,6 +1581,7 @@ function setupTabDragHandlers(tabElement) {
         draggingTabIds = draggingElements
             .map(element => Number(element.dataset.tabId))
             .filter(Boolean);
+        pinnedFavicons.classList.toggle('favorite-drop-available', draggingTabIds.length > 0);
         draggingElements.forEach(element => element.classList.add('multi-dragging'));
         tabElement.classList.add('dragging');
         tabDragPreview.start(draggingElements);
@@ -1539,6 +1589,8 @@ function setupTabDragHandlers(tabElement) {
 
     addDragListener(tabElement, 'dragend', () => {
         tabDragPreview.end();
+        pinnedFavicons.classList.remove('favorite-drop-available');
+        if (!favoriteDropCommitting) clearFavoriteDropIndicators();
         if (!tabDropCommitting) {
             endSpaceDragPreview();
             restoreDragFolders();

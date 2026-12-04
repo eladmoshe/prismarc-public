@@ -14,6 +14,7 @@ function element(id = '') {
     return { dataset: { tabId: id }, closest: () => null,
         classList: { add: (...names) => names.forEach(name => classes.add(name)),
             remove: (...names) => names.forEach(name => classes.delete(name)),
+            toggle: (name, enabled) => enabled ? classes.add(name) : classes.delete(name),
             contains: name => classes.has(name) },
         addEventListener: (type, handler) => listeners.set(type, handler),
         fire: (type, event = {}) => listeners.get(type)(event),
@@ -25,8 +26,11 @@ function fixture() {
     let refreshes = 0;
     let previewsEnded = 0;
     let foldersRestored = 0;
+    let favoriteDropsCleared = 0;
+    const pinnedFavicons = element();
     const document = { activeElement: null, querySelectorAll: () => tabs };
     const context = { document, getContextTabIds, selectedTabIds: new Set([1, 2]), tabDropCommitting: false, pendingMutationCount: 0,
+        pinnedFavicons, favoriteDropCommitting: false, clearFavoriteDropIndicators: () => favoriteDropsCleared++,
         getOrderedTabElementsById: ids => tabs.filter(tab => ids.includes(Number(tab.dataset.tabId))),
         refreshCoordinator: { schedule: () => refreshes++ } };
     context.tabDragPreview = { start() {}, end() {} };
@@ -42,7 +46,8 @@ function fixture() {
            state: () => ({ isDraggingTab, draggingTabIds }) });`, context);
     const data = [];
     const dataTransfer = { setData: (...args) => data.push(args) };
-    return { api, tabs, document, dataTransfer, data, refreshes: () => refreshes,
+    return { api, tabs, document, dataTransfer, data, pinnedFavicons, favoriteDropsCleared: () => favoriteDropsCleared,
+        refreshes: () => refreshes,
         previewsEnded: () => previewsEnded, foldersRestored: () => foldersRestored };
 }
 
@@ -53,11 +58,14 @@ test('tab drag starts and ends in module strict mode, clears multi-selection sty
     assert.equal(f.api.state().isDraggingTab, true);
     assert.deepEqual([...f.api.state().draggingTabIds], [1, 2]);
     assert.ok(f.tabs.every(tab => tab.classList.contains('multi-dragging')));
+    assert.ok(f.pinnedFavicons.classList.contains('favorite-drop-available'));
     assert.deepEqual(f.data, [['text/plain', '1']]);
     f.tabs[0].fire('dragend');
     assert.equal(f.api.state().isDraggingTab, false);
     assert.deepEqual([...f.api.state().draggingTabIds], []);
     assert.ok(f.tabs.every(tab => !tab.classList.contains('dragging') && !tab.classList.contains('multi-dragging')));
+    assert.ok(!f.pinnedFavicons.classList.contains('favorite-drop-available'));
+    assert.equal(f.favoriteDropsCleared(), 1);
     assert.equal(f.previewsEnded(), 1);
     assert.equal(f.foldersRestored(), 1);
     assert.equal(f.refreshes(), 1);

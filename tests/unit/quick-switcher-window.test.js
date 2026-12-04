@@ -92,13 +92,56 @@ test('full-screen search keeps the permitted page overlay first', async () => {
     assert.deepEqual(f.calls, []);
 });
 
-test('repeating the shortcut dismisses the live toolbar search without opening another picker', async () => {
+test('the macOS toolbar panel can take focus from its full-screen window and activate the chosen result', async () => {
     const f = fullscreenFixture();
-    f.api.runtime.sendMessage = async message => { f.calls.push(['message', message]); };
-    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
-    const opened = f.calls.length;
-    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
-    assert.deepEqual(f.calls.slice(opened), [['message', { type: 'dismissSearchToolbar', windowId: f.source.id }]]);
+    await toggleQuickSwitcher(f.api, f.source.id);
+    f.source.focused = false;
+    const sender = f.toolbarSender();
+    assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, sender), { windowId: f.source.id, incognito: false, surface: 'toolbar' });
+    const before = f.calls.length;
+    const url = 'https://destination.test/';
+    assert.deepEqual(await handleFullscreenSearchAction(f.api, { action: 'activate', item: { url }, newTab: true }, sender),
+        { handled: true });
+    assert.deepEqual(f.calls.slice(before), [
+        ['tab-create', { url, windowId: f.source.id, active: true, openerTabId: f.tab.id }],
+        ['update', f.source.id, { focused: true }],
+    ]);
+});
+
+test('toolbar panel focus still requires the original window, active tab, and live popup', async () => {
+    const f = fullscreenFixture();
+    await toggleQuickSwitcher(f.api, f.source.id);
+    f.source.focused = false;
+    const sender = f.toolbarSender();
+    const before = f.calls.length;
+    const action = { action: 'activate', newTab: true, item: { url: 'https://destination.test/' } };
+    const lastFocused = f.api.windows.getLastFocused;
+    f.api.windows.getLastFocused = async () => ({ id: 7, type: 'normal', focused: true });
+    assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, sender), {});
+    assert.deepEqual(await handleFullscreenSearchAction(f.api, action, sender), { handled: false });
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), false);
+    f.api.windows.getLastFocused = lastFocused;
+    f.tab.active = false;
+    f.source.tabs.push({ ...f.tab, id: 42, active: true });
+    assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, sender), {});
+    f.source.tabs.pop();
+    f.tab.active = true;
+    f.api.runtime.getContexts = async () => [];
+    assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, sender), {});
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), false);
+    assert.deepEqual(f.calls.slice(before), []);
+});
+
+test('repeating the shortcut dismisses the live toolbar search without opening another picker', async () => {
+    for (const focused of [true, false]) {
+        const f = fullscreenFixture();
+        f.api.runtime.sendMessage = async message => { f.calls.push(['message', message]); };
+        assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
+        const opened = f.calls.length;
+        f.source.focused = focused;
+        assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
+        assert.deepEqual(f.calls.slice(opened), [['message', { type: 'dismissSearchToolbar', windowId: f.source.id }]]);
+    }
 });
 
 test('the toolbar search takes its private browsing scope from the full-screen invoking tab', async () => {
@@ -127,6 +170,10 @@ test('when Chrome declines the toolbar popup, only the picker tab created in the
     assert.ok(f.calls.some(([name, options]) => name === 'set-popup' && options.popup === ''));
     const sender = { id: f.api.runtime.id, documentId: 'picker-document', documentLifecycle: 'active',
         frameId: 0, url: picker.url, tab: picker };
+    f.source.focused = false;
+    assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, sender), {});
+    assert.deepEqual(await handleFullscreenSearchAction(f.api, { action: 'dismiss' }, sender), { handled: false });
+    f.source.focused = true;
     assert.equal((await authorizeQuickSwitcherWindow(f.api, sender)).windowId, f.source.id);
     assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, { ...sender, tab: { ...picker, id: 90 } }), {});
     assert.deepEqual(await handleFullscreenSearchAction(f.api, { action: 'dismiss' }, sender), { handled: true });
