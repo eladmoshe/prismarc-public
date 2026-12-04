@@ -1,7 +1,8 @@
+import { isTrustedExtensionMessage } from './message-security.js';
 import { watchAppearance } from './space-client.js';
 import { searchBrowser, activateBrowserResult, resolveSearchWindow, deleteHistoryResult, historyDestinationIdentity } from './quick-switcher-search.js';
 import { numberShortcutIndex, optionDigit } from './quick-switcher-keyboard.js';
-import { activateGoogleSearch } from './quick-switcher-google.js';
+import { activateGoogleSearch, googleSearchUrl } from './quick-switcher-google.js';
 import { activateTypedWebsite, typedWebsiteUrl } from './quick-switcher-url.js';
 import { startRowExitMotion } from './tab-close-motion.js';
 import { connectPopupFrame } from './popup-renderer.js';
@@ -14,7 +15,7 @@ highlight.className = 'result-highlight';
 highlight.setAttribute('aria-hidden', 'true');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const labels = { tab: 'Open tab', bookmark: 'Bookmark', history: 'History' };
-let contextReady, sendInline;
+let contextReady, sendInline, fullscreenSurface;
 let context, filtered = [], selected = 0, version = 0, timer, activating = false, deleting = false, deleteFeedback = null;
 let selectionExplicit = false;
 let confirmingHistory = false;
@@ -25,6 +26,9 @@ function closePicker() {
     if (sendInline) {
         document.documentElement.removeAttribute('data-picker-ready');
         return sendInline('dismiss');
+    }
+    if (fullscreenSurface === 'tab') {
+        return chrome.runtime.sendMessage({ type: 'fullscreenSearchAction', action: 'dismiss' });
     }
     window.close();
 }
@@ -146,6 +150,14 @@ async function activate(index, newTab = false) {
         context ||= await contextReady;
         if (!context) throw new Error('No browser window');
         await requireLivePicker('activate');
+        if (fullscreenSurface) {
+            const url = searchingGoogle ? googleSearchUrl(item.query) : openingUrl ? typedWebsiteUrl(item.query) : item.url;
+            const response = await chrome.runtime.sendMessage({ type: 'fullscreenSearchAction', action: 'activate',
+                item: { url, tabId: item.tabId }, newTab: newTab || searchingGoogle || openingUrl });
+            if (!response?.handled) throw new Error('Could not open this result');
+            if (fullscreenSurface === 'toolbar') window.close();
+            return;
+        }
         if (searchingGoogle) await activateGoogleSearch(item.query, context);
         else if (openingUrl) await activateTypedWebsite(item.query, context);
         else await activateBrowserResult(item, context, newTab);
@@ -214,7 +226,12 @@ async function removeHistory(item, wrapper, event) {
     try {
         if (origin) {
             const tab = await chrome.tabs.get(origin.id);
-            if (!tab.active || tab.pendingUrl || tab.url !== origin.url || tab.windowId !== context.id || tab.incognito) {
+            let activeSource = tab.active;
+            if (fullscreenSurface === 'tab') {
+                const picker = await chrome.tabs.getCurrent();
+                activeSource = picker?.active && picker.windowId === context.id && (await chrome.windows.get(context.id)).focused;
+            }
+            if (!activeSource || tab.pendingUrl || tab.url !== origin.url || tab.windowId !== context.id || tab.incognito) {
                 throw new Error('The originating tab changed before deletion');
             }
         }
@@ -516,12 +533,20 @@ function requestSearch(delay = 120, preserveSelection = false) {
     }, delay);
 }
 
-function startPicker(windowId, inlineClient, incognito = false, deletion) {
+function startPicker(windowId, inlineClient, incognito = false, deletion, surface) {
+    fullscreenSurface = surface;
+    if (surface) document.documentElement.dataset.searchSurface = surface;
+    if (surface === 'toolbar') {
+        chrome.runtime.onMessage.addListener((message, sender) => {
+            if (!sender.tab && isTrustedExtensionMessage(message, sender) && message.type === 'dismissSearchToolbar' &&
+                message.windowId === windowId) window.close();
+        });
+    }
     sendInline = inlineClient;
-    const exact = Boolean(inlineClient || deletion);
+    const exact = Boolean(inlineClient || deletion || surface);
     contextReady = resolveSearchWindow(windowId, chrome, exact).then(window => {
         if (Boolean(window.incognito) !== incognito) return null;
-        return exact ? { id: window.id, incognito: false, exact: true } : window;
+        return exact ? { id: window.id, incognito, exact: true } : window;
     }).catch(() => null);
     contextReady.then(source => { if (source) watchAppearance(source.id); });
     if (inlineClient) document.documentElement.setAttribute('data-inline-search', '');
@@ -594,18 +619,19 @@ function startPicker(windowId, inlineClient, incognito = false, deletion) {
         if (inlineClient && document.hasFocus() && document.activeElement === input) inlineClient('focused');
     }
     window.addEventListener('focus', focusInput);
-    if (inlineClient) {
+    if (inlineClient || surface === 'tab') {
         document.addEventListener('pointerdown', event => {
             if (event.isTrusted && !event.target.closest('.palette')) closePicker();
         });
-        contextReady.then(source => { if (source) inlineClient('interactive'); });
-    } else focusInput();
+    }
+    if (inlineClient) contextReady.then(source => { if (source) inlineClient('interactive'); });
+    else focusInput();
     requestSearch(0);
 }
 
 if (window.parent === window) {
-    chrome.runtime.sendMessage({ type: 'quickSwitcherWindow' }).then(({ windowId, incognito, deletion }) => {
-        if (Number.isInteger(windowId) && windowId >= 0) startPicker(windowId, undefined, incognito, deletion);
+    chrome.runtime.sendMessage({ type: 'quickSwitcherWindow' }).then(({ windowId, incognito, deletion, surface }) => {
+        if (Number.isInteger(windowId) && windowId >= 0) startPicker(windowId, undefined, incognito, deletion, surface);
     }).catch(() => {});
 } else {
     connectPopupFrame(({ windowId }, send) => {

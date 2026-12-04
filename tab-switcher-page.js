@@ -377,11 +377,11 @@ function startPicker(token, sendInline) {
         }
         const ids = state.tabIds.join(',');
         if (renderedIds !== ids) {
-            const openTabs = await chrome.tabs.query({});
+            // Only the selected candidates need metadata. A candidate may have closed.
+            const openTabs = await Promise.all(state.tabIds.map(id => chrome.tabs.get(id).catch(() => null)));
             if (version !== generation) return;
-            const candidates = new Map(openTabs.filter(tab => Boolean(tab.incognito) === state.incognito)
+            previewCandidates = new Map(openTabs.filter(tab => tab && Boolean(tab.incognito) === state.incognito)
                 .map(tab => [tab.id, tab]));
-            previewCandidates = new Map(state.tabIds.filter(id => candidates.has(id)).map(id => [id, candidates.get(id)]));
             tiles = new Map([...previewCandidates].map(([id, tab]) => [id, tabTile(tab)]));
             renderedIds = ids;
             list.style.setProperty('--tab-count', tiles.size || 1);

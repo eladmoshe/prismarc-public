@@ -283,7 +283,8 @@ export async function searchBrowser(query, context, chromeApi = globalThis.chrom
     };
 }
 
-export async function activateBrowserResult(item, context, newTab = false, chromeApi = globalThis.chrome) {
+export async function activateBrowserResult(item, context, newTab = false, chromeApi = globalThis.chrome,
+    spaceMessage = message => chromeApi.runtime.sendMessage(message)) {
     const url = searchableUrl(item.url);
     if (!url) throw new Error('This URL cannot be opened');
     const identity = urlIdentity(url);
@@ -300,12 +301,12 @@ export async function activateBrowserResult(item, context, newTab = false, chrom
             const tab = await chromeApi.tabs.update(matches[0].id, { active: true });
             // An already-active tab in another window may emit no activation event.
             // Explicitly reveal its owner through the existing authoritative writer.
-            const response = await chromeApi.runtime.sendMessage({ type: 'spaceStore', action: 'get', discoverBookmarks: false });
+            const response = await spaceMessage({ type: 'spaceStore', action: 'get', discoverBookmarks: false });
             if (!response?.success) throw new Error('Could not read tab spaces');
             const owner = response.spaces.find(space =>
                 [...(space.spaceBookmarks || []), ...(space.temporaryTabs || [])].includes(tab.id));
             if (owner) {
-                const activated = await chromeApi.runtime.sendMessage({ type: 'spaceStore', action: 'activate',
+                const activated = await spaceMessage({ type: 'spaceStore', action: 'activate',
                     spaceId: owner.id, windowId: tab.windowId });
                 if (!activated?.success) throw new Error('Could not reveal tab space');
             }
@@ -313,9 +314,11 @@ export async function activateBrowserResult(item, context, newTab = false, chrom
             return tab;
         }
     }
-    const [opener] = await chromeApi.tabs.query({ active: true, windowId: source.id });
+    const opener = Number.isInteger(context.originId)
+        ? await chromeApi.tabs.get(context.originId).catch(() => null)
+        : (await chromeApi.tabs.query({ active: true, windowId: source.id }))[0];
     const tab = await chromeApi.tabs.create({ url, windowId: source.id, active: true,
-        ...(opener ? { openerTabId: opener.id } : {}) });
+        ...(opener && (context.originId === undefined || opener.windowId === source.id) ? { openerTabId: opener.id } : {}) });
     // SpaceStore already assigns native new tabs using their opener/selected space.
     await chromeApi.windows.update(source.id, { focused: true });
     return tab;

@@ -99,6 +99,29 @@ test('Recent Tabs still opens after the former startup deadline and preserves th
     await f.overlay.close('slow-picker');
 });
 
+test('a slow session save gives the inline frame its full readiness window', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = fixture();
+    let finishSave, saving;
+    const saved = new Promise(resolve => { finishSave = resolve; });
+    const started = new Promise(resolve => { saving = resolve; });
+    const opened = f.overlay.open(f.source, 'slow-storage', Date.now(), () => {
+        saving();
+        return saved;
+    });
+    await started;
+    t.mock.timers.tick(1600);
+    finishSave();
+    const nonce = await f.probe;
+    await f.overlay.receive(bridge(nonce, 'released-probe'), f.tabOnly('host'));
+    await f.overlay.receive(bridge(nonce, 'host'), f.tabOnly('host'));
+    await f.overlay.receive(bridge(nonce, 'renderer'), f.renderer);
+    await f.overlay.receive(bridge(nonce, 'interactive'), f.renderer);
+    assert.equal(await opened, true);
+    assert.deepEqual(f.steps, [['slow-storage', 'commit']]);
+    await f.overlay.close('slow-storage');
+});
+
 test('a host lost while revealing Recent Tabs dismisses the prepared gesture', async () => {
     const f = fixture();
     const opened = f.overlay.open(f.source, 'interrupted-picker', Date.now());
@@ -267,7 +290,8 @@ function preloadedFrame() {
     const window = { addEventListener(type, listener) { keys.set(type, listener); } };
     window.top = window;
     let receive;
-    let now = 100_000;
+    const timeOrigin = 100_000;
+    let now = timeOrigin + 50;
     let focused = true;
     const chrome = {
         extension: { inIncognitoContext: false },
@@ -280,15 +304,19 @@ function preloadedFrame() {
     };
     const script = readFileSync(new URL('../../public/tab-switcher-inline.js', import.meta.url), 'utf8');
     runInNewContext(script, { window, chrome, navigator: { platform: 'MacIntel' },
-        document: { hasFocus: () => focused }, Date: { now: () => now } });
-    const option = (type, extra) => keys.get(type)({ key: 'Alt', altKey: type === 'keydown', isTrusted: true, ...extra });
-    const probe = (id = chrome.runtime.id) => {
+        document: { hasFocus: () => focused }, Date: { now: () => now },
+        performance: { timeOrigin, now: () => now - timeOrigin } });
+    const option = (type, extra) => keys.get(type)({
+        key: 'Alt', altKey: type === 'keydown', isTrusted: true, timeStamp: now - timeOrigin, ...extra,
+    });
+    const probe = (id = chrome.runtime.id, pressedAt = now) => {
         let accepted;
-        receive({ ...bridge('probe-token', 'probe'), pressedAt: now }, { id }, response => { accepted = response; });
+        receive({ ...bridge('probe-token', 'probe'), pressedAt }, { id }, response => { accepted = response; });
         return accepted;
     };
     return {
-        messages, keys, option, probe, advance: ms => { now += ms; }, blur: () => { focused = false; keys.get('blur')(); },
+        messages, keys, option, probe, now: () => now, advance: ms => { now += ms; },
+        blur: () => { focused = false; keys.get('blur')(); },
     };
 }
 
@@ -303,6 +331,38 @@ test('the preloaded listener can associate an early Option release with a cold w
     assert.equal(frame.probe(), true);
     assert.deepEqual(frame.messages, ['released-probe']);
     assert.equal(frame.probe(), undefined);
+});
+
+test('an Option press processed on a busy page can precede the worker command', () => {
+    const frame = preloadedFrame();
+    const pressedAt = frame.now();
+    frame.advance(180);
+    frame.option('keydown', { timeStamp: 45 });
+    frame.option('keyup', { timeStamp: 70 });
+    assert.equal(frame.probe(undefined, pressedAt), true);
+    assert.deepEqual(frame.messages, ['released-probe']);
+});
+
+test('an Option release fresh at command time survives a delayed probe', () => {
+    const frame = preloadedFrame();
+    frame.option('keydown');
+    frame.option('keyup');
+    frame.advance(100);
+    const pressedAt = frame.now();
+    frame.advance(1250);
+    assert.equal(frame.probe(undefined, pressedAt), true);
+    assert.deepEqual(frame.messages, ['released-probe']);
+    assert.equal(frame.probe(undefined, pressedAt), undefined);
+});
+
+test('a long-stalled command cannot replay an old completed Option press', () => {
+    const frame = preloadedFrame();
+    frame.option('keydown');
+    frame.option('keyup');
+    const pressedAt = frame.now();
+    frame.advance(3000);
+    assert.equal(frame.probe(undefined, pressedAt), undefined);
+    assert.deepEqual(frame.messages, []);
 });
 
 test('expired, interrupted, blurred, or ambiguous source Options cannot stand in for a new switcher gesture', () => {

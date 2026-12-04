@@ -26,7 +26,7 @@ When you choose **Capture element**, PrismArc uses optional scripting access to 
 
 If you enable **Show PrismArc popups over webpages**, Chrome requests optional scripting and site access. On permitted pages an isolated listener shows Quick Switcher or Recent Tabs inside an authenticated extension frame when you invoke a switcher. Quick Switcher processes typed input in that frame. Queries, search results, tab titles, addresses, images, and tab counts stay inside the extension on your device. Recent Tabs uses its shortcut modifier on macOS.
 
-Choosing to delete a history result in the overlay opens the Quick Switcher window to confirm the same query and result. Private windows, Chrome's protected pages, and pages where the frame is unavailable use the usual fallback.
+Choosing to delete a history result in the overlay opens an extension-owned palette to confirm the same query and result. When the overlay is unavailable in full screen, Quick Switcher opens within Chrome using its existing permissions.
 
 This setting works independently from **Capture previews while browsing**. Either setting can use the same optional site grant. Turning both off releases that grant.
 

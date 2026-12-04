@@ -86,10 +86,11 @@ export class TabSwitcherOverlay {
         const focused = page === SEARCH_PAGE ? new Promise(resolve => { focus = resolve; }) : null;
         const attempt = { source, token, page, nonce: crypto.randomUUID(), pressedAt, settle, focus };
         this.current = attempt;
-        let timer = setTimeout(() => settle(false), PICKER_READY_MS);
+        let timer;
         try {
             await prepare?.();
             if (this.current !== attempt) return attempt.interrupted === true;
+            timer = setTimeout(() => settle(false), PICKER_READY_MS);
             if (page === SEARCH_PAGE) this.mount(attempt);
             else this.send(attempt, 'probe').then(found => { if (!found) settle(false); }, () => settle(false));
             if (!await ready || this.current !== attempt) return attempt.interrupted === true;

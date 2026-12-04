@@ -9,7 +9,14 @@
     const recentKeys = /^mac/i.test(navigator.userAgentData?.platform || navigator.platform);
     // onCommand can wake a cold worker after a release actually reached the page.
     const releaseFreshMs = 1000;
+    // Allow additional worker setup time, but never revive a long-finished gesture.
+    const maxReleasedAgeMs = 2500;
     const isOption = event => event.key === 'Alt' || event.code === 'AltLeft' || event.code === 'AltRight';
+    // Use the input time in the same epoch and millisecond precision as onCommand.
+    // A busy page can dispatch its queued Option-down after the worker gets the shortcut.
+    function inputTime(event) {
+        return Date.now() - Math.max(0, Math.round(performance.now() - event.timeStamp));
+    }
     let gesture;
     let watch;
     let sheet;
@@ -97,7 +104,7 @@
         }
         if (!enabled || !event.isTrusted || watch) return;
         if (isOption(event) && !event.repeat && !event.ctrlKey && !event.metaKey) {
-            const started = Date.now();
+            const started = inputTime(event);
             const ambiguous = Boolean(gesture && !gesture.used && gesture.ended && started - gesture.ended <= releaseFreshMs);
             gesture = { started, ended: 0, used: false, ambiguous };
         } else if (gesture?.ended) {
@@ -106,7 +113,7 @@
     }, true);
     if (recentKeys) window.addEventListener('keyup', event => {
         if (!enabled || !event.isTrusted || !isOption(event) || event.altKey || !gesture || gesture.ended) return;
-        gesture.ended = Date.now();
+        gesture.ended = inputTime(event);
         if (watch) send('release', watch.nonce);
     }, true);
     if (recentKeys) window.addEventListener('pointerdown', event => {
@@ -145,7 +152,8 @@
             respond(true);
         } else if (enabled && action === 'probe' && gesture && !gesture.used && !gesture.ambiguous &&
             document.hasFocus() && !document.hidden && !['IFRAME', 'FRAME'].includes(document.activeElement?.tagName) &&
-            gesture.started <= pressedAt && (!gesture.ended || Date.now() - gesture.ended <= releaseFreshMs)) {
+            gesture.started <= pressedAt && (!gesture.ended ||
+                (pressedAt - gesture.ended <= releaseFreshMs && Date.now() - gesture.ended <= maxReleasedAgeMs))) {
             gesture.used = true;
             watch = { nonce, focus: document.activeElement };
             send(gesture.ended ? 'released-probe' : 'probe', nonce);

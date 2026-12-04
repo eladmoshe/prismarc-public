@@ -7,7 +7,7 @@ import { isProtectedFavorite } from './favorite-safety.js';
 import { LocalStorage } from './localstorage.js';
 import { Logger } from './logger.js';
 import { isTrustedExtensionMessage } from './message-security.js';
-import { authorizeQuickSwitcherWindow, forgetQuickSwitcherPrompt, toggleQuickSwitcher } from './quick-switcher-window.js';
+import { authorizeQuickSwitcherWindow, forgetQuickSwitcherPrompt, handleFullscreenSearchAction, toggleQuickSwitcher } from './quick-switcher-window.js';
 import { SpaceFavorites } from './space-favorites.js';
 import { SpaceStore, ownerOf } from './space-store.js';
 import { TabSwitcherOverlay } from './tab-switcher-overlay.js';
@@ -82,6 +82,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isTrustedExtensionMessage(message, sender, chrome)) return;
 
     switch (message.type) {
+        case 'fullscreenSearchAction':
+            return respond(handleFullscreenSearchAction(chrome, message, sender,
+                operation => spaceStore.dispatch(operation).then(spaces => ({ success: true, spaces }))),
+            sendResponse, 'Could not complete the Quick Switcher action.');
         case 'quickSwitcherWindow':
             return respond(authorizeQuickSwitcherWindow(chrome, sender), sendResponse, 'Could not connect Quick Switcher.');
         case 'cleanTabs':

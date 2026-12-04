@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { authorizeQuickSwitcherWindow, confirmQuickSwitcherDeletion, forgetQuickSwitcherPrompt,
+import { authorizeQuickSwitcherWindow, confirmQuickSwitcherDeletion, forgetQuickSwitcherPrompt, handleFullscreenSearchAction,
     toggleQuickSwitcher } from '../../quick-switcher-window.js';
 
 function fixture() {
@@ -26,6 +26,139 @@ function fixture() {
     return { api, calls, setSource: value => { source = value; },
         setPopups: value => { popups = value; }, url, page, stored };
 }
+
+function fullscreenFixture(incognito = false) {
+    const f = fixture();
+    const tab = { id: 32, windowId: 1, url: 'chrome://settings/', active: true, incognito };
+    const source = { id: 1, type: 'normal', state: 'fullscreen', focused: true, incognito, tabs: [tab] };
+    f.setSource(source);
+    let popupUrl, nextTabId = 78;
+    f.api.action = {
+        setPopup: async options => {
+            f.calls.push(['set-popup', options]);
+            if (options.popup) popupUrl = new URL(options.popup, f.page).href;
+        },
+        openPopup: async options => { f.calls.push(['open-popup', options]); },
+    };
+    f.api.runtime.getURL = path => new URL(path, f.page).href;
+    f.api.runtime.getContexts = async filter => {
+        const context = { contextType: 'POPUP', documentId: 'toolbar-document', documentUrl: popupUrl,
+            frameId: 0, tabId: -1, windowId: -1, incognito: false };
+        return (!filter.contextTypes || filter.contextTypes.includes(context.contextType)) &&
+            (!filter.documentIds || filter.documentIds.includes(context.documentId)) &&
+            (!filter.documentUrls || filter.documentUrls.includes(context.documentUrl)) ? [context] : [];
+    };
+    f.api.tabs.get = async id => source.tabs.find(candidate => candidate.id === id);
+    f.api.tabs.remove = async id => { f.calls.push(['tab-remove', id]); };
+    f.api.tabs.create = async options => {
+        f.calls.push(['tab-create', options]);
+        const created = { ...options, url: new URL(options.url, f.page).href, id: nextTabId++, incognito };
+        for (const other of source.tabs) other.active = false;
+        source.tabs.push(created);
+        return created;
+    };
+    // A Chrome toolbar view reports its origin and URL, without top-frame tab metadata.
+    const toolbarSender = () => ({ id: f.api.runtime.id, origin: 'chrome-extension://arcify', url: popupUrl });
+    return { ...f, tab, source, toolbarSender };
+}
+
+test('full-screen search uses a compact toolbar popup in the source window even with another palette open', async () => {
+    const f = fullscreenFixture();
+    f.setPopups([{ id: 44, type: 'popup', tabs: [{ id: 101, url: f.url }] }]);
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id, { openSearch: async () => false }), true);
+    const actions = f.calls.filter(([name]) => ['set-popup', 'open-popup'].includes(name));
+    assert.deepEqual(actions.map(([name]) => name), ['set-popup', 'open-popup', 'set-popup']);
+    assert.equal(actions[0][1].tabId, f.tab.id);
+    assert.deepEqual(actions[1][1], { windowId: f.source.id });
+    assert.deepEqual(actions[2][1], { tabId: f.tab.id, popup: '' });
+    assert.ok(!f.calls.some(([name]) => ['tab-create', 'create', 'update', 'tab-update'].includes(name)));
+    const sender = f.toolbarSender();
+    assert.equal((await authorizeQuickSwitcherWindow(f.api, sender)).windowId, f.source.id);
+    for (const change of [{ url: f.url }, { origin: 'https://source.test' }, { documentLifecycle: 'cached' },
+        { documentId: 'another-document' }]) {
+        assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, { ...sender, ...change }), {});
+    }
+    f.api.runtime.getContexts = async () => [];
+    assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, sender), {});
+});
+
+test('full-screen search keeps the permitted page overlay first', async () => {
+    const f = fullscreenFixture();
+    f.tab.url = 'https://source.test/';
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id, { async openSearch(tab) {
+        assert.equal(tab, f.tab);
+        return true;
+    } }), true);
+    assert.deepEqual(f.calls, []);
+});
+
+test('repeating the shortcut dismisses the live toolbar search without opening another picker', async () => {
+    const f = fullscreenFixture();
+    f.api.runtime.sendMessage = async message => { f.calls.push(['message', message]); };
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
+    const opened = f.calls.length;
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
+    assert.deepEqual(f.calls.slice(opened), [['message', { type: 'dismissSearchToolbar', windowId: f.source.id }]]);
+});
+
+test('the toolbar search takes its private browsing scope from the full-screen invoking tab', async () => {
+    const f = fullscreenFixture(true);
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
+    const result = await authorizeQuickSwitcherWindow(f.api, f.toolbarSender());
+    assert.equal(result.windowId, f.source.id);
+    assert.equal(result.incognito, true);
+});
+
+test('an unavailable toolbar cannot open an Incognito search in a regular browsing tab', async () => {
+    const f = fullscreenFixture(true);
+    delete f.api.action.openPopup;
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), false);
+    assert.deepEqual(f.calls, []);
+});
+
+test('when Chrome declines the toolbar popup, only the picker tab created in the full-screen window can load search', async () => {
+    const f = fullscreenFixture();
+    f.api.action.openPopup = async () => { throw new Error('Toolbar popup unavailable'); };
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), true);
+    const picker = f.source.tabs.find(candidate => candidate.id !== f.tab.id);
+    assert.equal(picker.windowId, f.source.id);
+    assert.equal(picker.active, true);
+    assert.ok(!f.calls.some(([name]) => ['create', 'update'].includes(name)));
+    assert.ok(f.calls.some(([name, options]) => name === 'set-popup' && options.popup === ''));
+    const sender = { id: f.api.runtime.id, documentId: 'picker-document', documentLifecycle: 'active',
+        frameId: 0, url: picker.url, tab: picker };
+    assert.equal((await authorizeQuickSwitcherWindow(f.api, sender)).windowId, f.source.id);
+    assert.deepEqual(await authorizeQuickSwitcherWindow(f.api, { ...sender, tab: { ...picker, id: 90 } }), {});
+    assert.deepEqual(await handleFullscreenSearchAction(f.api, { action: 'dismiss' }, sender), { handled: true });
+    assert.deepEqual(f.calls.slice(-2), [['tab-update', f.tab.id, { active: true }], ['tab-remove', picker.id]]);
+});
+
+test('a new result opened from the fallback tab belongs to the original tab and keeps focus', async () => {
+    const f = fullscreenFixture();
+    delete f.api.action.openPopup;
+    await toggleQuickSwitcher(f.api, f.source.id);
+    const picker = f.source.tabs.find(tab => tab.active);
+    const sender = { id: f.api.runtime.id, documentLifecycle: 'active', frameId: 0, url: picker.url, tab: picker };
+    const url = 'https://destination.test/';
+    const before = f.calls.length;
+    assert.deepEqual(await handleFullscreenSearchAction(f.api, { action: 'activate', newTab: true, item: { url } }, sender),
+        { handled: true });
+    assert.deepEqual(f.calls.slice(before), [
+        ['tab-create', { url, windowId: f.source.id, active: true, openerTabId: f.tab.id }],
+        ['update', f.source.id, { focused: true }], ['tab-remove', picker.id],
+    ]);
+});
+
+test('a failed toolbar open cannot pull the user back after they switch tabs', async () => {
+    const f = fullscreenFixture();
+    f.api.action.openPopup = async () => {
+        f.tab.active = false;
+        f.source.tabs.push({ ...f.tab, active: true, id: 42, url: 'https://next.test/' });
+        throw new Error('The invoking tab is no longer active');
+    };
+    assert.equal(await toggleQuickSwitcher(f.api, f.source.id), false);
+    assert.ok(!f.calls.some(([name]) => ['tab-create', 'create', 'update'].includes(name)));
+});
 
 test('palette opens centered on the invoking Chrome window, including negative monitor coordinates', async () => {
     const { api, calls, url, stored } = fixture();

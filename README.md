@@ -34,6 +34,8 @@
 
 <sub>The screenshots show a sample workspace with the optional webpage overlay enabled for both switchers.</sub>
 
+In a full-screen Chrome window, use **Search anything** or your Quick Switcher shortcut to search on the same desktop. This also works on protected pages, with the webpage overlay turned off.
+
 ## Copy part of a page
 
 Select **Capture element** beside **Archived Tabs** in the sidebar. If PrismArc needs temporary access to the page, right-click the webpage and choose **Capture element** or press your assigned shortcut.
