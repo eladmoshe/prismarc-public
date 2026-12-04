@@ -372,13 +372,23 @@ h3 {
     max-width: calc(50% - 1px);
     height: 20px;
     border: 0;
-    border-radius: 50%;
+    border-radius: 4px;
+    outline: none;
+    background: transparent;
+    color: inherit;
     font: inherit;
     line-height: 1;
     cursor: pointer;
     /* Keep the button in the keyboard order while hiding its pointer target. */
     opacity: 0;
     pointer-events: none;
+}
+
+.pinned-favicon.active ~ .favorite-remove { color: #39434a; }
+
+.favorite-remove:focus-visible:not(.favorite-remove-holding) {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
 }
 
 .favorite-tile:where(.favorite-pointer-hover:hover) > .favorite-remove {
@@ -407,14 +417,13 @@ h3 {
 
 .favorite-remove-holding::after {
     --favorite-remove-progress: 0.125turn;
-    --favorite-remove-track: color-mix(in srgb, currentColor 35%, transparent);
     content: '';
     position: absolute;
     inset: -2px;
     padding: 2px;
     border-radius: 50%;
     pointer-events: none;
-    background: conic-gradient(currentColor var(--favorite-remove-progress), var(--favorite-remove-track) var(--favorite-remove-progress));
+    background: conic-gradient(currentColor var(--favorite-remove-progress), transparent var(--favorite-remove-progress));
     mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
     mask-composite: exclude;
     animation: favorite-remove-fill var(--favorite-remove-hold-duration) linear forwards;
@@ -442,7 +451,6 @@ h3 {
 
 @media (forced-colors: active) {
     .favorite-remove-holding::after {
-        --favorite-remove-track: GrayText;
         color: Highlight;
         forced-color-adjust: none;
     }
@@ -1507,15 +1515,13 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
     padding: 0;
     border: 0;
     border-radius: 50%;
-    cursor: pointer;
-}
-:is(.tab-audio-indicator, .favorite-remove) {
     background: #f3f0f4;
     color: #39434a;
     box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .12);
+    cursor: pointer;
 }
-:is(.tab-audio-indicator, .favorite-remove):hover { filter: brightness(.92); }
-:is(.tab-audio-indicator, .favorite-remove):focus-visible {
+.tab-audio-indicator:hover { filter: brightness(.92); }
+.tab-audio-indicator:focus-visible {
     outline: 2px solid currentColor;
     outline-offset: -3px;
 }
@@ -1528,7 +1534,7 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
     bottom: 0;
     max-width: calc(50% - 1px);
 }
-body:has(> .sidebar-container[data-space-theme="prismarc"]) :is(.tab-audio-indicator, .favorite-remove) {
+body:has(> .sidebar-container[data-space-theme="prismarc"]) .tab-audio-indicator {
     background: #38404a;
     color: #eceff1;
     box-shadow: 0 0 0 1px rgba(255, 255, 255, .18);

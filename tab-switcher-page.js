@@ -148,7 +148,7 @@ function startPicker(token, sendInline, surface) {
     }
 
     function sizePicker() {
-        const layout = recentTabsLayout(tiles.size, window.innerWidth, window.innerHeight);
+        const layout = recentTabsLayout(tiles.size, window.innerWidth, window.innerHeight, surface);
         list.removeAttribute('data-selection-moved');
         root.dataset.pickerLayout = layout.mode;
         root.style.setProperty('--panel-width', `${layout.width}px`);

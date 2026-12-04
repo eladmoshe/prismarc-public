@@ -12,12 +12,14 @@ const STRIP_PADDING = 40;
 const LIST_PADDING = 20;
 const CAPTION_HEIGHT = 40;
 const FOOTER_HEIGHT = 48;
+const TOOLBAR_FOOTER_HEIGHT = 64;
 
-export function recentTabsLayout(count, viewportWidth, viewportHeight) {
+export function recentTabsLayout(count, viewportWidth, viewportHeight, surface) {
     const columns = Math.max(1, count);
     const availableWidth = viewportWidth - MARGIN;
     const horizontalSpace = STRIP_PADDING + (columns - 1) * STRIP_GAP;
-    const verticalSpace = MARGIN + STRIP_PADDING + CAPTION_HEIGHT + FOOTER_HEIGHT;
+    const footerHeight = surface === 'toolbar' ? TOOLBAR_FOOTER_HEIGHT : FOOTER_HEIGHT;
+    const verticalSpace = MARGIN + STRIP_PADDING + CAPTION_HEIGHT + footerHeight;
     const cardWidth = Math.floor(Math.min(CARD_WIDTH, (availableWidth - horizontalSpace) / columns,
         (viewportHeight - verticalSpace) * ART_RATIO));
     if (cardWidth >= MIN_CARD_WIDTH) {
@@ -27,7 +29,7 @@ export function recentTabsLayout(count, viewportWidth, viewportHeight) {
         };
     }
 
-    const listSpace = MARGIN + LIST_PADDING + FOOTER_HEIGHT + (columns - 1) * LIST_GAP;
+    const listSpace = MARGIN + LIST_PADDING + footerHeight + (columns - 1) * LIST_GAP;
     const rowHeight = Math.max(MIN_ROW_HEIGHT, Math.min(ROW_HEIGHT, Math.floor((viewportHeight - listSpace) / columns)));
     return { mode: 'list', width: Math.max(0, Math.min(LIST_WIDTH, availableWidth)),
         height: columns * rowHeight + listSpace, rowHeight };
@@ -37,7 +39,7 @@ export function recentTabsToolbarSize(count, screen) {
     // Chrome sizes action popups from the document, up to 800 by 600 CSS pixels.
     const maxWidth = Math.min(800, screen.availWidth);
     const maxHeight = Math.min(600, screen.availHeight);
-    const layout = recentTabsLayout(count, maxWidth, maxHeight);
+    const layout = recentTabsLayout(count, maxWidth, maxHeight, 'toolbar');
     return { width: Math.min(maxWidth, layout.width + MARGIN), height: Math.min(maxHeight, layout.height) };
 }
 

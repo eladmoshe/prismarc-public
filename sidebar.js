@@ -438,9 +438,15 @@ const isFavoriteRemoveHoldKey = key => key === 'Enter' || key === ' ';
 
 function cancelFavoriteRemoveHold() {
     if (!favoriteRemovePress || favoriteRemovePress.timer === null) return;
+    const { control, pointerId } = favoriteRemovePress;
     clearTimeout(favoriteRemovePress.timer);
     favoriteRemovePress.timer = null;
-    favoriteRemovePress.control.classList.remove('favorite-remove-holding');
+    control.classList.remove('favorite-remove-holding');
+    if (pointerId !== null) {
+        // A canceled pointer hold needs a fresh tile entry before it becomes a target again.
+        control.parentElement?.classList.remove('favorite-pointer-hover');
+        if (document.activeElement === control) control.blur();
+    }
 }
 
 function finishFavoriteRemovePress() {
@@ -484,7 +490,7 @@ function beginFavoriteRemoveHold(event, control, canRemove, removeFavorite) {
             control.classList.remove('favorite-remove-holding', 'favorite-remove-confirmed');
         }
     }, FAVORITE_REMOVE_HOLD_MS);
-    favoriteRemovePress = { control, listeners, timer };
+    favoriteRemovePress = { control, listeners, pointerId, timer };
     control.classList.add('favorite-remove-holding');
     control.addEventListener('blur', cancelFavoriteRemoveHold, options);
     window.addEventListener('blur', finishFavoriteRemovePress, { signal: listeners.signal });
@@ -684,8 +690,8 @@ async function setupFavoriteHintDismissal() {
 }
 
 function showFavoriteLoadError(spaceId) {
-    cancelFavoriteRemoveHold();
     const reloadFocus = pinnedFavicons.contains(document.activeElement);
+    cancelFavoriteRemoveHold();
     clearFavoriteDropIndicators();
     pinnedFavicons.querySelectorAll('.favorite-tile').forEach(tile => tile.remove());
     favoriteHint.hidden = true;
@@ -795,7 +801,7 @@ async function updatePinnedFavicons() {
         existingElement.classList.toggle('active', Boolean(tab.active));
         setSidebarFavicon(existingElement.querySelector('img'), url, '96');
     }
-    const removedFocus = [...existing.values()].some(tile => tile.contains(document.activeElement));
+    const removedFocus = focusedFavorite && [...existing.values()].some(tile => tile.contains(focusedFavorite));
     for (const tile of existing.values()) tile.remove();
     if (removedFocus || errorFocus) {
         const next = pinnedFavicons.querySelector('.pinned-favicon') || document.getElementById('quickSwitcherBtn');

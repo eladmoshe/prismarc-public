@@ -90,11 +90,15 @@ test('the toolbar fits five previews, packs smaller sets, and adapts to a narrow
     const desktop = { availWidth: 1440, availHeight: 900 };
     const five = recentTabsToolbarSize(5, desktop);
     assert.ok(five.width <= 800 && five.height <= 600);
-    assert.equal(recentTabsLayout(5, five.width, five.height).mode, 'strip');
+    const strip = recentTabsLayout(5, five.width, five.height, 'toolbar');
+    assert.equal(strip.mode, 'strip');
+    assert.equal(strip.height, five.height);
     assert.ok(recentTabsToolbarSize(2, desktop).width < five.width);
     const narrow = recentTabsToolbarSize(5, { availWidth: 400, availHeight: 245 });
-    assert.deepEqual(narrow, { width: 400, height: 243 });
-    assert.equal(recentTabsLayout(5, narrow.width, narrow.height).mode, 'list');
+    assert.deepEqual(narrow, { width: 400, height: 244 });
+    const list = recentTabsLayout(5, narrow.width, narrow.height, 'toolbar');
+    assert.equal(list.mode, 'list');
+    assert.equal(list.height, narrow.height);
 });
 
 test('the native picker fits its initial card count and includes space for compact rows and Chrome controls', async () => {

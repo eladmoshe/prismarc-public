@@ -100,6 +100,8 @@ mark { color: var(--accent); background: transparent; font-weight: 600; }
 #results[aria-busy="true"] .result[data-search-action][data-selected="true"]:enabled .result-shortcut,
 #results[aria-busy="true"]:has(.result[data-source="url"]) .result[data-search-action]:enabled .result-shortcut { opacity: 1; }
 .footer { border-top: var(--divider); padding: 12px 22px; }
+.toolbar-explanation { display: none; margin: 6px 0 0; color: var(--muted); font-size: 11px; }
+[data-search-surface="toolbar"] .toolbar-explanation { display: block; }
 .hints { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 15px; color: var(--muted); font-size: 11px; }
 .hints > span { display: flex; align-items: center; gap: 5px; }
 #digit-entry-hint { white-space: nowrap; }

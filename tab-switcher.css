@@ -256,7 +256,23 @@ body {
     font: inherit;
     font-weight: 700;
 }
-.switcher-footer:has(.preview-hint[hidden]) .switcher-keys { grid-row: 1 / -1; }
+.switcher-footer:has(:where(.preview-hint[hidden])) .switcher-keys { grid-row: 1 / -1; }
+.toolbar-explanation { display: none; }
+[data-picker-surface="toolbar"] .switcher-footer {
+    height: auto;
+    min-height: 64px;
+    grid-template-rows: none;
+    align-content: center;
+    row-gap: 2px;
+}
+[data-picker-surface="toolbar"] .switcher-footer .switcher-keys { grid-row: auto; }
+[data-picker-surface="toolbar"] .toolbar-explanation {
+    display: block;
+    margin: 0;
+    color: var(--picker-muted);
+    font: 400 11px/1.2 system-ui, sans-serif;
+    text-align: center;
+}
 .preview-hint:not([hidden]) { gap: 2px; }
 .preview-hint button {
     min-height: 22px;
