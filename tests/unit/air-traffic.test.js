@@ -25,6 +25,13 @@ test('paths are exact unless a trailing wildcard asks for a prefix', () => {
     assert.equal(match('example.test/café', 'https://example.test/caf%C3%A9'), 'work');
 });
 
+test('hexadecimal escape case does not affect path matching', () => {
+    assert.equal(match('example.test/café', 'https://example.test/caf%c3%a9'), 'work');
+    assert.equal(match('example.test/a%2fb/*', 'https://example.test/a%2Fb/details'), 'work');
+    assert.equal(match('example.test/a%2Fb/*', 'https://example.test/a/b/details'), undefined);
+    assert.equal(match('example.test/a%2Fb/*', 'https://example.test/A%2Fb/details'), undefined);
+});
+
 test('optional scheme and port narrow a match while host normalization supports IDNs and localhost', () => {
     assert.equal(match('https://example.test:443/path', 'https://example.test/path'), 'work');
     assert.equal(match('https://example.test:443/path', 'http://example.test:443/path'), undefined);

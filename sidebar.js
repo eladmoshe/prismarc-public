@@ -1072,7 +1072,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     chrome.tabs.onMoved.addListener((_tabId, info) => {
         if (info.windowId === currentWindow?.id) updatePinnedFavicons();
     });
-    chrome.tabs.onActivated.addListener(handleTabActivated);
     // Setup Quick Pin listener
     setupQuickPinListener(moveTabToSpace, moveTabToPinned, moveTabToTemp, activeSpaceId, setActiveSpace, activatePinnedTabByURL);
 
@@ -1212,6 +1211,14 @@ async function initSidebar() {
     defaultSpaceName = settings.defaultSpaceName || 'Home';
     showAllOpenTabsInCollapsedFolders = Boolean(settings.showAllOpenTabsInCollapsedFolders);
     currentWindow = await chrome.windows.getCurrent({ populate: false });
+    chrome.tabs.onActivated.addListener(info => {
+        if (info.windowId !== currentWindow.id) return;
+        activeChromeTabId = info.tabId;
+        if (sidebarReady) handleTabActivated(info.tabId).catch(Logger.error);
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && changes.spaces) scheduleStoredSpacesRefresh();
+    });
     await setupFavoriteHintDismissal();
     try {
         const theme = await getAppearanceTheme(currentWindow.id);
@@ -1259,20 +1266,26 @@ async function initSidebar() {
         createSpaceElement(space);
     }
     await saveSpaces();
-    const activeTab = allTabs.find(t => t.active && t.windowId === currentWindow.id);
-    activeChromeTabId = activeTab?.id;
-    const { activeSpaces = {} } = await chrome.storage.session.get('activeSpaces');
-    const favoriteSpace = activeTab?.pinned && !activeSpaces[currentWindow.id]
-        ? await findFavoriteSpace(activeTab.id) : null;
-    await setActiveSpace(activeSpaces[currentWindow.id] || ownerOf(spaces, activeTab?.id)?.id || favoriteSpace || spaces[0]?.id, false);
+    const [activeTab] = await chrome.tabs.query({ active: true, windowId: currentWindow.id });
+    activeChromeTabId ??= activeTab?.id;
+    const startupTabId = activeChromeTabId;
+    const windowId = currentWindow.id;
+    const selectedSpace = async () => (await chrome.storage.session.get('activeSpaces')).activeSpaces?.[windowId];
+    let spaceId = await selectedSpace();
+    if (!spaces.some(space => space.id === spaceId)) {
+        const favoriteSpace = activeTab?.pinned && activeTab.id === activeChromeTabId ? await findFavoriteSpace(activeTab.id) : null;
+        spaceId = ownerOf(spaces, activeChromeTabId)?.id || favoriteSpace || spaces[0]?.id;
+        await spaceRequest('activate', { windowId, spaceId, onlyIfUnset: true });
+        spaceId = await selectedSpace();
+    }
+    await setActiveSpace(spaceId, false, { persistSelection: false });
     previousSpaceId = activeSpaceId;
     setupDOMElements(createNewSpace);
     sidebarReady = true;
     refreshCoordinator.schedule();
-    chrome.storage.onChanged.addListener((changes, area) => {
-        if (area !== 'local' || !changes.spaces || !sidebarReady) return;
-        scheduleStoredSpacesRefresh();
-    });
+    if (activeChromeTabId != null && activeChromeTabId !== startupTabId) {
+        handleTabActivated(activeChromeTabId).catch(Logger.error);
+    }
     await offerTabGroupImport();
 }
 function scheduleStoredSpacesRefresh() {
@@ -1858,7 +1871,7 @@ function clearFolderOpenTimer() {
     currentHoveredFolder = null;
 }
 
-async function setActiveSpace(spaceId, updateTab = true, { source } = {}) {
+async function setActiveSpace(spaceId, updateTab = true, { source, persistSelection = true } = {}) {
     const space = spaces.find(s => s.id === spaceId);
     // The drop owns the visible destination through its asynchronous save.
     if (!space || (tabDropCommitting && source !== 'drop')) return;
@@ -1878,7 +1891,7 @@ async function setActiveSpace(spaceId, updateTab = true, { source } = {}) {
     }
     await pendingSpaceSaves;
     if (activeSpaceId !== spaceId) return;
-    await spaceRequest('activate', { windowId: currentWindow.id, spaceId });
+    if (persistSelection) await spaceRequest('activate', { windowId: currentWindow.id, spaceId });
     if (activeSpaceId !== spaceId) return;
     await activateSpaceInDOM(spaceId, spaces, updateSpaceSwitcher);
     await refreshActiveSpaceUI();
@@ -4080,56 +4093,35 @@ async function findFavoriteSpace(tabId) {
     }
 }
 
-function handleTabActivated(activeInfo) {
+async function handleTabActivated(tabId) {
     if (isCreatingSpace) {
         Logger.log('Skipping tab creation handler - space is being created');
         return;
     }
-    chrome.windows.getCurrent({ populate: false }, async (currentWindow) => {
-        if (activeInfo.windowId !== currentWindow.id) {
-            Logger.log('New tab is in a different window, ignoring...');
-            return;
-        }
-
-        Logger.log('Tab activated:', activeInfo);
-        if (isDraggingTab) tabPointerDrag.cancel();
-        activeChromeTabId = activeInfo.tabId;
-        selectOnlyTab(activeInfo.tabId);
-        // Find which space contains this tab
-        const spaceWithTab = spaces.find(space =>
-            space.spaceBookmarks.includes(activeInfo.tabId) ||
-            space.temporaryTabs.includes(activeInfo.tabId)
-        );
-        if (!spaceWithTab) {
-            const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
-            const favoriteSpaceId = tab?.pinned ? await findFavoriteSpace(tab.id) : null;
-            if (activeChromeTabId !== activeInfo.tabId) return;
-            if (favoriteSpaceId && favoriteSpaceId !== activeSpaceId) await setActiveSpace(favoriteSpaceId, false);
-        }
-        Logger.log("found space", spaceWithTab);
-
-        if (spaceWithTab) {
-            spaceWithTab.lastTab = activeInfo.tabId;
-            saveSpaces();
-            Logger.log("lasttab space", spaces);
-        }
-
-        if (spaceWithTab && spaceWithTab.id !== activeSpaceId) {
-            // Switch to the space containing the tab
+    Logger.log('Tab activated:', tabId);
+    if (isDraggingTab) tabPointerDrag.cancel();
+    selectOnlyTab(tabId);
+    const spaceWithTab = ownerOf(spaces, tabId);
+    if (!spaceWithTab) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const favoriteSpaceId = tab?.pinned ? await findFavoriteSpace(tab.id) : null;
+        if (activeChromeTabId !== tabId) return;
+        if (favoriteSpaceId && favoriteSpaceId !== activeSpaceId) await setActiveSpace(favoriteSpaceId, false);
+    } else {
+        spaceWithTab.lastTab = tabId;
+        saveSpaces();
+        if (spaceWithTab.id !== activeSpaceId) {
             spaceSwipe?.cancel();
             closeCleanPreview();
             activeSpaceId = spaceWithTab.id;
             await activateSpaceInDOM(spaceWithTab.id, spaces, updateSpaceSwitcher);
             await refreshActiveSpaceUI();
-            activateTabInDOM(activeInfo.tabId);
-        } else {
-            // Activate only the tab in the current space
-            activateTabInDOM(activeInfo.tabId);
         }
+    }
 
-        // Scroll to the activated tab's location
-        scrollToTab(activeInfo.tabId, 0);
-    });
+    if (activeChromeTabId !== tabId) return;
+    activateTabInDOM(tabId);
+    scrollToTab(tabId, 0);
 }
 
 function countBookmarks(node) {

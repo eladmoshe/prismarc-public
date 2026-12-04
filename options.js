@@ -12,7 +12,7 @@ import { INLINE_SWITCHER, setInlineSwitcher } from './tab-switcher-inline-settin
  * - Provides real-time feedback for setting changes
  */
 
-import { AIR_TRAFFIC_RULE_LIMIT, AIR_TRAFFIC_RULES_KEY, parseAirTrafficPattern, readAirTrafficRules } from './air-traffic.js';
+import { AIR_TRAFFIC_RULE_LIMIT, AIR_TRAFFIC_RULES_KEY, parseAirTrafficPattern, readAirTrafficRules, sameAirTrafficRules } from './air-traffic.js';
 import { KEYBOARD_SHORTCUTS_ERROR, openKeyboardShortcuts } from './chromeHelper.js';
 import { getAppearanceTheme, setAppearanceTheme, spaceRequest } from './space-client.js';
 import { APPEARANCE_THEME_KEY, SPACE_COLOR_NAMES } from './space-colors.js';
@@ -315,6 +315,7 @@ async function setupAirTraffic() {
   let spaces = [];
   let spacesRevision = 0;
   let savedRules = [];
+  let changedRules = null;
   let revision = 0;
   let savedRevision = 0;
   let pending = false;
@@ -324,16 +325,27 @@ async function setupAirTraffic() {
     status.toggleAttribute('data-error', error);
   }
 
+  async function readSavedRules() {
+    const observed = changedRules;
+    const data = await chrome.storage.local.get(AIR_TRAFFIC_RULES_KEY);
+    const rules = readAirTrafficRules(data[AIR_TRAFFIC_RULES_KEY]);
+    if (changedRules === observed) changedRules = null;
+    return rules;
+  }
+
   async function saveRules(rules, expectedRules) {
     let response;
     try {
       response = await chrome.runtime.sendMessage({ type: 'airTraffic', action: 'set', rules, expectedRules });
     } catch { /* The worker may be restarting. Keep the draft for a retry. */ }
-    if (!response?.success || !Array.isArray(response.rules)) {
-      throw Object.assign(new Error(response?.error || 'Could not confirm the save. Your edits are still here.'),
-        { code: response?.code });
+    if (response?.success && Array.isArray(response.rules)) return response.rules;
+    if (response?.success !== false) {
+      // A worker can finish the write before the reply reaches this page.
+      const current = await readSavedRules().catch(() => changedRules);
+      if (sameAirTrafficRules(rules, current)) return current;
     }
-    return response.rules;
+    throw Object.assign(new Error(response?.error || 'Could not confirm the save. Your edits are still here.'),
+      { code: response?.code });
   }
 
   function fillSpaceSelect(select, selectedId) {
@@ -382,11 +394,58 @@ async function setupAirTraffic() {
     updateControls();
   }
 
+  function refreshSavedRules(rules) {
+    const focused = document.activeElement;
+    const index = [...list.children].indexOf(focused.closest('.air-traffic-rule'));
+    if (index < 0) {
+      showSavedRules(rules);
+      return;
+    }
+    const { pattern, spaceId } = savedRules[index];
+    const matches = rule => rule.pattern === pattern && rule.spaceId === spaceId;
+    const occurrence = savedRules.slice(0, index + 1).filter(matches).length;
+    const matchingRows = rules.flatMap((rule, position) => matches(rule) ? [position] : []);
+    const retained = matchingRows[occurrence - 1];
+    const control = focused.dataset.airTrafficAction ? `[data-air-traffic-action="${focused.dataset.airTrafficAction}"]` : focused.localName;
+    const selection = retained !== undefined && focused.matches('input') ?
+      [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+    showSavedRules(rules);
+    const row = list.children[retained ?? Math.min(index, rules.length - 1)];
+    const target = row?.querySelector(`${control}:enabled`) || row?.querySelector('input') || add;
+    target.focus();
+    if (selection) target.setSelectionRange(...selection);
+  }
+
+  function showConflict() {
+    reload.hidden = false;
+    report('The saved rules changed elsewhere. Your edits are still here.', true);
+    updateControls();
+  }
+
+  function applyChangedRules() {
+    if (fields.disabled || pending || !changedRules) return;
+    const rules = changedRules;
+    changedRules = null;
+    if (sameAirTrafficRules(savedRules, rules)) {
+      if (!reload.hidden) {
+        reload.hidden = true;
+        report('');
+        updateControls();
+      }
+    } else if (revision === savedRevision) {
+      refreshSavedRules(rules);
+      report('Saved rules updated.');
+    } else {
+      showConflict();
+    }
+  }
+
   async function loadRules() {
     const restoreFocus = document.activeElement === retry;
     retry.disabled = true;
     report('Loading rules…');
     const initialRevision = spacesRevision;
+    const observed = changedRules;
     try {
       const data = await chrome.storage.local.get([AIR_TRAFFIC_RULES_KEY, 'spaces', 'spaceModelVersion']);
       const rules = readAirTrafficRules(data[AIR_TRAFFIC_RULES_KEY]);
@@ -394,7 +453,8 @@ async function setupAirTraffic() {
         await spaceRequest('get', { discoverBookmarks: false });
       if (!Array.isArray(initialSpaces) || !initialSpaces.length) throw new Error('Spaces are unavailable.');
       if (initialRevision === spacesRevision) spaces = initialSpaces;
-      showSavedRules(rules);
+      showSavedRules(changedRules === observed ? rules : changedRules ?? rules);
+      changedRules = null;
       fields.disabled = false;
       if (restoreFocus && document.activeElement === document.body) (add.disabled ? list.querySelector('input') : add)?.focus();
       retry.hidden = true;
@@ -408,8 +468,15 @@ async function setupAirTraffic() {
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes[AIR_TRAFFIC_RULES_KEY]) {
+      try {
+        changedRules = readAirTrafficRules(changes[AIR_TRAFFIC_RULES_KEY].newValue);
+        applyChangedRules();
+      } catch { /* Keep the current draft if the saved rules cannot be read. */ }
+    }
     const next = changes.spaces?.newValue;
-    if (area !== 'local' || !Array.isArray(next) ||
+    if (!Array.isArray(next) ||
       (next.length === spaces.length && next.every(({ id, name }, index) => spaces[index].id === id && spaces[index].name === name))) return;
     spaces = next;
     spacesRevision++;
@@ -484,11 +551,11 @@ async function setupAirTraffic() {
         report('Select Save rules to apply your latest edits.');
       }
     } catch (error) {
-      reload.hidden = error.code !== 'air_traffic_conflict';
-      report(reload.hidden ? error.message || 'Could not save rules. Try again.' :
-        'The saved rules changed elsewhere. Your edits are still here.', true);
+      if (error.code === 'air_traffic_conflict') showConflict();
+      else report(error.message || 'Could not save rules. Try again.', true);
     } finally {
       pending = false;
+      applyChangedRules();
       updateControls();
     }
   });
@@ -498,8 +565,7 @@ async function setupAirTraffic() {
     pending = true;
     updateControls();
     try {
-      const data = await chrome.storage.local.get(AIR_TRAFFIC_RULES_KEY);
-      const rules = readAirTrafficRules(data[AIR_TRAFFIC_RULES_KEY]);
+      const rules = await readSavedRules();
       if (revision === discardRevision) {
         showSavedRules(rules);
         report('Saved rules reloaded.');
@@ -509,6 +575,7 @@ async function setupAirTraffic() {
       report('Could not reload rules. Your edits are still here.', true);
     } finally {
       pending = false;
+      applyChangedRules();
       updateControls();
     }
   });

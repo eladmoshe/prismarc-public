@@ -1,6 +1,8 @@
 export const AIR_TRAFFIC_RULES_KEY = 'airTrafficRules';
 export const AIR_TRAFFIC_RULE_LIMIT = 100;
 
+const normalizePath = pathname => pathname.replace(/%[0-9a-f]{2}/gi, escape => escape.toUpperCase());
+
 export function parseAirTrafficPattern(value) {
     if (typeof value !== 'string') return null;
     const pattern = value.trim();
@@ -16,7 +18,7 @@ export function parseAirTrafficPattern(value) {
         const url = new URL(`${protocol || 'https:'}//${host}${port ? `:${port}` : ''}${pathname}`);
         const hostname = url.hostname.replace(/\.$/, '');
         if (!hostname || url.username || url.password) return null;
-        return { pattern, protocol, hostname, port: port ? String(Number(port)) : null, pathname: url.pathname, prefix };
+        return { pattern, protocol, hostname, port: port ? String(Number(port)) : null, pathname: normalizePath(url.pathname), prefix };
     } catch {
         return null;
     }
@@ -40,6 +42,11 @@ export function readAirTrafficRules(stored) {
     });
 }
 
+export function sameAirTrafficRules(rules, other) {
+    return Array.isArray(other) && rules.length === other.length && rules.every(({ pattern, spaceId }, index) =>
+        other[index]?.pattern === pattern && other[index]?.spaceId === spaceId);
+}
+
 export function findAirTrafficDestination(rules, spaces, address) {
     if (!rules.length || !address) return undefined;
     let url;
@@ -48,10 +55,11 @@ export function findAirTrafficDestination(rules, spaces, address) {
 
     const host = url.hostname.replace(/\.$/, '');
     const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    const pathname = normalizePath(url.pathname);
     for (const { spaceId, match } of rules) {
         if (host !== match.hostname || (match.protocol && match.protocol !== url.protocol) ||
             (match.port && match.port !== port)) continue;
-        if (match.prefix ? !url.pathname.startsWith(match.pathname) : url.pathname !== match.pathname) continue;
+        if (match.prefix ? !pathname.startsWith(match.pathname) : pathname !== match.pathname) continue;
         const destination = spaces.find(space => space.id === spaceId);
         if (destination) return destination;
     }

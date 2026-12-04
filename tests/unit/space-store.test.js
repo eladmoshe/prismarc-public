@@ -24,6 +24,7 @@ beforeEach(() => {
     globalThis.chrome = {
         runtime: { getURL: path => `chrome-extension://arcify/${path}` },
         storage: { local: area(local), session: area(session), onChanged: event() },
+        windows: { get: async id => ({ id, focused: id === 1 }) },
         tabs: { onCreated: event(), onUpdated: event(), onRemoved: event(), onReplaced: event(), onActivated: event(), onMoved: event(), query: async query => tabs.filter(t => query.groupId === undefined || query.groupId === t.groupId),
             get: async id => {
                 const tab = tabs.find(tab => tab.id === id);
@@ -125,6 +126,76 @@ test('Air Traffic follows new committed URLs and preserves the selected Space fo
     assert.deepEqual(mutations, []);
 });
 
+test('Air Traffic follows a same-address reload and preserves a manual move while it loads', async () => {
+    session.activeSpaces = { 1: 'a' };
+    tabs[0].active = true;
+    const store = new SpaceStore();
+    store.install();
+    await store.airTraffic({ action: 'set', rules: [{ pattern: 'one.test/*', spaceId: 'b' }] });
+    assert.equal(ownerOf(store.spaces, 1).id, 'a');
+
+    chrome.tabs.onUpdated.emit(1, { status: 'loading' }, { ...tabs[0], status: 'loading' });
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, 1).id, 'b');
+    assert.equal(session.activeSpaces[1], 'b');
+
+    await store.dispatch({ action: 'assign', tabId: 1, spaceId: 'a' });
+    chrome.tabs.onUpdated.emit(1, { status: 'complete' }, { ...tabs[0], status: 'complete' });
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, 1).id, 'a');
+});
+
+test('routing the active tab in an unfocused window leaves the new-window default alone', async () => {
+    session.activeSpaces = { 1: 'a', 2: 'a' };
+    session.lastActiveSpaceId = 'a';
+    tabs[0].active = true;
+    const background = { id: 3, windowId: 2, url: 'https://one.test/background', active: true };
+    tabs.push(background);
+    local.spaces[0].temporaryTabs.push(background.id);
+    const store = new SpaceStore();
+    store.install();
+    await store.airTraffic({ action: 'set', rules: [{ pattern: 'one.test/*', spaceId: 'b' }] });
+
+    chrome.tabs.onUpdated.emit(background.id, { status: 'loading' }, { ...background, status: 'loading' });
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, background.id).id, 'b');
+    assert.deepEqual(session.activeSpaces, { 1: 'a', 2: 'b' });
+    assert.equal(session.lastActiveSpaceId, 'a');
+
+    const newWindow = { id: 4, windowId: 3, active: true, url: 'https://other.test/' };
+    tabs.push(newWindow);
+    chrome.tabs.onCreated.emit(newWindow);
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, newWindow.id).id, 'a');
+});
+
+test('Air Traffic preserves the selected Space when an active tab from another Space routes', async () => {
+    local.spaces.push(space('c'));
+    session.activeSpaces = { 1: 'c' };
+    session.lastActiveSpaceId = 'c';
+    tabs[0].active = true;
+    const store = new SpaceStore();
+    store.install();
+    await store.airTraffic({ action: 'set', rules: [{ pattern: 'one.test/*', spaceId: 'b' }] });
+
+    chrome.tabs.onUpdated.emit(1, { status: 'loading' }, { ...tabs[0], status: 'loading' });
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, 1).id, 'b');
+    assert.equal(session.activeSpaces[1], 'c');
+    assert.equal(session.lastActiveSpaceId, 'c');
+});
+
+test('sidebar startup supplies a default only when the window has no valid selection', async () => {
+    session.activeSpaces = { 1: 'b', 2: 'removed' };
+    session.lastActiveSpaceId = 'b';
+    const store = new SpaceStore();
+    await store.dispatch({ action: 'activate', windowId: 1, spaceId: 'a', onlyIfUnset: true });
+    assert.equal(session.activeSpaces[1], 'b');
+    assert.equal(session.lastActiveSpaceId, 'b');
+    await store.dispatch({ action: 'activate', windowId: 2, spaceId: 'a', onlyIfUnset: true });
+    assert.equal(session.activeSpaces[2], 'a');
+});
+
 test('explicit archive restoration keeps its first URL and later navigation follows Air Traffic', async () => {
     session.activeSpaces = { 1: 'a' };
     const store = new SpaceStore();
@@ -147,6 +218,64 @@ test('explicit archive restoration keeps its first URL and later navigation foll
     await resumed.routeTab(tab);
     assert.equal(ownerOf(resumed.spaces, tab.id).id, 'b');
     assert.equal(session.activeSpaces[1], 'a');
+});
+
+test('an archive restore stays in its Space through the first load and routes on a later reload', async () => {
+    session.activeSpaces = { 1: 'a' };
+    const store = new SpaceStore();
+    store.install();
+    await store.airTraffic({ action: 'set', rules: [{ pattern: 'one.test/*', spaceId: 'b' }] });
+    const tab = { id: 13, windowId: 1, active: false, url: '', pendingUrl: 'https://one.test/restored' };
+    tabs.push(tab);
+    chrome.tabs.onCreated.emit({ ...tab });
+    await store.dispatch({ action: 'assignRestored', tabId: tab.id, spaceId: 'a', url: tab.pendingUrl });
+
+    tab.url = tab.pendingUrl;
+    delete tab.pendingUrl;
+    chrome.tabs.onUpdated.emit(tab.id, { status: 'loading' }, { ...tab, status: 'loading' });
+    chrome.tabs.onUpdated.emit(tab.id, { status: 'complete' }, { ...tab, status: 'complete' });
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, tab.id).id, 'a');
+
+    chrome.tabs.onUpdated.emit(tab.id, { status: 'loading' }, { ...tab, status: 'loading' });
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, tab.id).id, 'b');
+});
+
+test('a reopened Chrome window restores loaded and lazy tabs to their saved Spaces', async () => {
+    Object.assign(tabs[1], { windowId: 2, index: 0 });
+    tabs.push({ id: 3, windowId: 2, index: 1, url: 'https://two.test/already-loaded' });
+    local.spaces[1].temporaryTabs.push(3);
+    const store = new SpaceStore();
+    store.install();
+    await store.airTraffic({ action: 'set', rules: [{ pattern: 'two.test/*', spaceId: 'a' }] });
+
+    const closed = tabs.splice(1);
+    for (const tab of closed) chrome.tabs.onRemoved.emit(tab.id, { windowId: 2, isWindowClosing: true });
+    await store.run(() => store.persist());
+    const [lazy, loaded] = closed.map((tab, index) => ({ ...tab, id: tab.id + 10, windowId: 3,
+        status: index ? 'complete' : 'unloaded', discarded: index === 0 }));
+    tabs.push(lazy, loaded);
+    for (const tab of [lazy, loaded]) chrome.tabs.onCreated.emit({ ...tab });
+    await store.run(() => store.persist());
+    assert.deepEqual(local.spaces[1].temporaryTabs, [lazy.id, loaded.id]);
+
+    Object.assign(lazy, { status: 'loading', discarded: false });
+    chrome.tabs.onUpdated.emit(lazy.id, { status: 'loading', discarded: false }, { ...lazy });
+    await store.run(() => store.persist());
+    assert.equal(ownerOf(local.spaces, lazy.id).id, 'b');
+    assert.deepEqual(session.pendingRestoredTabs, [lazy.id]);
+    lazy.status = 'complete';
+    chrome.tabs.onUpdated.emit(lazy.id, { status: 'complete' }, { ...lazy });
+    await store.run(() => store.persist());
+    assert.deepEqual(session.pendingRestoredTabs, []);
+
+    for (const tab of [lazy, loaded]) {
+        tab.status = 'loading';
+        chrome.tabs.onUpdated.emit(tab.id, { status: 'loading' }, { ...tab });
+    }
+    await store.run(() => store.persist());
+    assert.deepEqual(local.spaces[0].temporaryTabs, [1, lazy.id, loaded.id]);
 });
 
 test('Air Traffic keeps Space pins, native Favorites, and private tabs out of routing', async () => {

@@ -1,5 +1,5 @@
 import { getLiveTab } from './chromeHelper.js';
-import { AIR_TRAFFIC_RULE_LIMIT, AIR_TRAFFIC_RULES_KEY, compileAirTrafficRule, findAirTrafficDestination, readAirTrafficRules } from './air-traffic.js';
+import { AIR_TRAFFIC_RULE_LIMIT, AIR_TRAFFIC_RULES_KEY, compileAirTrafficRule, findAirTrafficDestination, readAirTrafficRules, sameAirTrafficRules } from './air-traffic.js';
 import { Logger } from './logger.js';
 import { isPracticeUrl } from './tour-practice.js';
 import { syncSpaceGroups } from './tab-group-sync.js';
@@ -110,9 +110,7 @@ export class SpaceStore {
             const current = readAirTrafficRules(data[AIR_TRAFFIC_RULES_KEY]);
             if (action === 'get') return current;
             if (action !== 'set') throw new Error('Unknown Air Traffic action.');
-            if (expectedRules !== undefined && (!Array.isArray(expectedRules) ||
-                expectedRules.length !== current.length || current.some(({ pattern, spaceId }, index) =>
-                    expectedRules[index]?.pattern !== pattern || expectedRules[index]?.spaceId !== spaceId))) {
+            if (expectedRules !== undefined && !sameAirTrafficRules(current, expectedRules)) {
                 throw Object.assign(new Error('Air Traffic rules changed. Review the latest rules and try again.'),
                     { code: 'air_traffic_conflict' });
             }
@@ -234,7 +232,10 @@ export class SpaceStore {
                 .map(record => [record.tabId, record]));
             for (const id of session.pendingRestoredTabs || []) {
                 const saved = this.snapshotByTab.get(id);
-                if (saved && this.liveDetails.has(id)) this.keepRestoredDestination(id, saved.url);
+                const tab = this.liveDetails.get(id);
+                if (saved && tab && (tab.status !== 'complete' || tab.discarded || tab.pendingUrl)) {
+                    this.keepRestoredDestination(id, saved.url);
+                }
             }
         }
         await this.discoverBookmarkSpaces();
@@ -373,16 +374,19 @@ export class SpaceStore {
         if (!space) return;
         const key = restored?.section || 'temporaryTabs';
         if (restored) {
+            if (tab.status !== 'complete' || tab.discarded || tab.pendingUrl) {
+                this.keepRestoredDestination(tab.id, restored.url);
+            }
             this.restoredMetadata.push({ ...restored, tabId: tab.id });
             // Preserve extension order when Chrome restores tabs in a different order.
             this.restoredRanks.set(tab.id, restored.order);
             space[key].push(tab.id);
             space[key].sort((a, b) => (this.restoredRanks.get(a) ?? Infinity) - (this.restoredRanks.get(b) ?? Infinity));
-        } else {
-            const openerIndex = space[key].indexOf(tab.openerTabId);
-            if (openerIndex >= 0) space[key].splice(openerIndex + 1, 0, tab.id);
-            else space[key].push(tab.id);
+            return true;
         }
+        const openerIndex = space[key].indexOf(tab.openerTabId);
+        if (openerIndex >= 0) space[key].splice(openerIndex + 1, 0, tab.id);
+        else space[key].push(tab.id);
     }
     assignTab(tabId, target, pinned) {
         this.startupPending.delete(tabId);
@@ -397,21 +401,21 @@ export class SpaceStore {
         const restored = this.restoredDestinations.get(tab.id);
         if (restored) {
             // Created and committed-URL events can both describe the reopened page.
-            if (!tab.url || tab.url === restored || tab.pendingUrl === restored) return;
+            if (!tab.url || tab.url === restored || tab.pendingUrl === restored) return false;
             checkedTab ??= await getLiveTab(tab.id);
-            if (!checkedTab || checkedTab.url !== tab.url || checkedTab.pendingUrl === restored) return;
+            if (!checkedTab || checkedTab.url !== tab.url || checkedTab.pendingUrl === restored) return false;
             this.restoredDestinations.delete(tab.id);
         }
-        if (!this.airTrafficRules.length || !tab.url || tab.pinned || tab.incognito || tab.discarded) return;
+        if (!this.airTrafficRules.length || !tab.url || tab.pinned || tab.incognito || tab.discarded) return Boolean(restored);
         const source = ownerOf(this.spaces, tab.id);
-        if (!source?.temporaryTabs.includes(tab.id)) return;
+        if (!source?.temporaryTabs.includes(tab.id)) return Boolean(restored);
         const target = findAirTrafficDestination(this.airTrafficRules, this.spaces, tab.url);
-        if (!target || source === target) return;
+        if (!target || source === target) return Boolean(restored);
 
         // A queued URL event can outlive a redirect, a pin or the tab itself.
         const current = checkedTab ?? await getLiveTab(tab.id);
         if (!current || current.url !== tab.url || current.pinned || current.incognito || current.discarded ||
-            (current.pendingUrl && current.pendingUrl !== current.url)) return;
+            (current.pendingUrl && current.pendingUrl !== current.url)) return Boolean(restored);
 
         this.assignTab(current.id, target, false);
         if (source.lastTab === current.id) delete source.lastTab;
@@ -421,9 +425,11 @@ export class SpaceStore {
             const selected = this.active[current.windowId];
             if (!selected || selected === source.id) {
                 this.active[current.windowId] = target.id;
-                this.lastActiveSpaceId = target.id;
+                const window = await chrome.windows.get(current.windowId).catch(() => null);
+                if (window?.focused) this.lastActiveSpaceId = target.id;
             }
         }
+        return true;
     }
     schedulePersistence() {
         this.persistencePending = true;
@@ -574,6 +580,9 @@ export class SpaceStore {
                     return clone(this.spaces);
                 }
                 case 'activate':
+                    if (message.onlyIfUnset && this.spaces.some(space => space.id === this.active[message.windowId])) {
+                        return clone(this.spaces);
+                    }
                     this.active[message.windowId] = message.spaceId;
                     this.lastActiveSpaceId = message.spaceId;
                     break;
@@ -622,22 +631,21 @@ export class SpaceStore {
     }
     install() {
         const handle = operation => this.run(async () => {
-            await operation();
-            this.schedulePersistence();
+            if (await operation() !== false) this.schedulePersistence();
         }).catch(error => this.reportFailure(error));
         chrome.tabs.onCreated.addListener(tab => handle(async () => {
-            this.track(tab, undefined, true);
-            await this.routeTab(tab);
+            if (!this.track(tab, undefined, true)) await this.routeTab(tab);
         }));
         chrome.tabs.onUpdated.addListener((id, change, tab) => {
-            if (change.status === 'complete' && !change.url && this.restoredDestinations.has(id)) {
-                handle(() => {
-                    if (this.restoredDestinations.get(id) === tab.url) this.restoredDestinations.delete(id);
-                });
-            }
             if (change.url || change.pinned !== undefined) return handle(async () => {
-                this.track(tab);
-                if (change.url && change.url === tab.url) await this.routeTab(tab);
+                const restored = this.track(tab);
+                if (!restored && change.url && change.url === tab.url) await this.routeTab(tab);
+            });
+            // Reloads and same-address navigation can start without a URL change.
+            if (change.status === 'loading') return handle(() => this.routeTab(tab));
+            if (change.status === 'complete') return handle(() => {
+                if (!this.restoredDestinations.has(id) || this.restoredDestinations.get(id) !== tab.url) return false;
+                this.restoredDestinations.delete(id);
             });
         });
         chrome.tabs.onRemoved.addListener((id, info) => handle(() => {
@@ -696,10 +704,7 @@ export class SpaceStore {
             }
             if (this.airTrafficRules.length) {
                 const replacement = await getLiveTab(added);
-                if (replacement) {
-                    this.track(replacement);
-                    await this.routeTab(replacement, replacement);
-                }
+                if (replacement && !this.track(replacement)) await this.routeTab(replacement, replacement);
             }
         }));
         chrome.tabs.onActivated.addListener(info => handle(() => {
