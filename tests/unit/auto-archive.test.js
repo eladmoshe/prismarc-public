@@ -1,3 +1,4 @@
+import { closeCheckedTab } from '../../chromeHelper.js';
 import { isTrustedExtensionMessage } from '../../message-security.js';
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -61,7 +62,7 @@ function startBackground() {
     };
     runInNewContext(source, {
         registerZoomLaunchTabs() {}, ElementCapture, ELEMENT_CAPTURE_COMMAND,
-        chrome, console, isTrustedExtensionMessage, setTimeout, clearTimeout,
+        chrome, console, isTrustedExtensionMessage, closeCheckedTab, setTimeout, clearTimeout,
         dispatchTourMessage: async () => ({}), registerBookmarkListeners() {}, createCleanTabsHandler: () => () => {},
         enqueueBookmarkOperation: async () => ({}), copyCurrentTabUrlWithFallback: async () => {},
         SpaceStore, ownerOf, isProtectedFavorite, SpaceFavorites, LocalStorage, Utils, Logger, TabSwitcher,
@@ -74,12 +75,14 @@ function startBackground() {
     return () => Promise.all(chrome.alarms.onAlarm.listeners.map(fn => fn({ name: 'autoArchiveTabsAlarm' })));
 }
 
-function requestSpace(action, extra = {}) {
+function requestFromSidebar(message) {
     return new Promise(resolve => {
         const sender = { id: chrome.runtime.id, url: chrome.runtime.getURL('sidebar.html') };
-        const message = { type: 'spaceStore', action, ...extra };
         for (const receive of chrome.runtime.onMessage.listeners) receive(message, sender, resolve);
     });
+}
+function requestSpace(action, extra = {}) {
+    return requestFromSidebar({ type: 'spaceStore', action, ...extra });
 }
 
 test('a fresh profile suggests 24 hours with auto-archive disabled and saves 24 hours when enabled', async () => {
@@ -403,4 +406,60 @@ test('tabs that would be outside the archive limit are left open', async () => {
     assert.equal(removed.length, 100);
     assert.deepEqual(tabs.map(tab => tab.id), [101, 102, 103]);
     assert.ok(tabs.every(tab => local.tabLastActivity[tab.id] === old));
+});
+
+
+test('manual Archive saves the current destination and keeps the last window open', async () => {
+    const tab = tabs[0];
+    tab.title = 'Page we are leaving';
+    tab.pendingUrl = 'https://next.test/';
+    startBackground();
+    chrome.tabs.create = async options => {
+        assert.deepEqual({ ...options }, { windowId: 1, active: false });
+        const replacement = { ...options, id: 2, url: 'chrome://newtab/' };
+        tabs.push(replacement);
+        return replacement;
+    };
+    chrome.runtime.sendMessage = requestFromSidebar;
+    await Utils.archiveTab(1, 1, 'a');
+    assert.deepEqual(removed, [1]);
+    assert.deepEqual(tabs.map(t => t.id), [2]);
+    assert.deepEqual(local.archivedTabs.map(({ spaceId, url, name }) => ({ spaceId, url, name })),
+        [{ spaceId: 'a', url: 'https://next.test/', name: 'https://next.test/' }]);
+});
+
+test('a completed Space move wins over a manual Archive still saving its row', async () => {
+    local.spaces.push(space('b'));
+    startBackground();
+    const held = suspendArchiveWrite();
+    const archive = requestFromSidebar({ type: 'manualArchiveTab', tabId: 1, windowId: 1 });
+    await held.started;
+    try {
+        assert.equal((await requestSpace('assign', { tabId: 1, spaceId: 'b' })).success, true);
+    } finally {
+        held.releaseArchive();
+    }
+    await archive;
+    assert.deepEqual(removed, []);
+    assert.deepEqual(local.archivedTabs, []);
+    assert.equal(ownerOf(local.spaces, 1).id, 'b');
+});
+
+test('rearchiving refreshes a row only after a successful close and preserves it at the retention limit', async () => {
+    startBackground();
+    const old = Array.from({ length: 100 }, (_, i) => ({
+        url: 'https://archive.test/' + i, spaceId: 'a', name: 'Old title', archivedAt: i,
+    })).reverse();
+    local.archivedTabs = old;
+    const again = { ...old[99], name: 'Updated title', id: 1 };
+    await Utils.archiveTabs([again], async () => {});
+    assert.deepEqual(local.archivedTabs, old);
+    const close = async ([tab], markClosed) => markClosed(tab);
+    await Utils.archiveTabs([again], close);
+    assert.equal(local.archivedTabs[0].name, 'Updated title');
+    assert.ok(local.archivedTabs[0].archivedAt > old[0].archivedAt);
+    await Utils.archiveTabs([{ ...again, url: 'https://other.test/', id: 2 }], close);
+    assert.equal(local.archivedTabs.length, 100);
+    assert.equal(local.archivedTabs.filter(tab => tab.url === again.url).length, 1);
+    assert.equal(local.archivedTabs.some(tab => tab.url === old[98].url), false);
 });

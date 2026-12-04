@@ -34,7 +34,9 @@ function fixture() {
     };
     globalThis.chrome = chrome;
     const space = { id: 'home', bookmarkFolderId: folder.id, spaceBookmarks: [8], temporaryTabs: [] };
-    const store = { spaces: [space], active: { 1: 'home' }, run: operation => Promise.resolve().then(operation) };
+    const restored = new Map();
+    const store = { spaces: [space], active: { 1: 'home' }, run: operation => Promise.resolve().then(operation),
+        keepRestoredDestination: (id, url) => restored.set(id, url) };
     listener = createCleanTabsHandler(chrome, store);
     const tab = (id, overrides = {}) => {
         const result = { id, windowId: 1, index: tabs.size, incognito: false, lastAccessed: 100, url: 'https://local.test/' + id, ...overrides };
@@ -45,7 +47,7 @@ function fixture() {
     const request = (action, selected, details = {}) => new Promise(resolve => {
         assert.equal(listener({ type: 'cleanTabs', action, spaceId: 'home', windowId: 1, selected, ...details }, sender, resolve), true);
     });
-    return { chrome, store, space, tab, tabs, closed, favoriteEvents, request, listener, sender };
+    return { chrome, store, space, tab, tabs, closed, favoriteEvents, request, listener, sender, restored };
 }
 
 test('manual preview ranks the least recently viewed tabs first and still includes active and audible tabs', async () => {
@@ -169,6 +171,7 @@ test('Undo reopens only the last Clean batch in its original window, space and t
         tabs.map(tab => tab.url));
     assert.deepEqual(f.store.spaces[1].temporaryTabs, []);
     assert.ok(f.created.every(tab => tab.active === false && tab.windowId === 1));
+    assert.deepEqual([...f.restored], f.created.map(tab => [tab.id, tab.url]));
     assert.deepEqual(await f.undo(batch), { success: true, expired: true });
 });
 

@@ -33,8 +33,11 @@ function updateArchive(operation) {
 }
 
 const archiveKey = ({ url, spaceId }) => JSON.stringify([spaceId, url]);
-const newestArchive = (added, existing) =>
-    [...added, ...existing].sort((a, b) => b.archivedAt - a.archivedAt).slice(0, MAX_ARCHIVED_TABS);
+function newestArchive(added, existing) {
+    const refreshed = new Set(added.map(archiveKey));
+    return [...added, ...existing.filter(tab => !refreshed.has(archiveKey(tab)))]
+        .sort((a, b) => b.archivedAt - a.archivedAt).slice(0, MAX_ARCHIVED_TABS);
+}
 async function readArchive() {
     const result = await chrome.storage.local.get(ARCHIVED_TABS_KEY);
     return result[ARCHIVED_TABS_KEY] || [];
@@ -255,7 +258,7 @@ const Utils = {
     archiveTabs: function (tabs, removeTabs) {
         return updateArchive(async () => {
             const existing = await readArchive();
-            const seen = new Set(existing.map(archiveKey));
+            const seen = new Set();
             const candidates = tabs.filter(tab => tab?.url && tab.name && tab.spaceId);
             const additions = [];
             const archivedAt = Date.now();
@@ -271,37 +274,28 @@ const Utils = {
             const stagedAdditions = additions.filter(record => retained.has(archiveKey(record)));
             // Each removal must already have a durable record in its space.
             if (stagedAdditions.length) await writeArchive(staged);
-            const closed = new Set();
+            const closedTitles = new Map();
             try {
                 await removeTabs(candidates.filter(tab => retained.has(archiveKey(tab))),
-                    tab => closed.add(archiveKey(tab)));
+                    tab => closedTitles.set(archiveKey(tab), tab.name));
             } finally {
-                const completed = stagedAdditions.filter(record => closed.has(archiveKey(record)));
-                if (completed.length !== stagedAdditions.length) {
-                    // Recover earlier records displaced by a tab that remained open.
-                    await writeArchive(newestArchive(completed, existing));
+                if (stagedAdditions.some(record => closedTitles.get(archiveKey(record)) !== record.name)) {
+                    // Restore displaced entries after a failed close. Same-URL tabs
+                    // can have different titles; keep the title of the one closed.
+                    const completed = stagedAdditions.filter(record => closedTitles.has(archiveKey(record)))
+                        .map(record => ({ ...record, name: closedTitles.get(archiveKey(record)) }));
+                    await writeArchive(completed.length ? newestArchive(completed, existing) : existing);
                 }
             }
         });
     },
 
     // Function to archive a tab (likely called from context menu)
-    archiveTab: async function (tabId) {
+    archiveTab: async function (tabId, windowId, spaceId) {
         try {
-            const tab = await chrome.tabs.get(tabId);
-            const spaces = await spaceRequest('get', { discoverBookmarks: false });
-            const space = spaces.find(s => [...s.spaceBookmarks, ...s.temporaryTabs].includes(tabId));
-            if (!tab || !space) return;
-
-            const wanted = { id: tabId, url: tab.url, name: tab.title || tab.url, spaceId: space.id };
-            await this.archiveTabs([wanted], async ([candidate], markClosed) => {
-                if (!candidate) return;
-                const current = await chrome.tabs.get(candidate.id).catch(() => null);
-                if (!current || (current.pendingUrl || current.url) !== candidate.url) return;
-                await chrome.tabs.remove(candidate.id);
-                markClosed(candidate);
-            });
-
+            windowId ??= (await chrome.windows.getCurrent()).id;
+            const result = await chrome.runtime.sendMessage({ type: 'manualArchiveTab', tabId, windowId, spaceId });
+            if (!result?.success) throw new Error('Could not archive tab');
         } catch (error) {
             Logger.error(`Error archiving tab ${tabId}:`, error);
         }
@@ -320,26 +314,36 @@ const Utils = {
     },
 
     restoreArchivedTab: async function (archivedTabData) {
-        try {
-            // Reopen the archived URL and restore its extension-owned membership.
-            const newTab = await chrome.tabs.create({
-                url: archivedTabData.url,
-                active: true, // Make it active
-                // windowId: currentWindow.id // Ensure it's in the current window
-            });
-
-            await spaceRequest('assign', { tabId: newTab.id, spaceId: archivedTabData.spaceId });
-
-            // Remove from archive storage
-            await this.removeArchivedTab(archivedTabData.url, archivedTabData.spaceId);
-
-            // Return the created tab so caller can pin it if needed
-            return newTab;
-
-        } catch (error) {
-            Logger.error(`Error restoring archived tab ${archivedTabData.url}:`, error);
-            throw error;
-        }
+        return updateArchive(async () => {
+            const records = await readArchive();
+            const entry = records.find(tab => tab.url === archivedTabData.url &&
+                tab.spaceId === archivedTabData.spaceId && tab.archivedAt === archivedTabData.archivedAt);
+            if (!entry) return null; // Another sidebar may already have restored this occurrence.
+            const tab = await chrome.tabs.create({ url: entry.url, active: false });
+            try {
+                await spaceRequest('assignRestored', { tabId: tab.id, spaceId: entry.spaceId, url: entry.url });
+                await writeArchive(records.filter(record => record !== entry));
+            } catch (error) {
+                // Keep the row available for retry. Only undo our own unused
+                // background tab; a user may already have taken it elsewhere.
+                const live = await chrome.tabs.get(tab.id).catch(() => null);
+                if (live && !live.active && !live.pinned && live.windowId === tab.windowId &&
+                    live.groupId === tab.groupId && (live.pendingUrl || live.url) === entry.url) {
+                    await chrome.tabs.remove(tab.id).catch(() => {});
+                }
+                throw error;
+            }
+            try {
+                // onActivated must see the restored Space, including when a
+                // different Space was selected while the archive was open.
+                return await chrome.tabs.update(tab.id, { active: true });
+            } catch (error) {
+                const live = await chrome.tabs.get(tab.id).catch(() => null);
+                if (live) return live; // Chrome can decline activation during a drag.
+                await writeArchive(records); // The new tab disappeared before it could be shown.
+                throw error;
+            }
+        });
     },
 
     setArchivingEnabled: async function (enabled) {

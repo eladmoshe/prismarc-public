@@ -125,6 +125,30 @@ test('Air Traffic follows new committed URLs and preserves the selected Space fo
     assert.deepEqual(mutations, []);
 });
 
+test('explicit archive restoration keeps its first URL and later navigation follows Air Traffic', async () => {
+    session.activeSpaces = { 1: 'a' };
+    const store = new SpaceStore();
+    store.install();
+    await store.airTraffic({ action: 'set', rules: [{ pattern: 'one.test/*', spaceId: 'b' }] });
+    const tab = { id: 13, windowId: 1, active: false, url: '', pendingUrl: 'https://one.test/restored' };
+    tabs.push(tab);
+    chrome.tabs.onCreated.emit({ ...tab });
+    await store.dispatch({ action: 'assignRestored', tabId: tab.id, spaceId: 'a', url: tab.pendingUrl });
+
+    // Resuming the worker during a slow initial navigation must retain the original Space.
+    const resumed = new SpaceStore();
+    await resumed.run(() => {});
+    tab.url = tab.pendingUrl;
+    delete tab.pendingUrl;
+    await resumed.routeTab(tab);
+    assert.equal(ownerOf(resumed.spaces, tab.id).id, 'a');
+
+    tab.url = 'https://one.test/next';
+    await resumed.routeTab(tab);
+    assert.equal(ownerOf(resumed.spaces, tab.id).id, 'b');
+    assert.equal(session.activeSpaces[1], 'a');
+});
+
 test('Air Traffic keeps Space pins, native Favorites, and private tabs out of routing', async () => {
     local.spaces[0].spaceBookmarks = [1];
     local.spaces[0].temporaryTabs = [3];
@@ -462,15 +486,84 @@ test('ordinary new-tab pages use the selected space even with an incidental open
     await store.run(async () => { store.track(tab); await store.persist(); });
     assert.equal(ownerOf(local.spaces, 3).id, 'b');
 });
-test('manual archive records the stored owner without a sidebar global', async () => {
-    const removed = [];
-    chrome.tabs.get = async id => ({ ...tabs.find(t => t.id === id), title: 'Archived example' });
-    chrome.tabs.remove = async id => removed.push(id);
+function archivedTabFixture(record) {
+    local.archivedTabs = [record];
+    let nextId = 20;
+    const created = [];
+    chrome.tabs.create = async options => {
+        assert.equal(options.active, false);
+        const tab = { ...options, id: nextId++, windowId: 1, groupId: -1 };
+        created.push(tab);
+        return tab;
+    };
+    chrome.tabs.get = async id => {
+        const tab = created.find(tab => tab.id === id);
+        if (!tab) throw new Error('Missing tab');
+        return tab;
+    };
+    chrome.tabs.remove = async id => { created.splice(created.findIndex(tab => tab.id === id), 1); };
+    chrome.tabs.update = async (id, update) => Object.assign(await chrome.tabs.get(id), update);
     chrome.runtime.sendMessage = async () => ({ success: true, spaces: local.spaces });
-    await Utils.archiveTab(2);
-    assert.equal(local.archivedTabs[0].spaceId, 'b');
-    assert.equal(local.archivedTabs[0].url, 'https://two.test/');
-    assert.deepEqual(removed, [2]);
+    return created;
+}
+
+test('two archive views can restore a stored occurrence only once', async () => {
+    const record = { spaceId: 'b', url: 'https://archive.test/reopen', name: 'Reopen', archivedAt: 101 };
+    const created = archivedTabFixture(record);
+    const outcomes = await Promise.all([Utils.restoreArchivedTab(record), Utils.restoreArchivedTab(record)]);
+    assert.equal(created.length, 1);
+    assert.equal(outcomes.filter(Boolean).length, 1);
+    assert.deepEqual(local.archivedTabs, []);
+    assert.equal(created[0].active, true);
+
+    local.archivedTabs = [{ ...record, archivedAt: 102 }];
+    assert.equal(await Utils.restoreArchivedTab(record), null);
+    assert.equal(created.length, 1);
+    assert.equal(local.archivedTabs.length, 1);
+});
+
+test('failed archive assignment or storage leaves a legacy record retryable without extra tabs', async () => {
+    const legacy = { spaceId: 'b', url: 'https://archive.test/legacy', name: 'Legacy' };
+    const created = archivedTabFixture(legacy);
+    chrome.runtime.sendMessage = async () => ({ success: false });
+    await assert.rejects(Utils.restoreArchivedTab(legacy));
+    assert.deepEqual(local.archivedTabs, [legacy]);
+    assert.deepEqual(created, []);
+
+    chrome.runtime.sendMessage = async () => ({ success: true, spaces: local.spaces });
+    const save = chrome.storage.local.set;
+    chrome.storage.local.set = async () => { throw new Error('Could not save'); };
+    await assert.rejects(Utils.restoreArchivedTab(legacy));
+    assert.deepEqual(local.archivedTabs, [legacy]);
+    assert.deepEqual(created, []);
+
+    chrome.storage.local.set = save;
+    const restored = await Utils.restoreArchivedTab(legacy);
+    assert.equal(restored.url, legacy.url);
+    assert.equal(created.length, 1);
+    assert.equal(created[0].active, true);
+    assert.deepEqual(local.archivedTabs, []);
+});
+
+test('archive rollback leaves a tab the user has taken over and keeps the original recovery record', async () => {
+    const record = { spaceId: 'b', url: 'https://archive.test/original', name: 'Original', archivedAt: 101 };
+    const created = archivedTabFixture(record);
+    chrome.runtime.sendMessage = async () => {
+        Object.assign(created[0], { active: true, pendingUrl: 'https://archive.test/another' });
+        return { success: false };
+    };
+    await assert.rejects(Utils.restoreArchivedTab(record));
+    assert.equal(created.length, 1);
+    assert.deepEqual(local.archivedTabs, [record]);
+});
+
+test('a restored tab closed before activation can be recovered from the archive again', async () => {
+    const record = { spaceId: 'b', url: 'https://archive.test/closed', name: 'Closed', archivedAt: 101 };
+    const created = archivedTabFixture(record);
+    chrome.tabs.update = async id => { await chrome.tabs.remove(id); throw new Error('Missing tab'); };
+    await assert.rejects(Utils.restoreArchivedTab(record));
+    assert.deepEqual(created, []);
+    assert.deepEqual(local.archivedTabs, [record]);
 });
 test('explicit tab focus raises the window returned by Chrome', async () => {
     const actions = [];

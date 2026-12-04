@@ -45,4 +45,33 @@ const ChromeHelper = {
     },
 }
 
+// Both Archive and Clean recheck the tab after making room for a window's last close.
+export async function closeCheckedTab(tabs, windowId, tabId, eligible, preserveWindow) {
+    const live = preserveWindow ? await tabs.query({ windowId }) : [];
+    let current = await tabs.get(tabId);
+    if (!eligible(current)) return false;
+    let placeholder;
+    try {
+        if (live.length === 1 && live[0].id === tabId) {
+            placeholder = await tabs.create({ windowId, active: false });
+            current = await tabs.get(tabId);
+            if (!eligible(current)) return false;
+        }
+        await tabs.remove(tabId);
+        placeholder = null; // A successful final close leaves the new tab in place.
+        return true;
+    } finally {
+        if (placeholder) await discardUnusedNewTab(tabs, windowId, placeholder).catch(() => {});
+    }
+}
+
+async function discardUnusedNewTab(tabs, windowId, placeholder) {
+    const live = await tabs.query({ windowId });
+    const current = live.find(tab => tab.id === placeholder.id);
+    if (live.length > 1 && current && !current.active &&
+        (current.pendingUrl || current.url || '') === (placeholder.pendingUrl || placeholder.url || '')) {
+        await tabs.remove(current.id);
+    }
+}
+
 export { ChromeHelper, KEYBOARD_SHORTCUTS_ERROR, openKeyboardShortcuts };

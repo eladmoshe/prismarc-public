@@ -3650,6 +3650,10 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
                             isOpeningBookmark = false;
                             return;
                         }
+                        // The other sidebar completed this restore while we were opening the row.
+                        isOpeningBookmark = false;
+                        await refreshActiveSpaceUI();
+                        return;
                     }
 
                     // Tab not found and not in archive, open as new bookmark
@@ -3770,7 +3774,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
                     createInactiveSpace: createInactiveSpaceWithTabs,
                     archive: async ids => {
                         clearTabSelection();
-                        for (const id of ids) await Utils.archiveTab(id);
+                        for (const id of ids) await Utils.archiveTab(id, currentWindow.id, currentSpace?.id);
                     },
                     close: closeSelectedTabs,
                     clearSelection: clearTabSelection

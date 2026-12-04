@@ -70,7 +70,11 @@ export function applySpacePatch(current, before, after) {
 }
 
 export class SpaceStore {
-    constructor() { this.chain = Promise.resolve(); this.initialized = false; }
+    constructor() {
+        this.chain = Promise.resolve();
+        this.initialized = false;
+        this.restoredDestinations = new Map();
+    }
     enqueue(operation) {
         const pending = this.chain.then(operation);
         this.chain = pending.catch(() => {});
@@ -165,7 +169,7 @@ export class SpaceStore {
         ]));
         const session = await storageCall(() => chrome.storage.session.get([
             'spaceSession', 'spaceRestoreQueue', 'spaceRestoreWindows', 'spaceKnownWindows', 'spaceStartupPending', 'activeSpaces',
-            'lastActiveSpaceId', 'restoredTabRanks'
+            'lastActiveSpaceId', 'restoredTabRanks', 'pendingRestoredTabs'
         ]));
         this.spaces = data.spaces || [];
         const rules = data[AIR_TRAFFIC_RULES_KEY];
@@ -235,6 +239,10 @@ export class SpaceStore {
             this.startupPending = new Set(session.spaceStartupPending || []);
             this.snapshotByTab = new Map((data.spaceTabSnapshot || []).filter(record => record?.tabId)
                 .map(record => [record.tabId, record]));
+            for (const id of session.pendingRestoredTabs || []) {
+                const saved = this.snapshotByTab.get(id);
+                if (saved && this.liveDetails.has(id)) this.keepRestoredDestination(id, saved.url);
+            }
         }
         await this.discoverBookmarkSpaces();
         if (!this.spaces.length) {
@@ -389,7 +397,18 @@ export class SpaceStore {
         for (const space of this.spaces) for (const key of sections) space[key] = space[key].filter(id => id !== tabId);
         target[pinned ? 'spaceBookmarks' : 'temporaryTabs'].push(tabId);
     }
+    keepRestoredDestination(tabId, url) {
+        this.restoredDestinations.set(tabId, url);
+    }
     async routeTab(tab, checkedTab) {
+        const restored = this.restoredDestinations.get(tab.id);
+        if (restored) {
+            // Created and committed-URL events can both describe the reopened page.
+            if (!tab.url || tab.url === restored || tab.pendingUrl === restored) return;
+            checkedTab ??= await getLiveTab(tab.id);
+            if (!checkedTab || checkedTab.url !== tab.url || checkedTab.pendingUrl === restored) return;
+            this.restoredDestinations.delete(tab.id);
+        }
         if (!this.airTrafficRules.length || !tab.url || tab.pinned || tab.incognito || tab.discarded) return;
         const source = ownerOf(this.spaces, tab.id);
         if (!source?.temporaryTabs.includes(tab.id)) return;
@@ -503,7 +522,10 @@ export class SpaceStore {
             spaceSession: true, activeSpaces: this.active, lastActiveSpaceId: this.lastActiveSpaceId,
             spaceRestoreQueue: this.restoreQueue, spaceRestoreWindows: [...this.restoreWindows],
             spaceKnownWindows: [...this.knownWindows], spaceStartupPending: [...this.startupPending],
-            restoredTabRanks: [...this.restoredRanks]
+            restoredTabRanks: [...this.restoredRanks],
+            // The existing tab snapshot already holds its destination. Persist only IDs.
+            pendingRestoredTabs: [...this.restoredDestinations.keys()].filter(id =>
+                this.snapshotByTab.get(id)?.url === this.restoredDestinations.get(id))
         }));
         try { await syncSpaceGroups(this.spaces, this.active); }
         catch (error) { Logger.warn('Tab group sync deferred:', error); }
@@ -562,6 +584,19 @@ export class SpaceStore {
                     this.active[message.windowId] = message.spaceId;
                     this.lastActiveSpaceId = message.spaceId;
                     break;
+                case 'assignRestored': {
+                    const tab = await getLiveTab(message.tabId);
+                    if (!tab) throw new Error('The reopened tab is unavailable.');
+                    // If its Space was deleted, restore into the selected Space of this window.
+                    const target = this.spaces.find(s => s.id === message.spaceId) ||
+                        this.spaces.find(s => s.id === this.active[tab.windowId]);
+                    const address = tab.pendingUrl || tab.url;
+                    if (target && (!address || address === message.url)) {
+                        this.keepRestoredDestination(tab.id, message.url);
+                        this.assignTab(tab.id, target, false);
+                    }
+                    break;
+                }
                 case 'assign': {
                     const target = this.spaces.find(s => s.id === message.spaceId);
                     if (target) this.assignTab(message.tabId, target, message.pinned);
@@ -602,6 +637,11 @@ export class SpaceStore {
             await this.routeTab(tab);
         }));
         chrome.tabs.onUpdated.addListener((id, change, tab) => {
+            if (change.status === 'complete' && !change.url && this.restoredDestinations.has(id)) {
+                handle(() => {
+                    if (this.restoredDestinations.get(id) === tab.url) this.restoredDestinations.delete(id);
+                });
+            }
             if (change.url || change.pinned !== undefined) return handle(async () => {
                 this.track(tab);
                 if (change.url && change.url === tab.url) await this.routeTab(tab);
@@ -627,6 +667,7 @@ export class SpaceStore {
                     });
                 }
             }
+            this.restoredDestinations.delete(id);
             this.snapshotByTab.delete(id);
             this.previousSnapshotByTab?.delete(id);
             this.liveDetails.delete(id);
@@ -638,6 +679,9 @@ export class SpaceStore {
             }
         }));
         chrome.tabs.onReplaced.addListener((added, removed) => handle(async () => {
+            const destination = this.restoredDestinations.get(removed);
+            if (destination) this.keepRestoredDestination(added, destination);
+            this.restoredDestinations.delete(removed);
             const record = this.snapshotByTab.get(removed);
             if (record) this.snapshotByTab.set(added, { ...record, tabId: added });
             this.snapshotByTab.delete(removed);

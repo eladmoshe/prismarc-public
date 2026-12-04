@@ -1,3 +1,4 @@
+import { closeCheckedTab } from './chromeHelper.js';
 import { isProtectedFavorite } from './favorite-safety.js';
 import { isTrustedExtensionMessage } from './message-security.js';
 import { searchableUrl } from './quick-switcher-search.js';
@@ -28,14 +29,6 @@ function tabUrl(tab) {
     return tab.pendingUrl || tab.url || '';
 }
 
-async function discardUnusedNewTab(tabs, windowId, placeholder) {
-    const live = await tabs.query({ windowId });
-    const current = live.find(tab => tab.id === placeholder.id);
-    if (live.length > 1 && current && !current.active && tabUrl(current) === tabUrl(placeholder)) {
-        await tabs.remove(current.id);
-    }
-}
-
 // Use surviving neighbors so intervening closes and retries preserve both the
 // native tab strip and the independently ordered temporary list.
 function insertionPoint(original, live, oldId) {
@@ -50,7 +43,7 @@ function insertionPoint(original, live, oldId) {
     return Math.min(Math.max(position, 0), live.length);
 }
 
-async function reopenCleanBatch(chromeApi, space, windowId, batch) {
+async function reopenCleanBatch(chromeApi, store, space, windowId, batch) {
     const live = (await chromeApi.tabs.query({ windowId })).sort((a, b) => a.index - b.index).map(tab => tab.id);
     let reopened = 0;
     for (const [oldId, url] of batch.pages) {
@@ -61,6 +54,7 @@ async function reopenCleanBatch(chromeApi, space, windowId, batch) {
         } catch {
             continue; // Retain failed creations for a retry until expiry.
         }
+        store.keepRestoredDestination(tab.id, url);
         batch.pages.delete(oldId);
         live.splice(tab.index, 0, tab.id);
         batch.stripOrder[batch.stripOrder.indexOf(oldId)] = tab.id;
@@ -114,7 +108,7 @@ export function createCleanTabsHandler(chromeApi, store) {
                 if (!batch || batch.id !== message.undoId || batch.spaceId !== spaceId || batch.expiresAt <= Date.now()) {
                     return { expired: true };
                 }
-                const result = await reopenCleanBatch(chromeApi, space, windowId, batch);
+                const result = await reopenCleanBatch(chromeApi, store, space, windowId, batch);
                 if (!result.remaining) forget(windowId);
                 return result;
             }
@@ -151,22 +145,12 @@ export function createCleanTabsHandler(chromeApi, store) {
             const last = confirmed.pop();
             const closeCandidate = async ({ id, url }, preserveWindow = false) => {
                 const eligible = tab => revision === protectionRevision && isEligible(tab, scope) && tabUrl(tab) === url;
-                let placeholder;
                 try {
-                    const live = preserveWindow ? await tabs.query({ windowId }) : null;
-                    let tab = await tabs.get(id);
-                    if (!eligible(tab)) return false;
-                    if (live?.length === 1 && live[0].id === id) {
-                        placeholder = await tabs.create({ windowId, active: false });
-                        tab = await tabs.get(id);
-                    }
-                    if (eligible(tab)) {
-                        await tabs.remove(id);
-                        return { id, url: searchableUrl(tabUrl(tab)) };
-                    }
-                } catch { /* Keep the other successful closes in the batch. */ }
-                if (placeholder) await discardUnusedNewTab(tabs, windowId, placeholder).catch(() => {});
-                return false;
+                    const closed = await closeCheckedTab(tabs, windowId, id, eligible, preserveWindow);
+                    return closed && { id, url: searchableUrl(url) };
+                } catch {
+                    return false; // Keep other successful closes in the batch.
+                }
             };
             const results = await Promise.all(confirmed.map(item => closeCandidate(item)));
             // Keep the last candidate open until earlier closes have settled.

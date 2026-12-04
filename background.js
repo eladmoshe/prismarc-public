@@ -1,3 +1,4 @@
+import { closeCheckedTab } from './chromeHelper.js';
 import { registerBookmarkListeners } from './bookmark-events.js';
 import { createCleanTabsHandler } from './clean-tabs-service.js';
 import { enqueueBookmarkOperation } from './bookmark-writer.js';
@@ -88,6 +89,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse, 'Could not complete the Quick Switcher action.');
         case 'quickSwitcherWindow':
             return respond(authorizeQuickSwitcherWindow(chrome, sender), sendResponse, 'Could not connect Quick Switcher.');
+        case 'manualArchiveTab':
+            if (sender.url !== chrome.runtime.getURL('sidebar.html') || !Number.isInteger(message.tabId) || message.tabId < 0 ||
+                !Number.isInteger(message.windowId) || message.windowId < 0 || (sender.tab && sender.tab.windowId !== message.windowId)) return;
+            return respond(manuallyArchiveTab(message.tabId, message.windowId, message.spaceId), sendResponse, 'Could not archive tab.');
         case 'cleanTabs':
             return handleCleanTabs(message, sender, sendResponse);
         case 'appearanceTheme':
@@ -383,6 +388,21 @@ async function archivedFavoriteUrls() {
         for (const child of node.children || []) nodes.push(child);
     }
     return protectedUrlKeys;
+}
+
+async function manuallyArchiveTab(tabId, windowId, expectedSpaceId) {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.windowId !== windowId) return;
+    const space = ownerOf(await spaceStore.dispatch({ action: 'get', discoverBookmarks: false }), tabId);
+    const url = tab.pendingUrl || tab.url;
+    if (!space || (expectedSpaceId && expectedSpaceId !== space.id) || !url) return;
+    const name = url === tab.url ? tab.title || url : url;
+    const wanted = { id: tabId, url, name, spaceId: space.id };
+    await Utils.archiveTabs([wanted], (staged, markClosed) => spaceStore.run(async () => {
+        if (!staged.length || ownerOf(spaceStore.spaces, tabId)?.id !== space.id) return;
+        const eligible = current => current?.windowId === tab.windowId && (current.pendingUrl || current.url) === url;
+        if (await closeCheckedTab(chrome.tabs, tab.windowId, tabId, eligible, true)) markClosed(wanted);
+    }));
 }
 
 function collectArchiveMembership(spaces) {

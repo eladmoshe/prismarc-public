@@ -530,7 +530,7 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
         archiveOption.addEventListener('click', async () => {
             session.close();
             if (bulkActions) await bulkActions.archive(bulkActions.tabIds);
-            else await Utils.archiveTab(tab.id); // Use the utility function
+            else await Utils.archiveTab(tab.id, tab.windowId, tabElement.closest('.space')?.dataset.spaceId);
             finishBulkAction();
         });
         contextMenu.appendChild(archiveOption);
@@ -562,7 +562,11 @@ export async function showArchivedTabsPopup(popup) {
     if (!popup.isConnected || !popup.classList.contains('visible')) return;
     const list = popup.querySelector('.archived-tabs-list');
     const message = popup.querySelector('.no-archived-tabs-message');
-    list.innerHTML = '';
+    const oldRows = Array.from(list.children);
+    const focusIndex = oldRows.findIndex(row => row.contains(document.activeElement));
+    const focusKey = oldRows[focusIndex]?.dataset.archiveKey;
+    let nextFocus;
+    list.replaceChildren();
 
     // Manual archives remain restorable even when automatic cleanup is off.
     message.style.display = 'block';
@@ -575,6 +579,7 @@ export async function showArchivedTabsPopup(popup) {
         allArchived.forEach(archivedTab => {
             const item = document.createElement('div');
             item.className = 'tab archived-item';
+            item.dataset.archiveKey = JSON.stringify([archivedTab.spaceId, archivedTab.url]);
             item.title = `${archivedTab.name}\n${archivedTab.url}\nArchived: ${new Date(archivedTab.archivedAt).toLocaleString()}`;
 
             const favicon = document.createElement('img');
@@ -590,6 +595,7 @@ export async function showArchivedTabsPopup(popup) {
             details.appendChild(titleSpan);
 
             const restoreButton = document.createElement('button');
+            if (item.dataset.archiveKey === focusKey) nextFocus = restoreButton;
             restoreButton.type = 'button';
             restoreButton.innerHTML = RESTORE_ICON;
             restoreButton.className = 'tab-restore';
@@ -612,6 +618,12 @@ export async function showArchivedTabsPopup(popup) {
             item.appendChild(restoreButton);
             list.appendChild(item);
         });
+    }
+    if (focusIndex >= 0) {
+        // Refreshes can arrive from another window or the archive alarm.
+        // Keep keyboard position on the same row, or its nearest survivor.
+        nextFocus ??= list.children[Math.min(focusIndex, list.children.length - 1)]?.querySelector('.tab-restore');
+        (nextFocus ?? popup.closest('.space')?.querySelector('#archive-button'))?.focus({ preventScroll: true });
     }
 }
 
