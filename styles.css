@@ -550,7 +550,8 @@ body:is(.tab-pointer-dragging, :has(.dragging, .dragging-switcher)) .favorite-re
     overscroll-behavior: contain;
 }
 
-.context-menu-item.with-submenu:hover>.context-menu.submenu {
+.context-menu:not(#tab-context-menu) > .with-submenu:hover > .submenu,
+#tab-context-menu .with-submenu[aria-expanded="true"] > .submenu {
     display: block;
 }
 

@@ -45,6 +45,15 @@ const ChromeHelper = {
     },
 }
 
+export function ignoreClosedTab(error) {
+    if (/No tab with id:|Tab closed/i.test(error?.message || String(error))) return null;
+    throw error;
+}
+
+export function getLiveTab(id) {
+    return chrome.tabs.get(id).catch(ignoreClosedTab);
+}
+
 // Both Archive and Clean recheck the tab after making room for a window's last close.
 export async function closeCheckedTab(tabs, windowId, tabId, eligible, preserveWindow) {
     const live = preserveWindow ? await tabs.query({ windowId }) : [];

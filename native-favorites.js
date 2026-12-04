@@ -1,3 +1,4 @@
+import { getLiveTab, ignoreClosedTab } from './chromeHelper.js';
 import { Logger } from './logger.js';
 
 export const MAX_FAVORITES = 12;
@@ -13,6 +14,14 @@ function arrange(live, closed) {
         result.splice(Math.min(item.index, result.length), 0, item);
     }
     return result;
+}
+
+export async function getFavoriteTabs(tabIds) {
+    if (!Array.isArray(tabIds) || !tabIds.length || !tabIds.every(id => Number.isInteger(id) && id > 0)) {
+        throw new Error('Choose tabs to add to Favorites.');
+    }
+    const tabs = await Promise.all([...new Set(tabIds)].map(getLiveTab));
+    return tabs.filter(Boolean);
 }
 
 export class NativeFavorites {
@@ -183,10 +192,7 @@ export class NativeFavorites {
     }
 
     async pin(tabIds, limit = MAX_FAVORITES) {
-        if (!Array.isArray(tabIds) || !tabIds.length || !tabIds.every(id => Number.isInteger(id) && id > 0)) {
-            throw new Error('Choose tabs to add to Favorites.');
-        }
-        const selected = await Promise.all([...new Set(tabIds)].map(id => chrome.tabs.get(id)));
+        const selected = await getFavoriteTabs(tabIds);
         for (const windowId of limit === Infinity ? [] : new Set(selected.map(tab => tab.windowId))) {
             const additions = selected.filter(tab => tab.windowId === windowId && !tab.pinned).length;
             const live = await chrome.tabs.query({ pinned: true, windowId });
@@ -195,19 +201,20 @@ export class NativeFavorites {
                 throw new Error(`Favorites is full. You can add up to ${MAX_FAVORITES} per window. Remove a Favorite to make room.`);
             }
         }
+        await this.pinLiveTabs(selected);
+    }
+
+    async pinLiveTabs(selected) {
         for (const tab of selected) {
-            await chrome.tabs.update(tab.id, { pinned: true });
-            this.track({ ...tab, pinned: true }, tab.pinned);
+            const updated = await chrome.tabs.update(tab.id, { pinned: true }).catch(ignoreClosedTab);
+            if (updated) this.track(updated, tab.pinned);
         }
     }
 
     async release(favoriteId, keepClosed = false) {
         const record = [...this.records.values()].find(item => item.favoriteId === favoriteId);
         if (record) {
-            const tab = await chrome.tabs.get(record.tabId).catch(error => {
-                if (/No tab with id:|Tab closed/i.test(error.message)) return null;
-                throw error;
-            });
+            const tab = await getLiveTab(record.tabId);
             if (tab?.pinned) await chrome.tabs.update(tab.id, { pinned: false });
             if (keepClosed && record.group) {
                 this.rememberClosed(record);

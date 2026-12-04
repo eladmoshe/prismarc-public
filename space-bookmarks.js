@@ -4,6 +4,12 @@ import { Logger } from './logger.js';
 
 export const SPACE_PIN_NAME_DEFAULTS = 'spacePinNameDefaults';
 
+export function bookmarkPageForTab(tab) {
+    const url = tab?.pendingUrl || tab?.url;
+    if (!url) return null;
+    return { url, title: url === tab.url ? tab.title || url : url };
+}
+
 export async function getSpacePinNameDefaults() {
     const { [SPACE_PIN_NAME_DEFAULTS]: defaults = {} } = await chrome.storage.local.get(SPACE_PIN_NAME_DEFAULTS);
     return defaults;
@@ -52,6 +58,26 @@ export async function restoreSpacePin({ parentId, index, title, url, nameDefault
             .catch(error => Logger.warn('The bookmark was restored, but its automatic title could not be saved.', error));
     }
     return bookmark;
+}
+
+export async function restoreSpacePinBatch(removed, restoreTab) {
+    const bindings = [];
+    try {
+        // Bookmark indices refer to siblings, so insert earlier siblings first.
+        for (const item of [...removed].sort((a, b) => a.index - b.index)) {
+            const bookmark = await restoreSpacePin(item);
+            bindings.push({ spaceId: item.spaceId, tabId: item.tabId, index: item.favoriteIndex, bookmark, fromSpaceId: item.fromSpaceId });
+            for (const { id, index } of item.relatedTabs || []) {
+                bindings.push({ spaceId: item.spaceId, tabId: id, index, bookmark });
+            }
+        }
+    } finally {
+        // A Space's live pin order spans folders. Bind each recreated bookmark
+        // in that independent order, including those saved before a failure.
+        for (const { spaceId, tabId, index, bookmark, fromSpaceId } of bindings.sort((a, b) => a.index - b.index)) {
+            await restoreTab(spaceId, tabId, index, bookmark, fromSpaceId);
+        }
+    }
 }
 
 export function forgetRemovedSpacePinNames(id, node) {

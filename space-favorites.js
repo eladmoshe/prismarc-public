@@ -1,5 +1,5 @@
 import { Logger } from './logger.js';
-import { MAX_FAVORITES, NativeFavorites } from './native-favorites.js';
+import { getFavoriteTabs, MAX_FAVORITES, NativeFavorites } from './native-favorites.js';
 
 const MEMBERSHIP_KEY = 'spaceFavorites';
 const PRIVATE_MEMBERSHIP_KEY = 'privateSpaceFavorites';
@@ -132,10 +132,7 @@ export class SpaceFavorites {
     }
 
     async pin(tabIds, spaceId, windowId, items) {
-        if (!Array.isArray(tabIds) || !tabIds.length || !tabIds.every(id => Number.isInteger(id) && id > 0)) {
-            throw new Error('Choose tabs to add to Favorites.');
-        }
-        const selected = await Promise.all([...new Set(tabIds)].map(id => chrome.tabs.get(id)));
+        const selected = await getFavoriteTabs(tabIds);
         if (selected.some(tab => tab.windowId !== windowId)) throw new Error('Choose tabs in this window.');
         const additions = selected.filter(tab => !items.some(item => item.id === tab.id)).length;
         if (additions && items.length + additions > MAX_FAVORITES) throw full();
@@ -143,7 +140,7 @@ export class SpaceFavorites {
         const isPrivate = Boolean(selected[0].incognito);
         const members = isPrivate ? this.privateMembers : this.members;
         try {
-            await this.native.pin(tabIds, Infinity);
+            await this.native.pinLiveTabs(selected);
         } finally {
             // A batch can partially succeed if a tab goes away mid-update.
             const added = selected.map(tab => this.native.records.get(tab.id)?.favoriteId).filter(Boolean);

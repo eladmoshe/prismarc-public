@@ -14,8 +14,8 @@ export function getToggledTabSelection(orderedTabIds, selectedTabIds, targetTabI
         id === targetTabId ? !selectedTabIds.has(id) : selectedTabIds.has(id));
 }
 
-export function getContextTabIds(selectedTabIds, targetTabId) {
-    const selected = [...selectedTabIds];
+export function getContextTabIds(orderedTabIds, selectedTabIds, targetTabId) {
+    const selected = orderedTabIds.filter(id => selectedTabIds.has(id));
     return selected.length > 1 && selected.includes(targetTabId)
         ? selected
         : [targetTabId];

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { editSpacePin, forgetRemovedSpacePinNames, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
-    removeSpacePin, restoreSpacePin } from '../../space-bookmarks.js';
+import { bookmarkPageForTab, editSpacePin, forgetRemovedSpacePinNames, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
+    removeSpacePin, restoreSpacePin, restoreSpacePinBatch } from '../../space-bookmarks.js';
 import { BookmarkUtils } from '../../bookmark-utils.js';
 function mock() {
     const removed = [];
@@ -220,4 +220,33 @@ test('Undo returns the restored native bookmark if restoring its alias metadata 
     const restored = await restoreSpacePin({ parentId: 'folder', index: 1, title: 'Alias', url: 'https://saved.test/', nameDefault: 'Home' });
     assert.equal(restored.id, 'restored');
     assert.equal(restored.title, 'Alias');
+});
+
+test('pinning or filing a loading tab bookmarks the destination and uses a matching title', () => {
+    const url = 'https://new.test/';
+    assert.deepEqual(bookmarkPageForTab({ pendingUrl: url }), { url, title: url });
+    assert.deepEqual(bookmarkPageForTab({ pendingUrl: url, url: 'https://old.test/', title: 'Old page' }), { url, title: url });
+    assert.deepEqual(bookmarkPageForTab({ url, title: 'Loaded' }), { url, title: 'Loaded' });
+    assert.equal(bookmarkPageForTab({ url: '' }), null);
+});
+
+test('bulk unpin undo restores native bookmark siblings and cross-folder live tab order independently', async () => {
+    mock();
+    const folders = { one: ['old'], two: ['keep'] };
+    chrome.bookmarks.getChildren = async id => folders[id];
+    chrome.bookmarks.create = async ({ parentId, index, title }) => {
+        folders[parentId].splice(index, 0, title);
+        return { id: title };
+    };
+    const pins = [11, 13];
+    const removed = [
+        { tabId: 10, spaceId: 'home', favoriteIndex: 0, parentId: 'one', index: 1, title: 'First live tab' },
+        { tabId: 12, spaceId: 'home', favoriteIndex: 2, parentId: 'two', index: 0, title: 'Second live tab' },
+    ];
+    await restoreSpacePinBatch(removed, async (spaceId, tabId, index) => {
+        assert.equal(spaceId, 'home');
+        pins.splice(index, 0, tabId);
+    });
+    assert.deepEqual(pins, [10, 11, 12, 13]);
+    assert.deepEqual(folders, { one: ['old', 'First live tab'], two: ['Second live tab', 'keep'] });
 });

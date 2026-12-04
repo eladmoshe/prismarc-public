@@ -46,6 +46,22 @@ const scopedStore = (context = {}) => new SpaceFavorites(async () => ({
 }));
 const idsOf = cards => cards.map(card => card.favoriteId);
 
+test('a Favorite batch skips tabs closed before lookup or during pinning and keeps its other members', async () => {
+    const store = scopedStore();
+    const update = chrome.tabs.update;
+    await chrome.tabs.remove(2);
+    chrome.tabs.update = async (id, change) => {
+        if (id === 3) {
+            await chrome.tabs.remove(id);
+            throw new Error('No tab with id: 3.');
+        }
+        return update(id, change);
+    };
+    const cards = await store.dispatch({ ...scope, action: 'pin', tabIds: [1, 2, 3, 4] });
+    assert.deepEqual(cards.map(card => card.id), [1, 4]);
+    assert.deepEqual((await get(store)).map(card => card.id), [1, 4]);
+});
+
 test('migrates live and closed native Favorites once into startup Spaces, preserving independent order', async () => {
     const group = 'window-1';
     tabs[0].pinned = true;

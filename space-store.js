@@ -1,3 +1,4 @@
+import { getLiveTab } from './chromeHelper.js';
 import { AIR_TRAFFIC_RULE_LIMIT, AIR_TRAFFIC_RULES_KEY, compileAirTrafficRule, findAirTrafficDestination, readAirTrafficRules } from './air-traffic.js';
 import { Logger } from './logger.js';
 import { isPracticeUrl } from './tour-practice.js';
@@ -23,14 +24,6 @@ async function storageCall(operation) {
     try { return await operation(); }
     catch (error) { throw storageUnavailable(error); }
 }
-async function getLiveTab(id) {
-    try { return await chrome.tabs.get(id); }
-    catch (error) {
-        if (/No tab with id:/i.test(error?.message || String(error))) return null;
-        throw error;
-    }
-}
-
 // The service worker is the only writer. UI patches express changes relative to the
 // panel's previous view, so a stale panel cannot erase tabs created in another window.
 export function applySpacePatch(current, before, after) {

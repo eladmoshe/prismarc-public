@@ -319,6 +319,55 @@ export function activateSpaceInDOM(spaceId, spaces, updateSpaceSwitcher) {
     updateSpaceSwitcher();
 }
 
+function enableTabMenuKeyboard(menu, session) {
+    for (const item of menu.querySelectorAll('.context-menu-item')) {
+        item.setAttribute('role', 'menuitem');
+        item.tabIndex = -1;
+    }
+    menu.addEventListener('keydown', event => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === 'Tab') {
+            session.close(true);
+            return;
+        }
+        const item = event.target.closest('[role="menuitem"]');
+        const list = item?.parentElement || menu;
+        const options = [...list.querySelectorAll(':scope > [role="menuitem"]')];
+        const index = options.indexOf(item);
+        const submenu = item?.querySelector(':scope > .submenu');
+        const firstChild = submenu?.querySelector('[role="menuitem"]');
+        const enterSubmenu = () => {
+            item.setAttribute('aria-expanded', 'true');
+            firstChild.focus();
+        };
+        switch (event.key) {
+            case 'ArrowDown': options[(index + 1) % options.length]?.focus(); break;
+            case 'ArrowUp': (options[index - 1] || options.at(-1))?.focus(); break;
+            case 'Home': options[0]?.focus(); break;
+            case 'End': options.at(-1)?.focus(); break;
+            case 'ArrowLeft':
+                if (list === menu) return;
+                list.parentElement.setAttribute('aria-expanded', 'false');
+                list.parentElement.focus();
+                break;
+            case 'ArrowRight':
+                if (!firstChild) return;
+                enterSubmenu();
+                break;
+            case 'Enter':
+            case ' ':
+                if (!item) return;
+                if (!event.repeat) {
+                    if (firstChild) enterSubmenu();
+                    else item.click();
+                }
+                break;
+            default: return;
+        }
+        event.preventDefault();
+    });
+}
+
 export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly, tabElement, closeTab, spaces, moveTabToSpace, setActiveSpace, allBookmarkSpaceFolders, createSpaceFromInactive, onReplaceBookmarkUrlWithCurrent = null, moveFavoriteToSpace = null, bulkActions = null, createFolder = null, addToFavorites = null) {
     const contextMenu = document.createElement('div');
     contextMenu.id = 'tab-context-menu';
@@ -358,9 +407,11 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
 
         const pinInSpaceOption = document.createElement('div');
         pinInSpaceOption.className = 'context-menu-item';
+        const pinAction = isPinned ? 'Unpin' : 'Pin';
+        const affected = plural ? (isPinned ? bulkActions.pinnedCount : selectedCount - bulkActions.pinnedCount) : 1;
         pinInSpaceOption.textContent = plural
-            ? `${isPinned ? 'Unpin' : 'Pin'} ${selectedCount} Tabs`
-            : isPinned ? 'Unpin Tab' : 'Pin Tab';
+            ? `${pinAction} ${affected} ${affected === 1 ? 'Tab' : 'Tabs'}`
+            : `${pinAction} Tab`;
         pinInSpaceOption.setAttribute('role', 'menuitem');
         pinInSpaceOption.addEventListener('click', async () => {
             session.close();
@@ -485,7 +536,7 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
             contextMenu.appendChild(moveToSpaceItem);
 
             // Adjust submenu position when it becomes visible
-            moveToSpaceItem.addEventListener('mouseenter', () => {
+            const placeSubmenu = () => {
                 // Wait for next frame to ensure submenu is rendered
                 requestAnimationFrame(() => {
                     submenu.removeAttribute('style');
@@ -517,7 +568,24 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
                     submenu.style.bottom = openBelow ? 'auto' : '100%';
                     submenu.style.maxHeight = `${openBelow ? below : above}px`;
                 });
+            };
+            moveToSpaceItem.setAttribute('aria-haspopup', 'menu');
+            moveToSpaceItem.setAttribute('aria-expanded', 'false');
+            moveToSpaceItem.addEventListener('focusout', event => {
+                if (!moveToSpaceItem.contains(event.relatedTarget) && !moveToSpaceItem.matches(':hover')) {
+                    moveToSpaceItem.setAttribute('aria-expanded', 'false');
+                }
             });
+            submenu.setAttribute('role', 'menu');
+            submenu.setAttribute('aria-label', 'Move to Space');
+            moveToSpaceItem.addEventListener('mouseenter', () => {
+                moveToSpaceItem.setAttribute('aria-expanded', 'true');
+                placeSubmenu();
+            });
+            moveToSpaceItem.addEventListener('mouseleave', () => {
+                if (!submenu.contains(document.activeElement)) moveToSpaceItem.setAttribute('aria-expanded', 'false');
+            });
+            submenu.addEventListener('focusin', placeSubmenu);
         }
     }
 
@@ -551,6 +619,7 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
     });
     contextMenu.appendChild(closeOption);
 
+    enableTabMenuKeyboard(contextMenu, session);
     if (session.open(contextMenu)) {
         Utils.adjustMenuPosition(contextMenu, x, y);
         contextMenu.focus({ preventScroll: true });

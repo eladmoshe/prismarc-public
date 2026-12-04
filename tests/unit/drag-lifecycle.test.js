@@ -30,6 +30,7 @@ function fixture() {
     const pinnedFavicons = element();
     const document = { activeElement: null, querySelectorAll: () => tabs };
     const context = { document, getContextTabIds, selectedTabIds: new Set([1, 2]), tabDropCommitting: false, pendingMutationCount: 0,
+        getSelectableTabIds: () => tabs.map(tab => Number(tab.dataset.tabId)),
         pinnedFavicons, favoriteDropCommitting: false, clearFavoriteDropIndicators: () => favoriteDropsCleared++,
         getOrderedTabElementsById: ids => tabs.filter(tab => ids.includes(Number(tab.dataset.tabId))),
         refreshCoordinator: { schedule: () => refreshes++ } };
