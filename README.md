@@ -30,7 +30,7 @@
 | Quick Switcher | Recent Tabs on macOS |
 | --- | --- |
 | [![Quick Switcher results from open tabs, bookmarks, and history](assets/readme-quick-switcher.png)](assets/readme-quick-switcher.png) | [![Recent Tabs picker with preview cards for five open tabs](assets/readme-recent-tabs.png)](assets/readme-recent-tabs.png) |
-| Search by title or address, then jump to an open tab or reopen a page. | Return to your previous tab or choose from recently used tabs. Optional thumbnails help you recognize a page. |
+| Type a title or address, including numbers. Press Enter to open the selected result, or Option+1–9 (Alt+1–9 outside macOS) to open a numbered result. | Return to your previous tab or choose from recently used tabs. Optional thumbnails help you recognize a page. |
 
 <sub>The screenshots show a sample workspace with the optional webpage overlay enabled for both switchers.</sub>
 

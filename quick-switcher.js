@@ -1,7 +1,7 @@
 import { isTrustedExtensionMessage } from './message-security.js';
 import { watchAppearance } from './space-client.js';
 import { searchBrowser, activateBrowserResult, resolveSearchWindow, deleteHistoryResult, historyDestinationIdentity } from './quick-switcher-search.js';
-import { numberShortcutIndex, optionDigit } from './quick-switcher-keyboard.js';
+import { numberShortcutIndex } from './quick-switcher-keyboard.js';
 import { activateGoogleSearch, googleSearchUrl } from './quick-switcher-google.js';
 import { activateTypedWebsite, typedWebsiteUrl } from './quick-switcher-url.js';
 import { startRowExitMotion } from './tab-close-motion.js';
@@ -10,6 +10,8 @@ import { connectPopupFrame } from './popup-renderer.js';
 const input = document.getElementById('search');
 const results = document.getElementById('results');
 const status = document.getElementById('search-status');
+const macKeyboard = /^mac/i.test(navigator.userAgentData?.platform || navigator.platform);
+const numberShortcutPrefix = macKeyboard ? '⌥' : 'Alt+';
 const highlight = document.createElement('span');
 highlight.className = 'result-highlight';
 highlight.setAttribute('aria-hidden', 'true');
@@ -40,9 +42,9 @@ async function requireLivePicker(action) {
     if (sendInline && !(await sendInline(action))?.valid) throw new Error('The search picker no longer owns this page');
 }
 
-if (/^mac/i.test(navigator.userAgentData?.platform || navigator.platform)) {
-    document.getElementById('digit-entry-keycap').textContent = '⌥0–9';
-    document.getElementById('digit-entry-description').textContent = 'Option plus 0 through 9';
+if (macKeyboard) {
+    document.getElementById('result-shortcut-keycap').textContent = `${numberShortcutPrefix}1–9`;
+    document.getElementById('result-shortcut-description').textContent = 'Option plus 1 through 9';
 }
 
 function icon(name, className = '') {
@@ -375,10 +377,10 @@ function updateResultRow(view, item, index, query) {
         shortcut.querySelector('.shortcut-number')?.remove();
         row.removeAttribute('aria-keyshortcuts');
         if (index > 0 && index <= 9) {
-            row.setAttribute('aria-keyshortcuts', String(index));
+            row.setAttribute('aria-keyshortcuts', `Alt+${index}`);
             const number = document.createElement('span');
             number.className = 'shortcut-number';
-            number.textContent = String(index);
+            number.textContent = `${numberShortcutPrefix}${index}`;
             shortcut.append(number);
         }
         view.index = index;
@@ -581,13 +583,6 @@ function startPicker(windowId, inlineClient, incognito = false, deletion, surfac
         setStatus('Finding the history result to confirm deletion…');
     }
     input.addEventListener('input', () => { clearPendingDeletion(); deleteFeedback = null; requestSearch(); });
-    input.addEventListener('keydown', event => {
-        const digit = optionDigit(event);
-        if (digit === null) return;
-        event.preventDefault();
-        // Use Chromium's text editing command to preserve selection, maxlength, and undo.
-        document.execCommand('insertText', false, digit);
-    });
     document.getElementById('close').addEventListener('click', closePicker);
     document.addEventListener('pointermove', event => {
         if (event.clientX === pointer.x && event.clientY === pointer.y) return;

@@ -91,7 +91,7 @@ mark { color: var(--accent); background: transparent; font-weight: 600; }
 .source .icon { width: 12px; height: 12px; }
 .return-icon { color: var(--accent); visibility: hidden; }
 .result[data-selected="true"] .return-icon { visibility: visible; }
-.result-shortcut { display: grid; place-items: center; flex: 0 0 12px; width: 12px; margin-left: -5px; text-align: center; font-size: 11px; line-height: 16px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--shortcut-ink, #a8a8ad); }
+.result-shortcut { display: grid; place-items: center end; flex: 0 0 32px; margin-left: -5px; white-space: nowrap; font-size: 11px; line-height: 16px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--shortcut-ink, #a8a8ad); }
 .result-shortcut > * { grid-area: 1 / 1; }
 .result[data-selected="true"] .shortcut-number { visibility: hidden; }
 #results[aria-busy="true"] .result-shortcut { opacity: .35; }
@@ -104,7 +104,7 @@ mark { color: var(--accent); background: transparent; font-weight: 600; }
 [data-search-surface="toolbar"] .toolbar-explanation { display: block; }
 .hints { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 15px; color: var(--muted); font-size: 11px; }
 .hints > span { display: flex; align-items: center; gap: 5px; }
-#digit-entry-hint { white-space: nowrap; }
+#result-shortcut-hint { white-space: nowrap; }
 kbd { font: inherit; font-size: 11px; padding: 0 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--background); }
 .search-status { margin-top: 10px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .search-status:empty { margin-top: 0; }
