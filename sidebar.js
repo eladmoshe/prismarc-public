@@ -2612,13 +2612,16 @@ async function handleArcifyOrderChangeAfterDrop(container, condition) {
 async function setupDragAndDrop(pinnedContainer, tempContainer) {
     Logger.log('Setting up drag and drop handlers...');
     [pinnedContainer, tempContainer].forEach(container => {
+        const rootDropLane = container.querySelector(':scope > .space-pin-root-drop');
         addDragListener(container, 'dragover', e => {
             e.preventDefault();
             const draggingElement = document.querySelector('.dragging');
             if (draggingElement) {
+                const rootSiblingDrop = rootDropLane?.contains(e.target);
                 const targetFolder = getDropTargetFolderContent(e.target, draggingElement);
                 const targetContainer = targetFolder || container;
-                if (isInvalidDrop(draggingElement, container, targetContainer)) {
+                if (isInvalidDrop(draggingElement, container, targetContainer) ||
+                    (rootSiblingDrop && !rootDropLane.checkVisibility())) {
                     tabDragPreview.clear();
                     if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
                     hideAllDropIndicators();
@@ -2640,8 +2643,10 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
 
                 // Preview placement in layout without changing any real row's
                 // parent/order. Native Favorites and folders retain their indicators.
-                if (draggingElement.classList.contains('tab') && tabDragPreview.move(targetContainer, e.clientY)) {
+                const hasPreview = draggingElement.classList.contains('tab') && tabDragPreview.move(targetContainer, e.clientY);
+                if (hasPreview || rootSiblingDrop) {
                     hideAllDropIndicators();
+                    if (rootSiblingDrop) rootDropLane.classList.add('drag-over');
                     return;
                 }
 
@@ -2698,6 +2703,8 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
 
             const draggingElement = document.querySelector('.dragging');
             if (draggingElement) {
+                const rootSiblingDrop = rootDropLane?.contains(e.target);
+                if (rootSiblingDrop && !rootDropLane.checkVisibility()) return;
                 const previewDrop = tabDragPreview.takeDrop(container);
                 pendingMutationCount++;
                 const removedFavorites = [];
@@ -2714,10 +2721,10 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
                 if (container.dataset.tabType === 'pinned' && spaceElement?.dataset.bookmarkTreeUnavailable === 'true') {
                     throw new Error('Favorites are unavailable until this space bookmark folder is restored.');
                 }
-                // Resolve the folder content (if any) that receives this drop.
-                const targetFolder = previewDrop
-                    ? (previewDrop.container === container ? null : previewDrop.container)
-                    : getDropTargetFolderContent(e.target, draggingElement);
+                // The lane always targets the bookmark root, never the folder.
+                const targetFolder = rootSiblingDrop || previewDrop?.container === container
+                    ? null
+                    : previewDrop?.container || getDropTargetFolderContent(e.target, draggingElement);
                 const targetFolderElement = targetFolder?.closest('.folder');
                 if (isInvalidDrop(draggingElement, container, targetFolder || container)) return;
                 tabDropCommitting = true;
@@ -2743,8 +2750,10 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
                         });
                     }
                 }
-                const afterElement = previewDrop ? null : getDragAfterElementTabs(targetContainer, e.clientY);
-                let insertBefore = previewDrop?.before || null;
+                const afterElement = previewDrop || rootSiblingDrop ? null : getDragAfterElementTabs(targetContainer, e.clientY);
+                let insertBefore = rootSiblingDrop
+                    ? container.querySelector(':scope > .folder')
+                    : previewDrop?.before || null;
                 if (afterElement && targetContainer.contains(afterElement)) {
                     if (afterElement.classList.contains('tab-placeholder')) {
                         afterElement.classList.add('hidden');

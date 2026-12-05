@@ -920,6 +920,7 @@ export function hideAllDropIndicators() {
     document.querySelectorAll('.drop-indicator-horizontal, .drop-indicator-vertical').forEach(element => {
         element.classList.remove('drop-indicator-horizontal', 'drop-indicator-vertical', 'above', 'below', 'left', 'right');
     });
+    document.querySelectorAll('.space-pin-root-drop.drag-over').forEach(element => element.classList.remove('drag-over'));
 }
 
 /**

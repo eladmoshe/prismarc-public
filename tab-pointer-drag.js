@@ -26,6 +26,13 @@ export class TabPointerDrag {
             if (event.key === 'Escape' && this.session && !this.session.started) this.cancel();
         }, true);
         document.addEventListener('mousemove', event => this.move(event), true);
+        document.addEventListener('dragstart', event => {
+            // A preview can move another draggable row under the original press.
+            // Once the pointer gesture has started, it owns this drag.
+            if (!this.session?.started) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }, true);
         document.addEventListener('mouseup', event => {
             if (event.button !== 0 || !this.session) return;
             const { row, started, transfer } = this.session;

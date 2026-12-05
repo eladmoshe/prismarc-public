@@ -1125,6 +1125,34 @@ body:is(.tab-pointer-dragging, :has(.dragging, .dragging-switcher)) .favorite-re
     margin-bottom: 0;
 }
 
+.space-pin-root-drop {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    padding: 4px 12px;
+    border: 1px dashed color-mix(in srgb, currentColor 55%, transparent);
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+}
+
+.space-pin-root-drop > svg {
+    flex: none;
+}
+
+/* A folder-only root otherwise offers no clear top-level drop area. */
+body:has(.tab.dragging, .pinned-favicon.dragging[data-tab-id])
+    .space-content:not(.hidden) [data-tab-type="pinned"]:has(> .folder):not(:has(> .tab))
+    > .space-pin-root-drop {
+    display: flex;
+}
+
+.space-pin-root-drop.drag-over {
+    border-style: solid;
+    border-color: currentColor;
+    background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
 /* Keep the empty Space's full drop area while replacing its hint with the card. */
 .pinned-tabs:has(> [data-tab-type="pinned"] > .tab-drag-slot) > .placeholder-container > .tab-placeholder {
     visibility: hidden;
