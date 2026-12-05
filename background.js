@@ -101,6 +101,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return respond(spaceStore.airTraffic(message).then(rules => ({ rules })),
                 sendResponse, 'Could not update Air Traffic.', messageError);
         case 'spaceStore':
+            if (message.action === 'removeSavedPin') {
+                return respond(spaceStore.removeSavedPin(message), sendResponse, 'Could not remove the saved Space pin.', messageError);
+            }
             return respond(spaceStore.dispatch(message).then(spaces => ({ spaces })),
                 sendResponse, 'Could not complete the space operation.', messageError);
         case 'bookmarkOrder':

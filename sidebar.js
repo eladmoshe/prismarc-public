@@ -4,7 +4,7 @@ import { updateTabAudioIndicator, updateWindowTabAudio, isAudioOnlyTabChange, Ta
 import { TabDragPreview } from './tab-drag-preview.js';
 import { TabPointerDrag, addDragListener, dispatchPointerDrag } from './tab-pointer-drag.js';
 import { bookmarkPageForTab, editSpacePin, getSpacePinNameDefaults, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
-    isFolderInBookmarkRoot, removeSpacePin, restoreSpacePin, restoreSpacePinBatch, SPACE_PIN_NAME_DEFAULTS } from './space-bookmarks.js';
+    isFolderInBookmarkRoot, removeSpacePin, restoreSpacePinBatch, SPACE_PIN_NAME_DEFAULTS, withSpacePinMoves } from './space-bookmarks.js';
 import { initSidebarTour } from './sidebar-tour.js';
 import { setupSidebarPreviewHint } from './sidebar-preview-hint.js';
 import { setupSpaceSwipe } from './sidebar-space-swipe.js';
@@ -40,7 +40,7 @@ import { selectWindowSpaceTabs, mergeVisibleOrder, mergeCapturedTemporaryOrder, 
 import { ownerOf, resolveDefaultSpace } from './space-store.js';
 import { canCreateFolder, canMoveFolder, createFolder } from './folder-policy.js';
 import { loadFolderCollapsed, saveFolderCollapsed } from './folder-state.js';
-import { projectCollapsedFolder, removeProjectedAnchor, updateFolderPlaceholder } from './sidebar-folder-projection.js';
+import { projectCollapsedFolder, removeProjectedAnchor, samePinnedProjection, updateFolderPlaceholder } from './sidebar-folder-projection.js';
 import { bookmarkOrderBaselines, bookmarkParentIdForContent, getFlattenedPinnedSectionTabIds, getTempSectionTabIds,
     makeBookmarkDropOperation, uniqPreserveOrder } from './sidebar-drop-order.js';
 import { getContextTabIds, getTabSelectionRange, getToggledTabSelection } from './tab-selection.js';
@@ -88,6 +88,8 @@ let activeSpaceId = null;
 let previousSpaceId = null;
 let isCreatingSpace = false;
 let isOpeningBookmark = false;
+let pendingPinOpenCount = 0;
+const openingBookmark = () => isOpeningBookmark || pendingPinOpenCount > 0;
 let isDraggingTab = false;
 let tabDropCommitting = false;
 let draggedSpaceSwitcherButton = null;
@@ -257,13 +259,16 @@ async function savePinAlias(tab, tabElement, name) {
         throw new Error('The favorite binding is no longer valid for this tab.');
     }
     const space = ownerOf(spaces, tab.id);
+    let savedTitle;
     const alias = await editSpacePin(space, binding.bookmarkId, (bookmark, original) => {
         const automaticTitle = isAwayFromPin(tab.url, bookmark.url)
             ? original ?? bookmark.title
             : tab.title || original || bookmark.title;
-        return { changes: { title: name || automaticTitle }, nameDefault: name ? original ?? bookmark.title : null };
+        savedTitle = name || automaticTitle;
+        return { changes: { title: savedTitle }, nameDefault: name ? original ?? bookmark.title : null };
     });
     tabElement.dataset.pinAlias = alias;
+    tabElement.dataset.pinTitle = savedTitle;
     if (!name) await Utils.removeTabNameOverride(tab.id)
         .catch(error => Logger.warn('Could not clear the tab’s previous title override.', error));
 }
@@ -315,15 +320,11 @@ async function replaceBookmarkUrlWithCurrentUrl(tab, tabElement) {
     }
 
     await Utils.setPinnedTabState(tab.id, { bookmarkId: resolvedBookmarkId, pinnedUrl: newUrl });
-    if (!alias && newTitle) {
-        // Keep the automatic bookmark fallback for an unnamed pin.
-        await Utils.setTabNameOverride(tab.id, newUrl, newTitle);
-    }
-
     if (tabElement) {
         tabElement.dataset.pinnedUrl = newUrl;
         tabElement.dataset.url = newUrl;
         tabElement.dataset.pinAlias = alias;
+        if (!alias && newTitle) tabElement.dataset.pinTitle = newTitle;
         // Tab is now pinned to current URL; "back to pinned" should no longer be available.
         const favicon = tabElement.querySelector('.tab-favicon') || tabElement.querySelector('img');
         if (favicon) {
@@ -902,74 +903,36 @@ function setupFavoriteDrop() {
     });
 }
 
-// Utility function to activate a pinned tab by URL (reuses existing bookmark opening logic)
-async function activatePinnedTabByURL(bookmarkUrl, targetSpaceId, spaceName, bookmarkId = null) {
-    Logger.log('[PinnedTabActivator] Activating pinned tab:', bookmarkUrl, targetSpaceId, spaceName);
-
+// Use an exact bookmark identity; the legacy URL-only message is accepted
+// only if it identifies one saved row in the chosen Space.
+async function activatePinnedTabByURL(bookmarkUrl, targetSpaceId, spaceName, bookmarkId = null, row = null) {
+    pendingPinOpenCount++;
     try {
-        const bindings = await Utils.getPinnedTabStates();
-        const tabs = await getOwnedTabs(targetSpaceId);
-        const existingTab = bookmarkId
-            ? tabs.find(tab => String(bindings[tab.id]?.bookmarkId) === String(bookmarkId))
-            : null;
-
-        if (existingTab) {
-            Logger.log('[PinnedTabActivator] Found existing tab, switching to it:', existingTab.id);
-            // Tab already exists, just switch to it and highlight
-            await Utils.focusTab(existingTab.id);
-            activateTabInDOM(existingTab.id);
-
-            // Store last active tab for the space
-            const space = ownerOf(spaces, existingTab.id);
-            if (space) {
-                space.lastTab = existingTab.id;
-                saveSpaces();
-            }
-        } else {
-            Logger.log('[PinnedTabActivator] No existing tab found, opening bookmark');
-            const spaceElement = document.querySelector(`[data-space-id="${targetSpaceId}"]`);
-            const candidates = [...(spaceElement?.querySelectorAll('.bookmark-only') || [])].filter(el =>
-                bookmarkId ? String(el.dataset.bookmarkId) === String(bookmarkId) : el.dataset.url === bookmarkUrl);
+        if (!bookmarkId) {
+            const candidates = [...(getSpaceElement(targetSpaceId)?.querySelectorAll('.bookmark-only') || [])]
+                .filter(el => el.dataset.url === bookmarkUrl);
             if (candidates.length !== 1) throw new Error('Favorite activation is ambiguous without a bookmark identity.');
-            const existingBookmarkElement = candidates[0];
-            const space = spaces.find(item => item.id === targetSpaceId);
-            const bookmark = await getSpaceBookmarkById(space, existingBookmarkElement.dataset.bookmarkId);
-            if (!bookmark) throw new Error('Favorite no longer belongs to this space.');
-
-            // Prepare bookmark data for opening
-            const bookmarkData = {
-                url: bookmarkUrl,
-                title: bookmark.title || 'Bookmark',
-                spaceName: spaceName,
-                pinnedUrl: bookmarkUrl,
-                bookmarkId: bookmark.id
-            };
-
-            // Prepare context for BookmarkUtils
-            const context = {
-                spaces,
-                activeSpaceId,
-                currentWindow,
-                saveSpaces,
-                createTabElement,
-                activateTabInDOM,
-                Utils,
-                persistSpaceTabOrder,
-                getSpacePinNameDefaults
-            };
-
-            // Use shared bookmark opening logic
-            isOpeningBookmark = true;
-            try {
-                await BookmarkUtils.openBookmarkAsTab(bookmarkData, targetSpaceId, existingBookmarkElement, context, /*isPinned=*/true);
-            } finally {
-                isOpeningBookmark = false;
-                refreshCoordinator.schedule();
-            }
+            row = candidates[0];
+            bookmarkId = row.dataset.bookmarkId;
         }
+        if (!bookmarkId) return;
+        const context = {
+            spaces, activeSpaceId, currentWindow, saveSpaces, createTabElement, activateTabInDOM,
+            Utils, persistSpaceTabOrder, getSpacePinNameDefaults,
+            readBookmark: async () => {
+                const space = spaces.find(item => item.id === targetSpaceId);
+                if (!space) return null;
+                const bookmark = await getSpaceBookmarkById(space, bookmarkId);
+                return bookmark && { bookmarkId, url: bookmark.url, pinnedUrl: bookmark.url,
+                    title: bookmark.title, spaceName: spaceName || space.name };
+            },
+        };
+        await BookmarkUtils.activateSpacePin(bookmarkId, targetSpaceId, row, context);
     } catch (error) {
-        Logger.error("[PinnedTabActivator] Error activating pinned tab:", error);
-        isOpeningBookmark = false;
+        Logger.error('[PinnedTabActivator] Error activating pinned tab:', error);
+    } finally {
+        pendingPinOpenCount--;
+        refreshCoordinator.invalidateBookmarks();
     }
 }
 
@@ -1117,7 +1080,7 @@ const refreshCoordinator = new RefreshCoordinator({
         await activateSpaceInDOM(activeSpaceId, spaces, updateSpaceSwitcher);
         return refreshActiveSpaceUI();
     },
-    isBusy: () => !sidebarReady || isDraggingTab || isOpeningBookmark || pendingSaveCount > 0 || pendingMutationCount > 0 || editorSessions?.isActive(),
+    isBusy: () => !sidebarReady || isDraggingTab || openingBookmark() || pendingSaveCount > 0 || pendingMutationCount > 0 || editorSessions?.isActive(),
     onError: error => Logger.warn('Could not refresh external changes:', error)
 });
 editorSessions = new EditSessionRegistry(() => refreshCoordinator.schedule());
@@ -1245,16 +1208,12 @@ async function initSidebar() {
     spaceSaveQueue.reset(spaces);
     const allTabs = await chrome.tabs.query({});
     await Utils.prunePinnedTabStates(allTabs.map(t => t.id));
-    const pinNameDefaults = await getSpacePinNameDefaults();
-    const restoreTabTitle = (tabId, url, name, bookmarkId) => {
-        if (typeof pinNameDefaults[bookmarkId] !== 'string') return Utils.setTabNameOverride(tabId, url, name);
-    };
     // Restore bookmark bindings using only this space's owned tabs.
     for (const space of spaces) {
         try {
             const folder = await getSpaceBookmarkFolder(space);
             const bound = await BookmarkUtils.matchTabsWithBookmarks(folder, space.id,
-                restoreTabTitle, Utils.setPinnedTabState.bind(Utils), null, Utils.getPinnedUrlKey.bind(Utils), currentWindow.id);
+                null, Utils.setPinnedTabState.bind(Utils), null, Utils.getPinnedUrlKey.bind(Utils), currentWindow.id);
             const previousPins = space.spaceBookmarks;
             const windowTabIds = new Set(allTabs.filter(t => t.windowId === currentWindow.id).map(t => t.id));
             space.spaceBookmarks = [...new Set([...previousPins.filter(id => !windowTabIds.has(id)), ...bound])];
@@ -1906,7 +1865,11 @@ async function setActiveSpace(spaceId, updateTab = true, { source, persistSelect
     }
 }
 
-async function createSpaceFromInactive(spaceName, tabToMove) {
+function createSpaceFromInactive(spaceName, tabToMove) {
+    return withSpacePinMoves(() => createSpaceFromInactiveAndMove(spaceName, tabToMove));
+}
+
+async function createSpaceFromInactiveAndMove(spaceName, tabToMove) {
     Logger.log(`Creating inactive space "${spaceName}" with tab:`, tabToMove);
     isCreatingSpace = true;
     try {
@@ -1964,7 +1927,7 @@ async function createSpaceFromInactive(spaceName, tabToMove) {
         }
 
         spaces.push(space);
-        saveSpaces();
+        await saveSpaces();
         createSpaceElement(space);
         await setActiveSpace(space.id);
         updateSpaceSwitcher();
@@ -2011,57 +1974,38 @@ async function moveTabToPinned(space, tab, refresh = true) {
     if (refresh) await refreshActiveSpaceUI();
 }
 
-function offerFavoriteUndo(removed, restoreTab = null) {
-    if (!removed) return;
-    // A bookmark is the favorite's durable record, so give intentional removal a recovery window.
-    showUndoToast('Favorite removed.', async () => {
-        const bookmark = await restoreSpacePin(removed);
-        if (restoreTab) await restoreTab(bookmark);
-        scheduleBookmarkRefresh();
-    });
+async function requestPinRemoval(spaceId, bookmarkId, tabId) {
+    const result = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'removeSavedPin',
+        spaceId, bookmarkId, tabId, windowId: currentWindow.id });
+    if (!result?.success) throw new Error(result?.error || 'The bookmark could not be removed.');
+    return result;
 }
 
-async function restoreFavoriteTab(spaceId, tabId, index, bookmark, fromSpaceId = spaceId) {
-    const space = spaces.find(s => s.id === spaceId);
-    const current = spaces.find(s => s.id === fromSpaceId);
-    if (!space || !current?.temporaryTabs.includes(tabId)) return;
-    await Utils.setPinnedTabState(tabId, { pinnedUrl: bookmark.url, bookmarkId: bookmark.id });
-    current.temporaryTabs = current.temporaryTabs.filter(id => id !== tabId);
-    space.spaceBookmarks.splice(index, 0, tabId);
-    await persistSpaceTabOrder(space.id, { source: 'arcify', movedTabId: tabId });
-    await refreshActiveSpaceUI();
+function preserveUndoTabOrder(removed, originalPositions) {
+    return removed.relatedTabs.map(tab => ({ ...tab, index: originalPositions.get(tab.id) ?? tab.index }));
 }
 
 async function moveTabToTemp(space, tab, { temporaryDisplayOrder = null, inverted = false, refresh = true, offerUndo = true } = {}) {
-    space = spaces.find(s => s.id === space.id);
-    if (!space) return;
-    const favoriteIndex = space.spaceBookmarks.indexOf(tab.id);
-    const removed = await removeSpacePin(space, tab);
-    if (offerUndo) offerFavoriteUndo(removed,
-        bookmark => restoreFavoriteTab(space.id, tab.id, favoriteIndex, bookmark));
-
-    // Move tab from bookmarks to temporary tabs in space data
-    space.spaceBookmarks = space.spaceBookmarks.filter(id => id !== tab.id);
-    if (!space.temporaryTabs.includes(tab.id)) {
-        space.temporaryTabs.push(tab.id);
+    const binding = await Utils.getPinnedTabState(tab.id);
+    if (!binding?.bookmarkId) return;
+    await pendingSpaceSaves;
+    const { removed, spaces: savedSpaces } = await requestPinRemoval(space.id, binding.bookmarkId, tab.id);
+    if (!removed) return;
+    if (offerUndo) offerFavoritesUndo([removed]);
+    await adoptStoredSpaces(savedSpaces, { render: false });
+    const current = spaces.find(item => item.id === space.id);
+    if (temporaryDisplayOrder && current?.temporaryTabs.includes(tab.id)) {
+        current.temporaryTabs = mergeCapturedTemporaryOrder(current.temporaryTabs, temporaryDisplayOrder, inverted);
+        await persistSpaceTabOrder(current.id, { source: 'arcify', movedTabId: tab.id });
     }
-    if (temporaryDisplayOrder) {
-        space.temporaryTabs = mergeCapturedTemporaryOrder(space.temporaryTabs, temporaryDisplayOrder, inverted);
-    }
-
-    // No longer a space-pinned tab; clear pinned state mapping.
-    await Utils.removePinnedTabState(tab.id);
-
-    // Persist extension ordering after membership changes.
-    await persistSpaceTabOrder(space.id, { source: 'arcify', movedTabId: tab.id });
     if (refresh) await refreshActiveSpaceUI();
-    return { removed, favoriteIndex };
+    return removed;
 }
 
 function offerFavoritesUndo(removedFavorites) {
     if (removedFavorites.length) {
         showUndoToast(removedFavorites.length === 1 ? 'Favorite removed.' : `${removedFavorites.length} favorites removed.`, async () => {
-            await restoreSpacePinBatch(removedFavorites, restoreFavoriteTab);
+            await restoreSpacePinBatch(removedFavorites, bindings => spaceRequest('restoreFavoriteTabs', { bindings }));
             scheduleBookmarkRefresh();
         });
     }
@@ -2077,7 +2021,8 @@ async function getSelectedTabInSpace(tabId, spaceId) {
 async function setTabsSpacePinned(tabIds, pinned, spaceId) {
     clearTabSelection();
     const removedFavorites = [];
-    const originalPositions = new Map(tabIds.map(id => [id, ownerOf(spaces, id)?.spaceBookmarks.indexOf(id)]));
+    const originalPositions = new Map((spaces.find(space => space.id === spaceId)?.spaceBookmarks || [])
+        .map((id, index) => [id, index]));
     const originalBookmarkIndices = new Map();
     if (!pinned) {
         for (const tabId of tabIds) {
@@ -2097,8 +2042,9 @@ async function setTabsSpacePinned(tabIds, pinned, spaceId) {
             if (!tab) continue;
             if (pinned) await moveTabToPinned(space, tab, false);
             else {
-                const result = await moveTabToTemp(space, tab, { refresh: false, offerUndo: false });
-                if (result?.removed) removedFavorites.push({ ...result.removed, index: originalBookmarkIndices.get(tabId) ?? result.removed.index, tabId, spaceId: space.id, favoriteIndex: originalPositions.get(tabId) });
+                const removed = await moveTabToTemp(space, tab, { refresh: false, offerUndo: false });
+                if (removed) removedFavorites.push({ ...removed, index: originalBookmarkIndices.get(tabId) ?? removed.index,
+                    relatedTabs: preserveUndoTabOrder(removed, originalPositions) });
             }
         } catch (error) {
             Logger.warn(`Could not ${pinned ? 'pin' : 'unpin'} selected tab ${tabId}`, error);
@@ -2546,13 +2492,13 @@ async function handleBookmarkOperations(event, draggingElement, container, targe
                 }
                 // Remove tab from bookmarks if it exists
                 if (space.spaceBookmarks.includes(tab.id)) {
-                    const result = await moveTabToTemp(space, tab, {
+                    const removed = await moveTabToTemp(space, tab, {
                         temporaryDisplayOrder: dropIntent?.temporaryDisplayOrder,
                         inverted: dropIntent?.inverted,
                         refresh: false,
                         offerUndo: dropIntent?.offerUndo !== false
                     });
-                    return { orderHandled: true, removedFavorite: result?.removed };
+                    return { orderHandled: true, removedFavorite: removed };
 
                 }
 
@@ -2715,6 +2661,11 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
                     ? spaces.find(space => space.id === sourceSpaceId)
                     : null;
                 const crossSpaceDrop = sourceSpace ? { source: sourceSpace, rollbacks: [], transfers: new Map(), unpins: [] } : null;
+                const draggingElements = draggingTabIds.length > 1 && !draggingElement.classList.contains('folder')
+                    ? getOrderedTabElementsById(draggingTabIds) : [draggingElement];
+                const guardBookmarkMove = crossSpaceDrop && container.dataset.tabType === 'pinned';
+                if (guardBookmarkMove) tabDropCommitting = true;
+                const commit = async () => {
                 let crossSpaceSaved = false;
                 try {
                 if (sourceSpace && spaceDragPreview?.element !== spaceElement) return;
@@ -2728,14 +2679,14 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
                 const targetFolderElement = targetFolder?.closest('.folder');
                 if (isInvalidDrop(draggingElement, container, targetFolder || container)) return;
                 tabDropCommitting = true;
-                const draggingElements = draggingTabIds.length > 1 && !draggingElement.classList.contains('folder')
-                    ? getOrderedTabElementsById(draggingTabIds) : [draggingElement];
                 const targetContainer = targetFolder || container;
                 const foldersToOpen = [...dragOpenedFolders].filter(folder => folder.contains(targetContainer));
                 if (targetFolderElement && !foldersToOpen.includes(targetFolderElement)) foldersToOpen.push(targetFolderElement);
                 const sourceFolders = new Set(draggingElements.map(el => el.classList.contains('folder')
                     ? el.parentElement.closest('.folder') : el.closest('.folder')).filter(Boolean));
                 const originalFavorites = new Map();
+                const originalPinPositions = new Map((sourceSpace || spaces.find(space => space.id === destinationSpaceId))
+                    ?.spaceBookmarks.map((id, index) => [id, index]));
                 if ((sourceSpace || draggingElements.length > 1) && container.dataset.tabType === 'temporary') {
                     for (const element of draggingElements) {
                         const tabId = Number(element.dataset.tabId);
@@ -2785,7 +2736,9 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
                     const result = await handleBookmarkOperations(e, element, container, targetFolder, dropIntent);
                     const tabId = Number(element.dataset.tabId);
                     if (result?.removedFavorite && originalFavorites.has(tabId)) {
-                        removedFavorites.push({ ...result.removedFavorite, ...originalFavorites.get(tabId), tabId, relatedTabs: result.relatedTabs });
+                        const removed = result.removedFavorite;
+                        removedFavorites.push({ ...removed, index: originalFavorites.get(tabId).index,
+                            relatedTabs: preserveUndoTabOrder(removed, originalPinPositions) });
                     }
                     orderHandled ||= Boolean(result?.orderHandled);
                 }
@@ -2829,7 +2782,8 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
                         if (!live) continue;
                         const removed = await removeSpacePin(sourceSpace, tab);
                         if (!removed) throw new Error('The tabs were moved, but a saved bookmark could not be removed.');
-                        removedFavorites.push({ ...removed, ...originalFavorites.get(tab.id), tabId: tab.id, relatedTabs });
+                        removedFavorites.push({ ...removed, ...originalFavorites.get(tab.id), tabId: tab.id,
+                            relatedTabs: preserveUndoTabOrder({ relatedTabs }, originalPinPositions) });
                     }
                 }
                 for (const folder of sourceFolders) syncCollapsedFolderTabs(folder);
@@ -2866,6 +2820,11 @@ async function setupDragAndDrop(pinnedContainer, tempContainer) {
                     if (sourceSpace) endSpaceDragPreview();
                     await refreshActiveSpaceUI({ force: true });
                     alert(error.message);
+                }
+                };
+                try {
+                    if (guardBookmarkMove) await withSpacePinMoves(commit);
+                    else await commit();
                 } finally {
                     tabDragPreview.finish();
                     tabDropCommitting = false;
@@ -3125,6 +3084,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, { force = 
                                 representedPinnedTabIds.add(existingTab.id);
                                 existingTab.pinnedUrl = item.url;
                                 existingTab.bookmarkId = item.id;
+                                existingTab.pinTitle = item.title;
                                 existingTab.pinAlias = typeof pinNameDefaults[item.id] === 'string' ? item.title : '';
                                 const tabElement = await createTabElement(existingTab, true);
                                 Logger.log('Appending tab element to container:', tabElement);
@@ -3222,15 +3182,18 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, { force = 
         return false;
     }
 
-    pinnedContainer.querySelectorAll('.tab, .folder, .bookmark-association-error').forEach(el => {
-        disposeEditorsInElement(el);
-        el.remove();
-    });
+    const pinned = [...pinnedContainer.children].filter(node => node.matches('.tab, .folder, .bookmark-association-error'));
+    if (force || !samePinnedProjection(pinned, [...pinnedFragment.children])) {
+        pinned.forEach(node => {
+            disposeEditorsInElement(node);
+            node.remove();
+        });
+        pinnedContainer.appendChild(pinnedFragment);
+    }
     tempContainer.querySelectorAll('.tab').forEach(el => {
         disposeEditorsInElement(el);
         el.remove();
     });
-    pinnedContainer.appendChild(pinnedFragment);
     tempContainer.appendChild(tempFragment);
     // A click can change the selection while the replacement rows are being built.
     syncTabSelectionUI();
@@ -3295,11 +3258,19 @@ async function closeTab(tabElement, tab, isPinned = false, isBookmarkOnly = fals
     if (isBookmarkOnly) {
         const space = spaces.find(s => s.id === tabElement.closest('.space')?.dataset.spaceId);
         if (!space) return;
-        offerFavoriteUndo(await removeSpacePin(space, { bookmarkId: tabElement.dataset.bookmarkId }));
-        tabElement.remove();
-
-        // Update folder placeholders after removing bookmark
-        updatePinnedSectionPlaceholders();
+        pendingMutationCount++;
+        try {
+            const { removed } = await requestPinRemoval(space.id, tabElement.dataset.bookmarkId);
+            if (!removed) return;
+            tabElement.remove();
+            updatePinnedSectionPlaceholders();
+            offerFavoritesUndo([removed]);
+        } catch (error) {
+            Logger.warn('Could not remove the saved Space pin:', error);
+        } finally {
+            pendingMutationCount--;
+            refreshCoordinator.invalidateBookmarks();
+        }
         return;
     }
 
@@ -3330,7 +3301,7 @@ function renderLiveTabLabel(row, tab, override, pinnedUrl = row.dataset.pinnedUr
     const alias = row.dataset.pinAlias;
     const away = isAwayFromPin(tab.url, pinnedUrl);
     const liveTitle = tab.title || 'New Tab';
-    const title = alias || (!away && override?.name) || liveTitle;
+    const title = alias || (!away && (row.dataset.pinTitle ?? override?.name)) || liveTitle;
     titleDisplay.textContent = title;
     titleDisplay.title = alias && away && liveTitle !== alias ? liveTitle : '';
     titleInput.value = title;
@@ -3401,6 +3372,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
         tabElement.dataset.pinnedUrl = pinnedUrlForTab;
         if (bookmarkIdForTab) {
             tabElement.dataset.bookmarkId = bookmarkIdForTab;
+            if (typeof tab.pinTitle === 'string') tabElement.dataset.pinTitle = tab.pinTitle;
             if (tab.pinAlias !== undefined) {
                 tabElement.dataset.pinAlias = tab.pinAlias;
             } else {
@@ -3594,12 +3566,18 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
             // Remove active class from all tabs and favicons
             clearAllActiveStates();
 
+            const pinSpaceId = isPinned && tabElement.dataset.bookmarkId && tabElement.closest('.space')?.dataset.spaceId;
+            const openPin = () => activatePinnedTabByURL(tab.url, pinSpaceId, tab.spaceName, tabElement.dataset.bookmarkId, tabElement);
+            if (pinSpaceId && isBookmarkOnly) return openPin();
+
             let chromeTab = null;
             try {
                 chromeTab = await chrome.tabs.get(tab.id);
             } catch (e) {
                 Logger.log("Tab likely closed during archival.", e, tab);
             }
+
+            if (pinSpaceId && !chromeTab) return openPin();
 
             if (isBookmarkOnly || !chromeTab) {
                 Logger.log('Opening bookmark:', tab);
@@ -3609,20 +3587,6 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
                     const tabUrl = tab.url || tabElement.dataset.url;
                     if (!tabUrl) {
                         Logger.error("Cannot open bookmark: No URL found for archived tab.");
-                        isOpeningBookmark = false;
-                        return;
-                    }
-
-                    // A bookmark in this sidebar may only reuse a tab in this window.
-                    const allTabs = await chrome.tabs.query({ windowId: currentWindow.id });
-                    const clickedBookmarkId = tabElement.dataset.bookmarkId;
-                    const bindings = await Utils.getPinnedTabStates();
-                    const existingTab = clickedBookmarkId && allTabs.find(t =>
-                        ownerOf(spaces, t.id)?.id === activeSpaceId &&
-                        bindings[t.id]?.bookmarkId === clickedBookmarkId);
-                    if (existingTab) {
-                        await Utils.focusTab(existingTab.id);
-                        await refreshActiveSpaceUI();
                         isOpeningBookmark = false;
                         return;
                     }
@@ -3916,7 +3880,7 @@ async function createNewSpace() {
 }
 
 async function handleTabCreated(tab) {
-    if (!sidebarReady || isCreatingSpace || isOpeningBookmark || tab.pinned || tab.windowId !== currentWindow?.id) return;
+    if (!sidebarReady || isCreatingSpace || openingBookmark() || tab.pinned || tab.windowId !== currentWindow?.id) return;
     await pendingSpaceSaves;
     const next = await spaceRequest('get');
     await adoptStoredSpaces(next);
@@ -3932,7 +3896,7 @@ function handleTabUpdate(tabId, changeInfo, tab) {
     if (changeInfo.pinned === false && releasingFavoriteTabs.has(tabId)) return;
     const faviconChanged = changeInfo.favIconUrl !== undefined;
     if (faviconChanged) invalidateSidebarFavicons(tab.url);
-    if (isOpeningBookmark) {
+    if (openingBookmark()) {
         return;
     }
     chrome.windows.getCurrent({ populate: false }, async (currentWindow) => {
@@ -3962,6 +3926,9 @@ function handleTabUpdate(tabId, changeInfo, tab) {
                     // runtime binding (remove the tab-id from the space arrays + pinned state)
                     // so the favorite persists as an unrealized bookmark and re-binds on unpin.
 
+                    const spaceRowSelector = `.tab[data-tab-id="${tabId}"]`;
+                    const wasSpacePin = Boolean(document.querySelector(spaceRowSelector)?.dataset.bookmarkId) ||
+                        spaces.some(space => space.spaceBookmarks.includes(tabId));
                     // Remove tab from all spaces data when it becomes pinned
                     spaces.forEach(space => {
                         space.spaceBookmarks = space.spaceBookmarks.filter(id => id !== tabId);
@@ -3970,11 +3937,15 @@ function handleTabUpdate(tabId, changeInfo, tab) {
                     await Utils.removePinnedTabState(tabId);
                     saveSpaces();
                     editorSessions.dispose('tab', tabId);
-                    const spaceRow = document.querySelector(`.tab[data-tab-id="${tabId}"]`);
+                    const spaceRow = document.querySelector(spaceRowSelector);
                     if (spaceRow) {
                         disposeEditorsInElement(spaceRow);
                         spaceRow.remove();
                     }
+                    // Membership already reflects the native pin in this sidebar,
+                    // so adopting its storage write may skip rendering. Rebuild
+                    // the bookmark projection to reveal the saved-only row.
+                    if (wasSpacePin) scheduleBookmarkRefresh();
                 } else {
                     try {
                         await moveTabToSpace(tabId, activeSpaceId, false /* pinned */);
@@ -4348,7 +4319,11 @@ async function moveTabToSpace(tabId, spaceId, pinned = false, openerTabId = null
 }
 
 // The bookmark is the durable favorite, so move it before reassigning any live tab that uses it.
-async function moveFavoriteToSpace(tab, tabElement, spaceId) {
+function moveFavoriteToSpace(tab, tabElement, spaceId) {
+    return withSpacePinMoves(() => moveFavoriteBookmarkAndTabs(tab, tabElement, spaceId));
+}
+
+async function moveFavoriteBookmarkAndTabs(tab, tabElement, spaceId) {
     const target = spaces.find(s => s.id === spaceId);
     const source = tab.id
         ? ownerOf(spaces, tab.id)
@@ -4367,6 +4342,7 @@ async function moveFavoriteToSpace(tab, tabElement, spaceId) {
         tabElement.remove();
     }
     for (const id of boundTabIds) await moveTabToSpace(id, target.id, true);
+    await pendingSpaceSaves;
 }
 
 // A favorite can be open in several windows, and each of those tabs follows its bookmark.

@@ -4,7 +4,8 @@ import { Logger } from './logger.js';
 import { isPracticeUrl } from './tour-practice.js';
 import { syncSpaceGroups } from './tab-group-sync.js';
 import { LocalStorage } from './localstorage.js';
-import { getSpaceBookmarkFolder, isFolderInBookmarkRoot } from './space-bookmarks.js';
+import { getMovedPinPlacements, getSpaceBookmarkById, getSpaceBookmarkFolder, isFolderInBookmarkRoot, removeSpacePin, withSpacePinMoves } from './space-bookmarks.js';
+import { Utils } from './utils.js';
 import { APPEARANCE_THEME_KEY, DEFAULT_SPACE_COLOR, LIGHT_SPACE_COLOR, isAppearanceTheme } from './space-colors.js';
 import { boundRestoreRecords, matchStartupRestores, restoreLifetime, restoreUrl } from './space-restore.js';
 
@@ -67,6 +68,8 @@ export class SpaceStore {
         this.chain = Promise.resolve();
         this.initialized = false;
         this.restoredDestinations = new Map();
+        this.removedBookmarkIds = new Set();
+        this.movedBookmarkIds = new Set();
     }
     enqueue(operation) {
         const pending = this.chain.then(operation);
@@ -453,12 +456,38 @@ export class SpaceStore {
         this.failureCode = null;
         chrome.runtime?.sendMessage?.({ type: 'spaceStoreStatus', code: null })?.catch?.(() => {});
     }
-    async persist() {
+    async persist({ bookmarkEventsOnly = false, restorePins = null } = {}) {
+        const canSkip = (bookmarkEventsOnly || restorePins) && !this.persistencePending && !this.persistenceFailed;
         clearTimeout(this.persistenceTimer);
         this.persistenceTimer = null;
         this.persistencePending = true;
         try {
-            await this.writeSnapshot();
+            const snapshot = () => this.writeSnapshot({ canSkip, restorePins });
+            let written;
+            try { written = await snapshot(); }
+            catch (error) {
+                if (!restorePins || error.code !== 'space_storage_unavailable') throw error;
+                // Only Undo retries the uncommitted local batch. The next
+                // attempt rereads eligibility and never recreates bookmarks.
+                written = await snapshot();
+            }
+            if (written) {
+                try { await this.writeSessionSnapshot(); }
+                catch (error) {
+                    if (!restorePins) throw error;
+                    // All eligible bindings already committed together. Retry
+                    // only the session projection, not the local attachments.
+                    try { await this.writeSessionSnapshot(); }
+                    catch (failure) {
+                        this.persistencePending = false;
+                        this.persistenceFailed = true;
+                        this.reportFailure(failure);
+                        return;
+                    }
+                }
+                try { await syncSpaceGroups(this.spaces, this.active); }
+                catch (error) { Logger.warn('Tab group sync deferred:', error); }
+            }
             this.persistencePending = false;
             this.persistenceFailed = false;
             this.clearFailure('space_storage_unavailable');
@@ -467,7 +496,7 @@ export class SpaceStore {
             throw error;
         }
     }
-    async writeSnapshot() {
+    async writeSnapshot({ canSkip, restorePins }) {
         const tabs = new Map((await chrome.tabs.query({})).map(t => [t.id, t]));
         this.pruneRestoreQueue();
         for (const [id, state] of this.restoreWindows) {
@@ -479,6 +508,20 @@ export class SpaceStore {
             if (!tabs.has(id) || !hasStartupRecords) this.startupPending.delete(id);
         }
         if (!this.startupPending.size) this.restoreQueue = this.restoreQueue.filter(record => record.source !== 'startup');
+        return Utils.withPinnedTabStates(() => this.writeLocalSnapshot(tabs, { canSkip, restorePins }));
+    }
+    async writeSessionSnapshot() {
+        await storageCall(() => chrome.storage.session.set({
+            spaceSession: true, activeSpaces: this.active, lastActiveSpaceId: this.lastActiveSpaceId,
+            spaceRestoreQueue: this.restoreQueue, spaceRestoreWindows: [...this.restoreWindows],
+            spaceKnownWindows: [...this.knownWindows], spaceStartupPending: [...this.startupPending],
+            restoredTabRanks: [...this.restoredRanks],
+            // The existing tab snapshot already holds its destination. Persist only IDs.
+            pendingRestoredTabs: [...this.restoredDestinations.keys()].filter(id =>
+                this.snapshotByTab.get(id)?.url === this.restoredDestinations.get(id))
+        }));
+    }
+    async writeLocalSnapshot(tabs, { canSkip, restorePins }) {
         const metadata = this.resetTabMetadata ? {} : await storageCall(() =>
             chrome.storage.local.get(['pinnedTabStatesById', 'tabNameOverridesById']));
         const pinnedStates = metadata.pinnedTabStatesById || {};
@@ -488,9 +531,72 @@ export class SpaceStore {
             if (record.pinnedState && !pinnedStates[record.tabId]) pinnedStates[record.tabId] = record.pinnedState;
             if (record.nameOverride && !overrides[record.tabId]) overrides[record.tabId] = record.nameOverride;
         }
+        const detachedBookmarks = new Set(this.removedBookmarkIds);
+        const relocations = new Map();
+        if (this.movedBookmarkIds.size) {
+            const boundIds = new Set([
+                ...Object.values(pinnedStates),
+                ...this.restoreQueue.map(record => record.pinnedState),
+                ...[...this.snapshotByTab.values()].map(record => record.pinnedState),
+            ].map(state => state?.bookmarkId).filter(id => id && !detachedBookmarks.has(id)));
+            for (const [id, destination] of await getMovedPinPlacements(this.spaces, boundIds, this.movedBookmarkIds)) {
+                if (destination === null) detachedBookmarks.add(id);
+                else relocations.set(id, destination);
+            }
+        }
+        const isDetached = state => detachedBookmarks.has(state?.bookmarkId);
+        const detachedBindings = new Set();
+        for (const [id, state] of Object.entries(pinnedStates)) {
+            if (!isDetached(state)) continue;
+            detachedBindings.add(Number(id));
+            delete pinnedStates[id];
+        }
+        const nextSpaces = detachedBindings.size || relocations.size || restorePins ? clone(this.spaces) : this.spaces;
+        let relocated = false;
+        if (detachedBindings.size) {
+            for (const space of nextSpaces) {
+                space.spaceBookmarks = space.spaceBookmarks.filter(id => {
+                    if (!detachedBindings.has(id)) return true;
+                    if (tabs.has(id) && !space.temporaryTabs.includes(id)) space.temporaryTabs.push(id);
+                    return false;
+                });
+            }
+        }
+        if (relocations.size) {
+            for (const source of nextSpaces) {
+                source.spaceBookmarks = source.spaceBookmarks.filter(id => {
+                    const destination = relocations.get(pinnedStates[id]?.bookmarkId);
+                    if (!tabs.has(id) || !destination || source.id === destination) return true;
+                    const target = nextSpaces.find(space => space.id === destination);
+                    if (!target.spaceBookmarks.includes(id)) target.spaceBookmarks.push(id);
+                    if (source.lastTab === id) delete source.lastTab;
+                    relocated = true;
+                    return false;
+                });
+            }
+        }
+        const reconcileRestore = record => {
+            if (isDetached(record.pinnedState)) {
+                const { pinnedState: _removed, ...rest } = record;
+                return { ...rest, section: 'temporaryTabs' };
+            }
+            const destination = relocations.get(record.pinnedState?.bookmarkId);
+            return record.section === 'spaceBookmarks' && destination && destination !== record.spaceId
+                ? { ...record, spaceId: destination } : record;
+        };
+        const hasPlacementChanges = detachedBookmarks.size || relocations.size;
+        const nextRestoreQueue = hasPlacementChanges ? this.restoreQueue.map(reconcileRestore) : this.restoreQueue;
+        const restoreChanged = hasPlacementChanges && (nextRestoreQueue.some((record, index) => record !== this.restoreQueue[index]) ||
+            [...this.snapshotByTab.values()].some(record => reconcileRestore(record) !== record));
+        const attached = restorePins && await this.attachRestoredPins(nextSpaces, pinnedStates, restorePins);
+        if (canSkip && !detachedBindings.size && !relocated && !restoreChanged && !attached) {
+            this.removedBookmarkIds.clear();
+            this.movedBookmarkIds.clear();
+            return false;
+        }
         const snapshot = [];
         const liveIds = new Set();
-        for (const space of this.spaces) for (const section of sections) {
+        for (const space of nextSpaces) for (const section of sections) {
             space[section] = [...new Set(space[section])].filter(id => tabs.has(id));
             space[section].forEach((id, order) => {
                 const tab = tabs.get(id);
@@ -507,28 +613,78 @@ export class SpaceStore {
         this.liveDetails = tabs;
         const nextSnapshot = boundRestoreRecords(snapshot);
         // A removal callback can be queued while tabs.query is in flight.
-        this.previousSnapshotByTab = this.snapshotByTab;
-        this.snapshotByTab = new Map(nextSnapshot.map(record => [record.tabId, record]));
+        const writeMetadata = this.resetTabMetadata || this.restoredMetadata.length;
         await storageCall(() => chrome.storage.local.set({
-            spaces: clone(this.spaces), spaceModelVersion: 2, spaceTabSnapshot: nextSnapshot,
+            spaces: clone(nextSpaces), spaceModelVersion: 2, spaceTabSnapshot: nextSnapshot,
             lastActiveSpaceId: this.lastActiveSpaceId,
-            ...(this.resetTabMetadata || this.restoredMetadata.length ?
-                { pinnedTabStatesById: pinnedStates, tabNameOverridesById: overrides } : {})
+            ...(writeMetadata || detachedBindings.size || attached ? { pinnedTabStatesById: pinnedStates } : {}),
+            ...(writeMetadata ? { tabNameOverridesById: overrides } : {})
         }));
+        this.previousSnapshotByTab = hasPlacementChanges
+            ? new Map([...this.snapshotByTab].map(([id, record]) => [id, reconcileRestore(record)])) : this.snapshotByTab;
+        this.snapshotByTab = new Map(nextSnapshot.map(record => [record.tabId, record]));
+        this.spaces = nextSpaces;
+        this.restoreQueue = nextRestoreQueue;
+        this.removedBookmarkIds.clear();
+        this.movedBookmarkIds.clear();
         this.restoredMetadata = [];
         this.resetTabMetadata = false;
-        await storageCall(() => chrome.storage.session.set({
-            spaceSession: true, activeSpaces: this.active, lastActiveSpaceId: this.lastActiveSpaceId,
-            spaceRestoreQueue: this.restoreQueue, spaceRestoreWindows: [...this.restoreWindows],
-            spaceKnownWindows: [...this.knownWindows], spaceStartupPending: [...this.startupPending],
-            restoredTabRanks: [...this.restoredRanks],
-            // The existing tab snapshot already holds its destination. Persist only IDs.
-            pendingRestoredTabs: [...this.restoredDestinations.keys()].filter(id =>
-                this.snapshotByTab.get(id)?.url === this.restoredDestinations.get(id))
-        }));
-        try { await syncSpaceGroups(this.spaces, this.active); }
-        catch (error) { Logger.warn('Tab group sync deferred:', error); }
+        return true;
     }
+    async attachRestoredPins(spaces, pinnedStates, bindings) {
+        const bySpace = new Map(spaces.map(space => [space.id, space]));
+        const bookmarksBySpace = new Map();
+        let attached = false;
+        // Membership positions are independent of the native bookmark order.
+        for (const { tabId, spaceId, fromSpaceId, index, bookmarkId } of [...bindings].sort((a, b) => a.index - b.index)) {
+            const source = bySpace.get(fromSpaceId);
+            const target = bySpace.get(spaceId);
+            if (!target || !source?.temporaryTabs.includes(tabId) || pinnedStates[tabId]?.bookmarkId) continue;
+            if (!bookmarksBySpace.has(spaceId)) bookmarksBySpace.set(spaceId, new Map());
+            const bookmarks = bookmarksBySpace.get(spaceId);
+            if (!bookmarks.has(bookmarkId)) bookmarks.set(bookmarkId, await getSpaceBookmarkById(target, bookmarkId));
+            const bookmark = bookmarks.get(bookmarkId);
+            const tab = bookmark && await getLiveTab(tabId);
+            if (!tab || tab.pinned) continue;
+            pinnedStates[tabId] = { bookmarkId: bookmark.id, pinnedUrl: bookmark.url };
+            source.temporaryTabs = source.temporaryTabs.filter(id => id !== tabId);
+            target.spaceBookmarks.splice(Math.max(0, index), 0, tabId);
+            attached = true;
+        }
+        return attached;
+    }
+    removeSavedPin({ spaceId, bookmarkId, tabId, windowId }) {
+        return this.run(async () => {
+            const space = this.spaces.find(item => item.id === spaceId);
+            if (!space || typeof bookmarkId !== 'string') return {};
+            const removed = await Utils.withPinnedTabStates(async () => {
+                const bindings = await storageCall(() => Utils.getPinnedTabStates());
+                const tabs = await chrome.tabs.query({ pinned: false });
+                const live = new Map(tabs.filter(tab => !tab.pinned).map(tab => [tab.id, tab]));
+                if (tabId !== undefined && (!space.spaceBookmarks.includes(tabId) ||
+                    bindings[tabId]?.bookmarkId !== bookmarkId || live.get(tabId)?.windowId !== windowId || !live.has(tabId))) return null;
+                const relatedTabs = space.spaceBookmarks.flatMap((id, index) =>
+                    live.has(id) && bindings[id]?.bookmarkId === bookmarkId ? [{ id, index, spaceId }] : []);
+                const bookmark = await removeSpacePin(space, { bookmarkId });
+                return bookmark && { ...bookmark, spaceId, relatedTabs };
+            });
+            if (!removed) return {};
+            this.removedBookmarkIds.add(bookmarkId);
+            try {
+                await this.persist();
+            } catch (error) {
+                // Native deletion already committed. Keep its recovery payload,
+                // even if local state or the follow-up session write failed.
+                this.reportFailure(error);
+                this.schedulePersistence();
+            }
+            return { removed, spaces: clone(this.spaces) };
+        }).catch(error => {
+            this.reportFailure(error);
+            throw error;
+        });
+    }
+
     async dispatch(message) {
         return this.run(async () => {
             switch (message.action) {
@@ -586,6 +742,12 @@ export class SpaceStore {
                     this.active[message.windowId] = message.spaceId;
                     this.lastActiveSpaceId = message.spaceId;
                     break;
+                case 'restoreFavoriteTabs': {
+                    const restorePins = (Array.isArray(message.bindings) ? message.bindings : []).filter(binding => binding && Number.isInteger(binding.tabId) &&
+                        Number.isInteger(binding.index) && typeof binding.bookmarkId === 'string');
+                    if (restorePins.length) await this.persist({ restorePins });
+                    return clone(this.spaces);
+                }
                 case 'assignRestored': {
                     const tab = await getLiveTab(message.tabId);
                     if (!tab) throw new Error('The reopened tab is unavailable.');
@@ -633,6 +795,26 @@ export class SpaceStore {
         const handle = operation => this.run(async () => {
             if (await operation() !== false) this.schedulePersistence();
         }).catch(error => this.reportFailure(error));
+        chrome.bookmarks.onMoved?.addListener((id, { parentId, oldParentId }) => {
+            if (parentId === oldParentId) return;
+            // Acquire outside the Space queue: a sidebar holding this lock may
+            // still need to send its membership patch to this worker.
+            return withSpacePinMoves(() => this.run(async () => {
+                this.movedBookmarkIds.add(id);
+                await this.persist({ bookmarkEventsOnly: true });
+            })).catch(error => this.reportFailure(error));
+        });
+        chrome.bookmarks.onRemoved?.addListener((id, { node } = {}) => this.run(async () => {
+            const stack = [node];
+            this.removedBookmarkIds.add(id);
+            while (stack.length) {
+                const item = stack.pop();
+                if (!item) continue;
+                if (item.url) this.removedBookmarkIds.add(item.id);
+                if (item.children) stack.push(...item.children);
+            }
+            await this.persist({ bookmarkEventsOnly: true });
+        }).catch(error => this.reportFailure(error)));
         chrome.tabs.onCreated.addListener(tab => handle(async () => {
             if (!this.track(tab, undefined, true)) await this.routeTab(tab);
         }));

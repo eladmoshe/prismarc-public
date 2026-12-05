@@ -26,6 +26,12 @@
 - **Pin beside a folder.** If the top level of your Space pins contains only folders, drag a tab onto **Pin outside folder** above the first folder. To put it inside a folder instead, drop it on that folder.
 - **Clear out old tabs.** Use **Clean** to preview which temporary tabs will close and undo a cleanup if needed. Turn on **Auto-archive** to close idle tabs and restore them later from **Archived Tabs**.
 
+### Reopen a Favorite
+
+To reopen the same saved Favorite after closing its tab, click its original tile in the sidebar. This opens the saved address without restoring the tab’s back and forward history.
+
+Chrome’s **Recently Closed** list or reopen shortcut (**Command+Shift+T** on macOS, **Ctrl+Shift+T** on Windows and Linux) can restore a pinned Chrome tab with its history. PrismArc may add it as another Favorite in the active Space. If that happens, the original Favorite stays closed, and clicking its tile can open a second tab. PrismArc can’t reliably identify the original Favorite from the restored tab, so it doesn’t match by address or offer a way to reconnect the tab to the original tile.
+
 ## Get back to the right page
 
 | Quick Switcher | Recent Tabs on macOS |

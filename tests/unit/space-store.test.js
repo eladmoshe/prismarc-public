@@ -5,6 +5,7 @@ import { syncSpaceGroups } from '../../tab-group-sync.js';
 import { DEFAULT_SPACE_COLOR, LIGHT_SPACE_COLOR } from '../../space-colors.js';
 import { Utils } from '../../utils.js';
 import { restoreLifetime } from '../../space-restore.js';
+import { restoreSpacePinBatch } from '../../space-bookmarks.js';
 
 let local, session, tabs, mutations, groups;
 const area = data => ({
@@ -34,10 +35,389 @@ beforeEach(() => {
             group: async args => { mutations.push(['group', args]); const id = args.groupId ?? 100 + groups.length; if (!groups.some(g => g.id === id)) groups.push({ id, windowId: 1 }); tabs.filter(t => args.tabIds.includes(t.id)).forEach(t => t.groupId = id); return id; },
             move: async (...args) => mutations.push(['move', ...args]) },
         tabGroups: { onRemoved: event(), onUpdated: event(), query: async () => groups, update: async (id, attrs) => { mutations.push(['update', id, attrs]); Object.assign(groups.find(g => g.id === id), attrs); } },
-        bookmarks: { search: async () => [{ id: 'root' }], get: async id => id === 'root' ? [{ id, title: 'Arcify' }] : [],
+        bookmarks: { onRemoved: event(), onMoved: event(), search: async () => [{ id: 'root' }], get: async id => id === 'root' ? [{ id, title: 'Arcify' }] : [],
             getChildren: async () => [], create: async ({ title }) => ({ id: title, title }) }
     };
 });
+
+function sharedBookmarkFixture() {
+    const url = tabs[0].url;
+    tabs[1].url = url;
+    tabs.push({ ...tabs[1], id: 3, windowId: 2, index: 0 });
+    local.spaces[0].spaceBookmarks = [1, 2, 3];
+    local.spaces[0].temporaryTabs = [];
+    local.spaces[1].temporaryTabs = [];
+    local.pinnedTabStatesById = {
+        1: { bookmarkId: 'other-pin', pinnedUrl: url },
+        2: { bookmarkId: 'removed-pin', pinnedUrl: url },
+        3: { bookmarkId: 'removed-pin', pinnedUrl: url },
+    };
+    const parent = { id: 'a', parentId: 'root', title: 'a' };
+    const bookmark = { id: 'removed-pin', parentId: 'a', index: 1, title: 'Removed', url };
+    const other = { ...bookmark, id: 'other-pin', index: 0, title: 'Other' };
+    const get = chrome.bookmarks.get;
+    let bookmarks = [other, bookmark];
+    chrome.bookmarks.get = async id => id === 'a' ? [parent] : get(id);
+    chrome.bookmarks.getChildren = async id => id === 'a' ? bookmarks : id === 'root' ? [parent] : [];
+    chrome.bookmarks.remove = async id => {
+        const node = bookmarks.find(item => item.id === id);
+        assert.ok(node);
+        bookmarks = bookmarks.filter(item => item.id !== id);
+        chrome.bookmarks.onRemoved.emit(id, { node, parentId: node.parentId });
+    };
+    let nextBookmark = 0;
+    chrome.bookmarks.create = async data => {
+        const node = { ...data, id: `restored-${++nextBookmark}` };
+        bookmarks.splice(node.index ?? bookmarks.length, 0, node);
+        return node;
+    };
+    return { bookmark, other };
+}
+
+const undoPins = (store, removed) => restoreSpacePinBatch(removed, bindings =>
+    store.dispatch({ action: 'restoreFavoriteTabs', bindings }));
+
+test('removing a saved Space pin demotes all live bindings and records their positions for Undo', async () => {
+    const { bookmark, other } = sharedBookmarkFixture();
+    const store = new SpaceStore();
+    store.install();
+    const { removed } = await store.removeSavedPin({ spaceId: 'a', bookmarkId: bookmark.id });
+    assert.deepEqual(removed, { spaceId: 'a', parentId: 'a', index: 1, title: bookmark.title, url: bookmark.url,
+        relatedTabs: [{ id: 2, index: 1, spaceId: 'a' }, { id: 3, index: 2, spaceId: 'a' }] });
+    await store.run(() => store.persist()); // Drain the native event from the explicit delete.
+    assert.deepEqual(await chrome.bookmarks.getChildren('a'), [other]);
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1]);
+    assert.deepEqual(local.spaces[0].temporaryTabs, [2, 3]);
+    assert.deepEqual(local.pinnedTabStatesById, { 1: { bookmarkId: other.id, pinnedUrl: other.url } });
+    assert.deepEqual(tabs.map(tab => [tab.id, tab.windowId]), [[1, 1], [2, 1], [3, 2]]);
+    assert.ok(local.spaceTabSnapshot.filter(record => record.tabId !== 1).every(record =>
+        record.section === 'temporaryTabs' && !record.pinnedState));
+});
+
+test('live Unpin captures both windows; Undo skips closed, reassigned and newly pinned exact former tabs', async () => {
+    const { bookmark, other } = sharedBookmarkFixture();
+    for (const id of [4, 5, 6, 7]) {
+        tabs.push({ ...tabs[1], id, index: id });
+        local.spaces[0].spaceBookmarks.push(id);
+        local.pinnedTabStatesById[id] = { bookmarkId: bookmark.id, pinnedUrl: bookmark.url };
+    }
+    const store = new SpaceStore();
+    store.install();
+    const { removed } = await store.removeSavedPin({ spaceId: 'a', bookmarkId: bookmark.id, tabId: 3, windowId: 2 });
+    assert.deepEqual(removed.relatedTabs.map(tab => tab.id), [2, 3, 4, 5, 6, 7]);
+    tabs = tabs.filter(tab => tab.id !== 4);
+    await store.dispatch({ action: 'assign', tabId: 5, spaceId: 'b', pinned: false });
+    tabs.find(tab => tab.id === 6).pinned = true;
+    await Utils.setPinnedTabState(7, { bookmarkId: other.id, pinnedUrl: other.url });
+    await undoPins(store, [removed]);
+    const siblings = await chrome.bookmarks.getChildren('a');
+    assert.deepEqual(siblings, [other, { ...bookmark, id: 'restored-1' }]);
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 3]);
+    assert.deepEqual(local.spaces[1].temporaryTabs, [5]);
+    assert.deepEqual(Object.fromEntries(Object.entries(local.pinnedTabStatesById).map(([id, state]) => [id, state.bookmarkId])),
+        { 1: other.id, 2: 'restored-1', 3: 'restored-1', 7: other.id });
+});
+
+test('bulk Undo restores independent shared pin siblings and their original tab order', async () => {
+    const { bookmark, other } = sharedBookmarkFixture();
+    tabs.push({ ...tabs[2], id: 4, index: 1 });
+    local.spaces[0].spaceBookmarks.splice(2, 0, 4);
+    local.pinnedTabStatesById[4] = { bookmarkId: other.id, pinnedUrl: other.url };
+    const store = new SpaceStore();
+    store.install();
+    const indexes = new Map(local.spaces[0].spaceBookmarks.map((id, index) => [id, index]));
+    const remove = async (pin, tabId) => {
+        const { removed } = await store.removeSavedPin({ spaceId: 'a', bookmarkId: pin.id, tabId, windowId: 2 });
+        return { ...removed, index: pin.index, relatedTabs: removed.relatedTabs.map(tab => ({ ...tab, index: indexes.get(tab.id) })) };
+    };
+    const first = await remove(other, 4);
+    const second = await remove(bookmark, 3);
+    await undoPins(store, [first, second]);
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 4, 3]);
+    assert.deepEqual((await chrome.bookmarks.getChildren('a')).map(pin => pin.title), [other.title, bookmark.title]);
+    assert.deepEqual(Object.fromEntries(Object.entries(local.pinnedTabStatesById).map(([id, state]) => [id, state.bookmarkId])),
+        { 1: 'restored-1', 2: 'restored-2', 3: 'restored-2', 4: 'restored-1' });
+});
+
+for (const area of ['local', 'session']) {
+    test(`native deletion still delivers usable Undo after a ${area} write fails`, async () => {
+        const { bookmark, other } = sharedBookmarkFixture();
+        const store = new SpaceStore();
+        store.install();
+        await store.dispatch({ action: 'get', discoverBookmarks: false });
+        const write = chrome.storage[area].set;
+        let failed = false;
+        chrome.storage[area].set = async values => {
+            if (!failed) { failed = true; throw new Error(`Synthetic ${area} write failure`); }
+            return write(values);
+        };
+        const { removed } = await store.removeSavedPin({ spaceId: 'a', bookmarkId: bookmark.id });
+        assert.ok(failed);
+        assert.deepEqual(await chrome.bookmarks.getChildren('a'), [other]);
+        assert.deepEqual(removed.relatedTabs.map(tab => tab.id), [2, 3]);
+        await undoPins(store, [removed]);
+        assert.deepEqual(await chrome.bookmarks.getChildren('a'), [other, { ...bookmark, id: 'restored-1' }]);
+        assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 3]);
+        assert.equal(local.pinnedTabStatesById[2].bookmarkId, 'restored-1');
+        assert.equal(local.pinnedTabStatesById[3].bookmarkId, 'restored-1');
+        await store.run(() => store.persist());
+    });
+}
+
+for (const failureArea of ['local', 'session']) {
+    test(`Undo completes all eligible exact-ID rebindings after a one-shot ${failureArea} write failure`, async () => {
+        const { bookmark, other } = sharedBookmarkFixture();
+        const store = new SpaceStore();
+        store.install();
+        const { removed } = await store.removeSavedPin({ spaceId: 'a', bookmarkId: bookmark.id, tabId: 3, windowId: 2 });
+        await store.chain;
+        const attempts = { local: 0, session: 0 };
+        for (const area of ['local', 'session']) {
+            const write = chrome.storage[area].set;
+            chrome.storage[area].set = async values => {
+                attempts[area]++;
+                if (area === failureArea && attempts[area] === 1) {
+                    assert.deepEqual(local.spaces[0].spaceBookmarks, area === 'local' ? [1] : [1, 2, 3]);
+                    throw new Error(`Synthetic ${area} failure during Undo`);
+                }
+                return write(values);
+            };
+        }
+        await undoPins(store, [removed]);
+        assert.deepEqual(attempts, { local: failureArea === 'local' ? 2 : 1, session: failureArea === 'session' ? 2 : 1 });
+        assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 3]);
+        assert.deepEqual(local.spaces[0].temporaryTabs, []);
+        assert.deepEqual((await chrome.bookmarks.getChildren('a')).map(pin => pin.id), [other.id, 'restored-1']);
+        assert.deepEqual(Object.fromEntries(Object.entries(local.pinnedTabStatesById).map(([id, state]) => [id, state.bookmarkId])),
+            { 1: other.id, 2: 'restored-1', 3: 'restored-1' });
+    });
+}
+
+for (const failureArea of ['local', 'session']) {
+    test(`Undo bounds prolonged ${failureArea} failure without recreating or deleting the recovered bookmark`, async () => {
+        const { bookmark, other } = sharedBookmarkFixture();
+        const store = new SpaceStore();
+        store.install();
+        const { removed } = await store.removeSavedPin({ spaceId: 'a', bookmarkId: bookmark.id });
+        await store.chain;
+        const attempts = { local: 0, session: 0 };
+        let bindings;
+        for (const area of ['local', 'session']) {
+            const write = chrome.storage[area].set;
+            chrome.storage[area].set = async values => {
+                attempts[area]++;
+                if (area === failureArea) throw new Error(`Prolonged ${area} failure during Undo`);
+                return write(values);
+            };
+        }
+        const undo = restoreSpacePinBatch([removed], requested => {
+            bindings = requested;
+            return store.dispatch({ action: 'restoreFavoriteTabs', bindings });
+        });
+        if (failureArea === 'local') await assert.rejects(undo, { code: 'space_storage_unavailable' });
+        else await undo;
+        assert.deepEqual(attempts, failureArea === 'local' ? { local: 2, session: 0 } : { local: 1, session: 2 });
+        assert.deepEqual(local.spaces[0].spaceBookmarks, failureArea === 'local' ? [1] : [1, 2, 3]);
+        assert.deepEqual((await chrome.bookmarks.getChildren('a')).map(pin => pin.id), [other.id, 'restored-1']);
+        // Once storage recovers, reapplying those exact IDs is safe even if
+        // the whole local batch committed before session storage failed.
+        chrome.storage.local = { ...area(local) };
+        chrome.storage.session = { ...area(session) };
+        await store.dispatch({ action: 'restoreFavoriteTabs', bindings });
+        await store.dispatch({ action: 'restoreFavoriteTabs', bindings });
+        assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 3]);
+        assert.deepEqual((await chrome.bookmarks.getChildren('a')).map(pin => pin.id), [other.id, 'restored-1']);
+    });
+}
+
+test('unrelated native bookmark removals and moves do not rewrite tab snapshot storage', async () => {
+    sharedBookmarkFixture();
+    const store = new SpaceStore();
+    store.install();
+    await store.dispatch({ action: 'get', discoverBookmarks: false });
+    const written = [];
+    for (const area of ['local', 'session']) {
+        const write = chrome.storage[area].set;
+        chrome.storage[area].set = async values => { written.push(area); return write(values); };
+    }
+    chrome.bookmarks.onMoved.emit('other-native', { oldParentId: 'old', parentId: 'new' });
+    chrome.bookmarks.onRemoved.emit('unrelated', { node: { id: 'unrelated', url: 'https://example.test/' } });
+    await store.chain;
+    assert.deepEqual(written, []);
+});
+
+test('external bookmark deletion demotes only the exact binding read after concurrent writes', async () => {
+    const { bookmark, other } = sharedBookmarkFixture();
+    const store = new SpaceStore();
+    store.install();
+    await store.dispatch({ action: 'get', discoverBookmarks: false });
+    await chrome.bookmarks.remove(bookmark.id);
+    const changed = { bookmarkId: 'rebound-pin', pinnedUrl: bookmark.url };
+    // A sidebar can replace a binding after Chrome removes the old bookmark but
+    // before the worker publishes the new snapshot. It must not be cleared.
+    await Utils.setPinnedTabState(3, changed);
+    await store.run(() => store.persist());
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 3]);
+    assert.deepEqual(local.spaces[0].temporaryTabs, [2]);
+    assert.deepEqual(local.pinnedTabStatesById, { 1: { bookmarkId: other.id, pinnedUrl: other.url }, 3: changed });
+    assert.equal(await Utils.setPinnedTabState(3, { bookmarkId: 'undo-pin', pinnedUrl: other.url },
+        { onlyIfUnbound: true }), false);
+    assert.deepEqual(local.pinnedTabStatesById[3], changed);
+});
+
+test('native reparenting transfers the live exact-ID pins into the verified destination Space', async () => {
+    const { bookmark, other } = sharedBookmarkFixture();
+    const get = chrome.bookmarks.get;
+    const children = chrome.bookmarks.getChildren;
+    const work = { id: 'b', parentId: 'root', title: 'b' };
+    const nested = { id: 'nested', parentId: 'b', title: 'Nested' };
+    let parentId = 'a';
+    chrome.bookmarks.get = async id => id === 'b' ? [work] : id === 'nested' ? [nested] :
+        id === bookmark.id ? [{ ...bookmark, parentId }] : get(id);
+    chrome.bookmarks.getChildren = async id => id === 'root' ? [...await children(id), work] : children(id);
+    const store = new SpaceStore();
+    store.install();
+    await store.dispatch({ action: 'get', discoverBookmarks: false });
+    const emitMove = () => chrome.bookmarks.onMoved.emit(bookmark.id, { oldParentId: 'a', parentId: 'nested' });
+
+    // An old move announcement is not authority if a rollback restored the old parent.
+    emitMove();
+    await store.chain;
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 3]);
+    parentId = 'nested';
+    emitMove();
+    await store.chain;
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1]);
+    assert.deepEqual(local.spaces[1].spaceBookmarks, [2, 3]);
+    assert.ok(local.spaces.every(space => !space.temporaryTabs.length));
+    assert.deepEqual(local.pinnedTabStatesById, {
+        1: { bookmarkId: other.id, pinnedUrl: other.url },
+        2: { bookmarkId: bookmark.id, pinnedUrl: bookmark.url },
+        3: { bookmarkId: bookmark.id, pinnedUrl: bookmark.url },
+    });
+    assert.deepEqual(tabs.map(tab => [tab.id, tab.windowId]), [[1, 1], [2, 1], [3, 2]]);
+});
+
+test('moving an exact bookmark outside managed Spaces detaches its live and dormant tabs without altering bookmarks', async () => {
+    const { bookmark, other } = sharedBookmarkFixture();
+    const get = chrome.bookmarks.get;
+    const outside = { ...bookmark, parentId: 'bookmark-bar', index: 0 };
+    const nodes = {
+        [bookmark.id]: outside,
+        [other.id]: other,
+        'bookmark-bar': { id: 'bookmark-bar', parentId: 'tree-root', title: 'Bookmarks Bar' },
+        'tree-root': { id: 'tree-root', title: '' },
+    };
+    let failParentRead = true;
+    chrome.bookmarks.get = async id => {
+        if (id === 'bookmark-bar' && failParentRead) throw new Error('Bookmark read unavailable');
+        return nodes[id] ? [structuredClone(nodes[id])] : get(id);
+    };
+    for (const method of ['update', 'move', 'remove']) {
+        chrome.bookmarks[method] = async () => assert.fail(`reconciliation must not call bookmarks.${method}`);
+    }
+    local.spacePinNameDefaults = { [bookmark.id]: 'Original label' };
+    const store = new SpaceStore();
+    store.install();
+    await store.dispatch({ action: 'get', discoverBookmarks: false });
+    const dormant = { source: 'closed', tabId: 42, windowId: 9, spaceId: 'a', index: 0, order: 4,
+        url: bookmark.url, section: 'spaceBookmarks', expiresAt: Date.now() + restoreLifetime,
+        pinnedState: { bookmarkId: bookmark.id, pinnedUrl: bookmark.url } };
+    const dormantTwin = { ...dormant, tabId: 43, index: 1, pinnedState: { bookmarkId: other.id, pinnedUrl: other.url } };
+    store.restoreQueue.push(dormant, dormantTwin);
+    const emitMove = () => chrome.bookmarks.onMoved.emit(bookmark.id, { oldParentId: 'a', parentId: 'bookmark-bar' });
+    emitMove();
+    await store.chain;
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 3], 'a failed read does not prove the move is unmanaged');
+    failParentRead = false;
+    emitMove();
+    await store.chain;
+    assert.deepEqual(local.spaces[0].spaceBookmarks, [1]);
+    assert.deepEqual(local.spaces[0].temporaryTabs, [2, 3]);
+    assert.deepEqual(local.pinnedTabStatesById, { 1: { bookmarkId: other.id, pinnedUrl: other.url } });
+    assert.deepEqual(tabs.map(tab => [tab.id, tab.windowId]), [[1, 1], [2, 1], [3, 2]]);
+    const { pinnedState: _binding, ...dormantTab } = dormant;
+    assert.deepEqual(session.spaceRestoreQueue, [{ ...dormantTab, section: 'temporaryTabs' }, dormantTwin]);
+    const fresh = new SpaceStore();
+    const spaces = await fresh.dispatch({ action: 'assign', spaceId: 'b', tabId: 2, pinned: false });
+    assert.deepEqual(spaces[1].temporaryTabs, [2]);
+    assert.deepEqual(await chrome.bookmarks.get(bookmark.id), [outside]);
+    assert.deepEqual(await chrome.bookmarks.get(other.id), [other]);
+    assert.deepEqual(local.spacePinNameDefaults, { [bookmark.id]: 'Original label' });
+});
+
+for (const destination of ['b', 'bookmark-bar']) {
+    test(`a native ancestor-only move reconciles exact descendant pins to ${destination}`, async () => {
+        const { bookmark, other } = sharedBookmarkFixture();
+        const get = chrome.bookmarks.get;
+        const children = chrome.bookmarks.getChildren;
+        const work = { id: 'b', parentId: 'root', title: 'b' };
+        const ancestor = { id: 'ancestor', parentId: 'a', title: 'Ancestor' };
+        const nested = { id: 'nested', parentId: ancestor.id, title: 'Nested' };
+        const alternate = { id: 'alternate', parentId: 'a', title: 'Another Home folder' };
+        const leaf = { ...bookmark, parentId: nested.id };
+        const dormantLeaf = { ...leaf, id: 'dormant-leaf', title: 'Dormant' };
+        const nodes = {
+            b: work, ancestor, nested, alternate, [leaf.id]: leaf, [other.id]: other, [dormantLeaf.id]: dormantLeaf,
+            'bookmark-bar': { id: 'bookmark-bar', parentId: 'chrome-root', title: 'Bookmarks Bar' },
+            'chrome-root': { id: 'chrome-root', title: '' },
+        };
+        let failRead = false;
+        chrome.bookmarks.get = async id => {
+            if (id === nested.id && failRead) throw new Error('Bookmark ancestry unavailable');
+            return nodes[id] ? [structuredClone(nodes[id])] : get(id);
+        };
+        chrome.bookmarks.getChildren = async id => id === 'root' ? [...await children(id), work] : children(id);
+        const store = new SpaceStore();
+        store.install();
+        await store.dispatch({ action: 'get', discoverBookmarks: false });
+        for (const api of ['getTree', 'getSubTree', 'getChildren', 'move', 'remove', 'update']) {
+            chrome.bookmarks[api] = async () => assert.fail(`ancestor reconciliation must not call bookmarks.${api}`);
+        }
+        const dormant = { source: 'closed', tabId: 42, windowId: 9, spaceId: 'a', index: 0, order: 3,
+            url: bookmark.url, section: 'spaceBookmarks', expiresAt: Date.now() + restoreLifetime,
+            pinnedState: { bookmarkId: dormantLeaf.id, pinnedUrl: dormantLeaf.url } };
+        const dormantTwin = { ...dormant, tabId: 43, index: 1, pinnedState: { bookmarkId: other.id, pinnedUrl: other.url } };
+        store.restoreQueue.push(dormant, dormantTwin);
+        const written = [];
+        for (const area of ['local', 'session']) {
+            const write = chrome.storage[area].set;
+            chrome.storage[area].set = async values => { written.push(area); return write(values); };
+        }
+        const move = async parentId => {
+            const oldParentId = ancestor.parentId;
+            ancestor.parentId = parentId;
+            chrome.bookmarks.onMoved.emit(ancestor.id, { parentId, oldParentId });
+            await store.chain;
+        };
+        await move('alternate');
+        assert.deepEqual(written, [], 'reparenting wholly within the same Space should not rewrite snapshots');
+        failRead = true;
+        await move(destination);
+        assert.deepEqual(written, [], 'an unreadable ancestor chain cannot prove a departure');
+        assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 3]);
+        failRead = false;
+        chrome.bookmarks.onMoved.emit(ancestor.id, { parentId: destination, oldParentId: 'alternate' });
+        await store.chain;
+        assert.deepEqual(local.spaces[0].spaceBookmarks, [1]);
+        if (destination === 'b') {
+            assert.deepEqual(local.spaces[1].spaceBookmarks, [2, 3]);
+            assert.deepEqual(local.spaces[0].temporaryTabs, []);
+            assert.equal(local.pinnedTabStatesById[2].bookmarkId, leaf.id);
+            assert.equal(local.pinnedTabStatesById[3].bookmarkId, leaf.id);
+            assert.deepEqual(session.spaceRestoreQueue, [{ ...dormant, spaceId: 'b' }, dormantTwin]);
+        } else {
+            assert.deepEqual(local.spaces[0].temporaryTabs, [2, 3]);
+            assert.deepEqual(Object.keys(local.pinnedTabStatesById), ['1']);
+            const { pinnedState: _binding, ...dormantTab } = dormant;
+            assert.deepEqual(session.spaceRestoreQueue, [{ ...dormantTab, section: 'temporaryTabs' }, dormantTwin]);
+        }
+        assert.equal(local.pinnedTabStatesById[1].bookmarkId, other.id);
+        assert.deepEqual(await chrome.bookmarks.get(leaf.id), [leaf]);
+        assert.deepEqual(await chrome.bookmarks.get(other.id), [other]);
+        assert.deepEqual(tabs.map(tab => [tab.id, tab.windowId]), [[1, 1], [2, 1], [3, 2]]);
+    });
+}
 
 test('Air Traffic settings are ordered, validated, persisted, and protected from stale edits', async () => {
     const store = new SpaceStore();

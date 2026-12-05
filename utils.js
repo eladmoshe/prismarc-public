@@ -187,35 +187,37 @@ const Utils = {
         return states[tabId] || null;
     },
 
-    // Serialization chain for pinnedTabStatesById read-modify-write ops. Without this,
-    // concurrent set/remove callers (e.g. sidebar init's Promise.all over groups) each read
-    // the SAME base object and write it back, so the last write clobbers earlier bindings —
-    // dropping favorites' tab<->bookmark links (B10). Chaining makes each op atomic.
+    // Serialize binding read/modify/write across sidebars and the worker. The
+    // local chain is a fallback when Web Locks are unavailable.
     _pinnedStateChain: Promise.resolve(),
-    _serializePinnedStateOp: function (op) {
+    withPinnedTabStates: function (op) {
+        const locks = globalThis.navigator?.locks;
+        if (locks) return locks.request('pinnedTabStatesById', op);
         const run = this._pinnedStateChain.then(op, op);
         // Keep the chain alive even if an op rejects, so one failure can't wedge the queue.
         this._pinnedStateChain = run.then(() => { }, () => { });
         return run;
     },
 
-    setPinnedTabState: async function (tabId, state) {
+    setPinnedTabState: async function (tabId, state, { onlyIfUnbound = false } = {}) {
         if (!tabId || !state) return;
-        return this._serializePinnedStateOp(async () => {
+        return this.withPinnedTabStates(async () => {
             const states = await this.getPinnedTabStates();
+            if (onlyIfUnbound && states[tabId]?.bookmarkId) return false;
             states[tabId] = {
                 pinnedUrl: state.pinnedUrl || null,
                 bookmarkId: state.bookmarkId || null
             };
             await this.savePinnedTabStates(states);
+            return true;
         });
     },
 
-    removePinnedTabState: async function (tabId) {
+    removePinnedTabState: async function (tabId, { bookmarkId } = {}) {
         if (!tabId) return;
-        return this._serializePinnedStateOp(async () => {
+        return this.withPinnedTabStates(async () => {
             const states = await this.getPinnedTabStates();
-            if (states[tabId]) {
+            if (states[tabId] && (bookmarkId === undefined || states[tabId].bookmarkId === bookmarkId)) {
                 delete states[tabId];
                 await this.savePinnedTabStates(states);
             }
@@ -228,7 +230,7 @@ const Utils = {
     // tab ids (across windows) so multi-window bindings aren't wrongly pruned.
     prunePinnedTabStates: async function (validTabIds) {
         const valid = new Set((validTabIds || []).map(id => String(id)));
-        return this._serializePinnedStateOp(async () => {
+        return this.withPinnedTabStates(async () => {
             const states = await this.getPinnedTabStates();
             let changed = false;
             for (const key of Object.keys(states)) {

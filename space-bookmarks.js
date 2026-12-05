@@ -4,6 +4,61 @@ import { Logger } from './logger.js';
 
 export const SPACE_PIN_NAME_DEFAULTS = 'spacePinNameDefaults';
 
+// Relocation events must wait until an extension-initiated move commits or
+// rolls back. A native move has no sidebar transaction holding this lock.
+export function withSpacePinMoves(operation) {
+    const locks = globalThis.navigator?.locks;
+    return locks ? locks.request('spacePinMoves', operation) : operation();
+}
+
+// Follow current ancestry only for bookmarks already referenced by live or
+// recoverable tabs. Chrome may emit only the moved folder's ID, so check those
+// ancestor paths without walking the native bookmark tree or its subtrees.
+export async function getMovedPinPlacements(spaces, boundIds, movedIds) {
+    const placements = new Map();
+    if (!boundIds.size) return placements;
+    const reads = new Map();
+    const read = id => {
+        if (!reads.has(id)) reads.set(id, chrome.bookmarks.get(id).then(([node]) => node, () => null));
+        return reads.get(id);
+    };
+    const spaceByFolder = new Map(spaces.map(space => [space.bookmarkFolderId, space.id]));
+    const movedFolders = new Set();
+    for (const id of movedIds) {
+        // Relocating a Space's own folder is not an ordinary nested-folder move.
+        if (boundIds.has(id) || spaceByFolder.has(id)) continue;
+        const node = await read(id);
+        if (node && !node.url) movedFolders.add(id);
+    }
+    if (!movedFolders.size && ![...movedIds].some(id => boundIds.has(id))) return placements;
+    const root = await LocalStorage.getArcifyFolder();
+    if (!root) return placements;
+    movedFolders.delete(root.id);
+    for (const id of boundIds) {
+        let affected = movedIds.has(id);
+        if (!affected && !movedFolders.size) continue;
+        const bookmark = await read(id);
+        if (!bookmark?.url) continue;
+        let parentId = bookmark.parentId;
+        const visited = new Set();
+        // A Space ID means managed, null means proven unmanaged. A failed or
+        // incomplete read never proves the bookmark has left its Space.
+        let destination;
+        while (parentId && !visited.has(parentId)) {
+            if (parentId === root.id) { destination = null; break; }
+            visited.add(parentId);
+            if (movedFolders.has(parentId)) affected = true;
+            const parent = await read(parentId);
+            if (!parent || parent.url) break;
+            if (parent.parentId === root.id) { destination = spaceByFolder.get(parent.id); break; }
+            if (parent.parentId == null) { destination = null; break; }
+            parentId = parent.parentId;
+        }
+        if (affected && destination !== undefined) placements.set(id, destination);
+    }
+    return placements;
+}
+
 export function bookmarkPageForTab(tab) {
     const url = tab?.pendingUrl || tab?.url;
     if (!url) return null;
@@ -60,23 +115,22 @@ export async function restoreSpacePin({ parentId, index, title, url, nameDefault
     return bookmark;
 }
 
-export async function restoreSpacePinBatch(removed, restoreTab) {
+export async function restoreSpacePinBatch(removed, restoreTabs) {
     const bindings = [];
     try {
         // Bookmark indices refer to siblings, so insert earlier siblings first.
         for (const item of [...removed].sort((a, b) => a.index - b.index)) {
-            const bookmark = await restoreSpacePin(item);
-            bindings.push({ spaceId: item.spaceId, tabId: item.tabId, index: item.favoriteIndex, bookmark, fromSpaceId: item.fromSpaceId });
+            const { id: bookmarkId } = await restoreSpacePin(item);
+            if (item.tabId) bindings.push({ spaceId: item.spaceId, tabId: item.tabId, index: item.favoriteIndex,
+                bookmarkId, fromSpaceId: item.fromSpaceId ?? item.spaceId });
             for (const { id, index } of item.relatedTabs || []) {
-                bindings.push({ spaceId: item.spaceId, tabId: id, index, bookmark });
+                bindings.push({ spaceId: item.spaceId, tabId: id, index, bookmarkId, fromSpaceId: item.spaceId });
             }
         }
     } finally {
-        // A Space's live pin order spans folders. Bind each recreated bookmark
-        // in that independent order, including those saved before a failure.
-        for (const { spaceId, tabId, index, bookmark, fromSpaceId } of bindings.sort((a, b) => a.index - b.index)) {
-            await restoreTab(spaceId, tabId, index, bookmark, fromSpaceId);
-        }
+        // Even if a later bookmark could not be recreated, attach tabs to the
+        // exact bookmarks already restored, without issuing another creation.
+        if (bindings.length) await restoreTabs(bindings);
     }
 }
 

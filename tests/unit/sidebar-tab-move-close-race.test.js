@@ -54,3 +54,31 @@ test('a destination removed during native lookup leaves the source membership un
     assert.deepEqual(spaces, [original]);
     assert.equal(processingTabMoves.size, 0);
 });
+
+for (const bound of [true, false]) {
+    test(`native pinning ${bound ? 'a bound Space pin refreshes its saved row' : 'a temporary row does not dirty bookmarks'}`, async () => {
+        const spaces = [{ id: 'home', spaceBookmarks: bound ? [9] : [], temporaryTabs: bound ? [] : [9] }];
+        const effects = [];
+        const row = {
+            dataset: bound ? { bookmarkId: '8' } : {},
+            querySelector: () => null,
+            remove: () => effects.push('remove-row'),
+        };
+        let update;
+        const onUpdated = source.slice(source.indexOf('function handleTabUpdate('), source.indexOf('const removingTabIds'));
+        const handler = vm.runInNewContext(`(${onUpdated.trim()})`, {
+            spaces, Logger: { log() {} }, openingBookmark: () => false, isAudioOnlyTabChange: () => false,
+            releasingFavoriteTabs: new Set(), chrome: { windows: { getCurrent: (_, callback) => { update = callback({ id: 1 }); } } },
+            document: { querySelector: () => row }, editorSessions: { dispose() {} }, disposeEditorsInElement() {},
+            Utils: { removePinnedTabState: async id => effects.push(`detach-${id}`) },
+            saveSpaces: () => effects.push('save-membership'),
+            scheduleBookmarkRefresh: () => effects.push('refresh-bookmarks'),
+            updatePinnedFavicons: () => effects.push('refresh-grid'),
+        });
+        handler(9, { pinned: true }, { id: 9, windowId: 1, pinned: true, url: 'https://same.test/' });
+        await update;
+        assert.deepEqual(spaces, [{ id: 'home', spaceBookmarks: [], temporaryTabs: [] }]);
+        assert.deepEqual(effects, ['detach-9', 'save-membership', 'remove-row',
+            ...(bound ? ['refresh-bookmarks'] : []), 'refresh-grid']);
+    });
+}

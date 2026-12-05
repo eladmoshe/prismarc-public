@@ -6,6 +6,7 @@ const PRIVATE_MEMBERSHIP_KEY = 'privateSpaceFavorites';
 const contains = (members, favoriteId) => [...members.values()].some(ids => ids.includes(favoriteId));
 const removeId = (members, favoriteId) => new Map([...members].map(([spaceId, ids]) =>
     [spaceId, ids.filter(id => id !== favoriteId)]));
+const copyOrigin = item => item.copyOriginId ?? item.favoriteId;
 const full = () => new Error(`Favorites is full. You can add up to ${MAX_FAVORITES} to this Space. Remove a Favorite to make room.`);
 
 function addIds(members, spaceId, ids) {
@@ -168,17 +169,19 @@ export class SpaceFavorites {
         if (action === 'copy' || action === 'move') {
             if (spaceId === targetSpaceId) return;
             const alreadyThere = (members.get(targetSpaceId) || []).includes(favoriteId);
-            if (action === 'copy' && (alreadyThere || otherItems.some(tab => tab.baseUrl === item.baseUrl))) return;
+            if (action === 'copy') {
+                if (!group) throw new Error('Favorites in private windows can only stay open in this window.');
+                if (alreadyThere || otherItems.some(tab => copyOrigin(tab) === copyOrigin(item))) return;
+            }
             if (action === 'move' && alreadyThere) {
                 await this.save(new Map(members).set(spaceId, members.get(spaceId).filter(id => id !== favoriteId)), !group);
                 return;
             }
             if (otherItems.length >= MAX_FAVORITES) throw full();
             if (action === 'copy') {
-                if (!group) throw new Error('Favorites in private windows can only stay open in this window.');
                 const id = crypto.randomUUID();
                 const index = (await this.native.list(windowId)).length;
-                this.native.closed.set(id, { favoriteId: id, tabId: null, index, group, baseUrl: item.baseUrl,
+                this.native.closed.set(id, { favoriteId: id, copyOriginId: copyOrigin(item), tabId: null, index, group, baseUrl: item.baseUrl,
                     url: item.baseUrl, title: item.title, closed: true });
                 try { await this.save(addIds(members, targetSpaceId, [id])); }
                 catch (error) { this.native.closed.delete(id); throw error; }

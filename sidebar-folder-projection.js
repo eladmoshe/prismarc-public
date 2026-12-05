@@ -1,6 +1,26 @@
 import { FOLDER_CLOSED_ICON, FOLDER_CLOSED_DOTS_ICON, FOLDER_OPEN_ICON } from './icons.js';
 import { Logger } from './logger.js';
 
+// Active/selection/focus state can change while a fresh projection is being
+// read. It is not a reason to replace an otherwise identical row or folder.
+function withoutTabInteractionState(element) {
+    const copy = element.cloneNode(true);
+    const selector = '.tab[data-tab-id]';
+    const rows = [...copy.querySelectorAll(selector)];
+    if (copy.matches(selector)) rows.push(copy);
+    for (const row of rows) {
+        row.classList.remove('active', 'multi-selected');
+        row.removeAttribute('aria-selected');
+        if (row.getAttribute('tabindex') === '-1') row.removeAttribute('tabindex');
+    }
+    return copy;
+}
+
+export function samePinnedProjection(current, next) {
+    return current.length === next.length && current.every((element, index) => element.isEqualNode(next[index]) ||
+        withoutTabInteractionState(element).isEqualNode(withoutTabInteractionState(next[index])));
+}
+
 // Helper function to manage folder placeholder state
 export function updateFolderPlaceholder(folderElement) {
     if (!folderElement) return;

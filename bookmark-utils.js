@@ -17,6 +17,17 @@ import { LocalStorage } from './localstorage.js';
 
 import { Logger } from './logger.js';
 
+const pinOpenQueue = new Map();
+function withSpacePinOpen(windowId, bookmarkId, operation) {
+    const key = `spacePinOpen:${windowId}:${bookmarkId}`;
+    const locks = globalThis.navigator?.locks;
+    if (locks) return locks.request(key, operation);
+    const run = (pinOpenQueue.get(key) || Promise.resolve()).then(operation);
+    const idle = run.catch(() => {});
+    pinOpenQueue.set(key, idle);
+    return run.finally(() => { if (pinOpenQueue.get(key) === idle) pinOpenQueue.delete(key); });
+}
+
 export const BookmarkUtils = {
 
     async findArcifyFolder() {
@@ -75,6 +86,25 @@ export const BookmarkUtils = {
         return bookmarks;
     },
 
+    // Hold the exact window/bookmark key through lookup and binding, including
+    // when multiple sidebar instances request the same pin.
+    activateSpacePin(bookmarkId, spaceId, replaceElement, context) {
+        const { currentWindow, readBookmark, Utils } = context;
+        return withSpacePinOpen(currentWindow.id, bookmarkId, async () => {
+            const bookmark = await readBookmark();
+            if (!bookmark) throw new Error('The bookmark is no longer in this Space.');
+            const [tabs, bindings] = await Promise.all([
+                chrome.tabs.query({ windowId: currentWindow.id, pinned: false }), Utils.getPinnedTabStates(),
+            ]);
+            const existing = tabs.find(tab => bindings[tab.id]?.bookmarkId === bookmarkId);
+            if (existing) {
+                await Utils.focusTab(existing.id);
+                return existing;
+            }
+            return this.openBookmarkAsTab(bookmark, spaceId, replaceElement, context, true);
+        });
+    },
+
     /**
      * Open bookmark as active tab, handling all UI updates and data management
      * @param {Object} bookmarkData - Bookmark data object
@@ -96,7 +126,8 @@ export const BookmarkUtils = {
             activateTabInDOM,
             Utils,
             persistSpaceTabOrder,
-            getSpacePinNameDefaults
+            getSpacePinNameDefaults,
+            readBookmark,
         } = context;
 
         Logger.log('[BookmarkUtils] Opening bookmark as tab:', bookmarkData.url, targetSpaceId);
@@ -104,43 +135,43 @@ export const BookmarkUtils = {
         // Register a Space pin before its navigation so Air Traffic never treats it as a temporary tab.
         let newTab = await chrome.tabs.create({
             url: isPinned ? 'about:blank' : bookmarkData.url,
-            active: true,
+            active: !isPinned,
             windowId: currentWindow.id
         });
         if (isPinned) {
+            let bindingAttempted = false;
             try {
                 const assigned = await spaceRequest('assign', { tabId: newTab.id, spaceId: targetSpaceId, pinned: true });
                 if (!assigned.find(space => space.id === targetSpaceId)?.spaceBookmarks.includes(newTab.id)) {
                     throw new Error('The bookmark Space is no longer available.');
                 }
-                newTab = await chrome.tabs.update(newTab.id, { url: bookmarkData.url });
+                if (readBookmark) {
+                    const latest = await readBookmark();
+                    if (!latest) throw new Error('The bookmark is no longer in this Space.');
+                    bookmarkData = { ...bookmarkData, ...latest, pinnedUrl: latest.url };
+                }
+                bindingAttempted = true;
+                await Utils.setPinnedTabState(newTab.id, {
+                    pinnedUrl: bookmarkData.url,
+                    bookmarkId: bookmarkData.bookmarkId || null,
+                });
+                newTab = await chrome.tabs.update(newTab.id, { url: bookmarkData.url, active: true });
             } catch (error) {
-                const remaining = await chrome.tabs.get(newTab.id).catch(() => null);
-                if ((remaining?.pendingUrl || remaining?.url) === 'about:blank') {
-                    await chrome.tabs.remove(newTab.id).catch(() => {});
+                await chrome.tabs.remove(newTab.id).catch(() => {});
+                if (bindingAttempted && Utils.removePinnedTabState) {
+                    await Utils.removePinnedTabState(newTab.id, { bookmarkId: bookmarkData.bookmarkId }).catch(() => {});
                 }
                 throw error;
             }
         }
 
-        // Keep the legacy title fallback for ordinary bookmarks. A named
-        // Space pin gets its alias from its bookmark, not a tab-ID override.
+        // A Space pin reads its name from its own bookmark, not a tab-ID override.
         const nameDefaults = isPinned && bookmarkData.bookmarkId && getSpacePinNameDefaults
             ? await getSpacePinNameDefaults().catch(() => ({}))
             : {};
         const named = typeof nameDefaults[bookmarkData.bookmarkId] === 'string';
-        if (!named && bookmarkData.title && newTab.title !== bookmarkData.title) {
+        if (!isPinned && bookmarkData.title && newTab.title !== bookmarkData.title) {
             await Utils.setTabNameOverride(newTab.id, bookmarkData.url, bookmarkData.title);
-        }
-
-        if (isPinned) {
-            // Track pinned URL/bookmarkId for Arc-like "Back to Pinned URL" behavior.
-            if (Utils && typeof Utils.setPinnedTabState === 'function') {
-                await Utils.setPinnedTabState(newTab.id, {
-                    pinnedUrl: bookmarkData.url,
-                    bookmarkId: bookmarkData.bookmarkId || null
-                });
-            }
         }
 
         // Pins are already assigned before navigation. Other bookmarks keep their existing assignment.
@@ -180,6 +211,7 @@ export const BookmarkUtils = {
                 spaceName: bookmarkData.spaceName,
                 pinnedUrl: bookmarkData.url,
                 bookmarkId: bookmarkData.bookmarkId || null,
+                pinTitle: isPinned ? bookmarkData.title : undefined,
                 pinAlias: named ? bookmarkData.title : ''
             };
             const activeTabElement = await createTabElement(activeTabData, true, false);
@@ -187,8 +219,7 @@ export const BookmarkUtils = {
             replaceElement.replaceWith(activeTabElement);
         }
 
-        // Ensure the tab is actually active
-        await chrome.tabs.update(newTab.id, { active: true });
+        if (!isPinned) await chrome.tabs.update(newTab.id, { active: true });
 
         // Visually activate the tab
         if (activateTabInDOM) {

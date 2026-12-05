@@ -111,6 +111,47 @@ test('adds, copies, opens, and moves Favorites by Space identity even at identic
     assert.equal(tabs.filter(tab => tab.pinned).length, 2);
 });
 
+test('copies distinct same-URL Favorites and deduplicates the same lineage after worker reload', async () => {
+    tabs[1].url = tabs[0].url;
+    const context = { spaceIds: ['home', 'work', 'relay'] };
+    let store = scopedStore(context);
+    const [alpha, beta] = await store.dispatch({ ...scope, action: 'pin', tabIds: [1, 2] });
+    const copy = (favoriteId, targetSpaceId = 'work', spaceId = 'home') =>
+        store.dispatch({ ...scope, action: 'copy', favoriteId, targetSpaceId, spaceId });
+    await copy(alpha.favoriteId);
+    await copy(beta.favoriteId);
+    const work = await get(store, 'work');
+    assert.deepEqual(work.map(card => [card.title, card.baseUrl, card.closed]), [alpha, beta]
+        .map(card => [card.title, card.baseUrl, true]));
+    assert.equal(new Set(idsOf([alpha, beta, ...work])).size, 4);
+    assert.deepEqual(tabs.filter(tab => tab.pinned).map(tab => tab.id), [1, 2]);
+
+    const [alphaCopy, betaCopy] = work;
+    store = scopedStore(context);
+    await copy(alpha.favoriteId);
+    await copy(beta.favoriteId);
+    assert.deepEqual(idsOf(await get(store, 'work')), idsOf(work));
+    const [opened] = await store.dispatch({ ...scope, spaceId: 'work', action: 'open', favoriteId: alphaCopy.favoriteId });
+    assert.notEqual(opened.id, alpha.id);
+    assert.equal(opened.baseUrl, alpha.baseUrl);
+    store = scopedStore(context);
+    await copy(alpha.favoriteId);
+    assert.deepEqual(idsOf(await get(store, 'work')), idsOf(work));
+    await copy(alphaCopy.favoriteId, 'relay', 'work');
+    await copy(alpha.favoriteId, 'relay');
+    assert.deepEqual((await get(store, 'relay')).map(card => card.title), [alpha.title]);
+
+    await store.dispatch({ ...scope, spaceId: 'work', action: 'remove', favoriteId: betaCopy.favoriteId });
+    await copy(beta.favoriteId);
+    const [kept, replaced] = await get(store, 'work');
+    assert.equal(kept.favoriteId, alphaCopy.favoriteId);
+    assert.equal(kept.id, opened.id);
+    assert.notEqual(replaced.favoriteId, betaCopy.favoriteId);
+    assert.equal(replaced.title, beta.title);
+    assert.equal(replaced.closed, true);
+    assert.deepEqual(idsOf(await get(store)), idsOf([alpha, beta]));
+});
+
 test('space capacity, active native pinning, closure, and removal remain scoped', async () => {
     const context = { activeSpaceId: 'work' };
     const store = scopedStore(context);
@@ -159,6 +200,8 @@ test('worker wake matches newly visible pins and keeps private memberships only 
     assert.deepEqual(await get(reloaded), []);
     assert.equal(work.id, 1);
     const [privatePin] = await reloaded.dispatch({ windowId: 2, spaceId: 'home', action: 'pin', tabIds: [2] });
+    await assert.rejects(reloaded.dispatch({ windowId: 2, spaceId: 'home', action: 'copy',
+        favoriteId: privatePin.favoriteId, targetSpaceId: 'work' }), /private windows/);
     const nextWorker = scopedStore({ activeSpaceId: 'work' });
     assert.deepEqual(idsOf(await get(nextWorker, 'home', 2)), [privatePin.favoriteId]);
     assert.deepEqual(await get(nextWorker, 'work', 2), []);

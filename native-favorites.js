@@ -142,7 +142,8 @@ export class NativeFavorites {
         }
         this.records.set(tab.id, { favoriteId: record?.favoriteId || (tab.incognito ? `private-${tab.id}` : crypto.randomUUID()),
             tabId: tab.id, group, index: record?.index ?? index, url, baseUrl: record?.baseUrl || url,
-            title: record?.title || tab.title || url });
+            title: record?.title || tab.title || url,
+            ...(group && record?.copyOriginId && { copyOriginId: record.copyOriginId }) });
     }
 
     async persistLocal(extra = {}) {

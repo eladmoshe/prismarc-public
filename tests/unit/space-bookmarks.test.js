@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { bookmarkPageForTab, editSpacePin, forgetRemovedSpacePinNames, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
     removeSpacePin, restoreSpacePin, restoreSpacePinBatch } from '../../space-bookmarks.js';
 import { BookmarkUtils } from '../../bookmark-utils.js';
+import { Utils } from '../../utils.js';
 function mock() {
     const removed = [];
     const tree = { root: [{ id: 'space', parentId: 'root', title: 'Renamed' }, { id: 'other', parentId: 'root', title: 'Old name' }], other: [{ id: 'url-twin', parentId: 'other', url: 'https://saved.test/' }], space: [{ id: 'folder', parentId: 'space', title: 'Nested' }], folder: [
@@ -39,7 +40,7 @@ test('opening a Space pin establishes membership before navigating to its saved 
     mock();
     const events = [];
     const url = 'https://saved.test/';
-    const tab = { id: 1, title: 'Saved' };
+    const tab = { id: 1, title: 'Live title' };
     chrome.tabs.create = async ({ url }) => {
         events.push(['create', url]);
         return tab;
@@ -53,18 +54,20 @@ test('opening a Space pin establishes membership before navigating to its saved 
         return { ...tab, ...changes };
     };
     const spaces = [{ id: 's', spaceBookmarks: [], temporaryTabs: [] }];
-    const result = await BookmarkUtils.openBookmarkAsTab({ url, title: 'Saved', bookmarkId: 'bound' }, 's', null, {
+    const replacement = { seen: null, replaceWith(element) { this.seen = element; } };
+    const result = await BookmarkUtils.openBookmarkAsTab({ url, title: 'Saved', bookmarkId: 'bound' }, 's', replacement, {
         spaces, currentWindow: { id: 2 }, saveSpaces() {},
+        createTabElement: async tab => ({ tab, classList: { add() {} } }),
         Utils: { async setPinnedTabState(id, binding) { events.push(['bind', id, binding]); } },
     }, true);
     assert.equal(result.url, url);
+    assert.equal(replacement.seen.tab.pinTitle, 'Saved');
     assert.deepEqual(spaces[0].spaceBookmarks, [1]);
     assert.deepEqual(events, [
         ['create', 'about:blank'],
         ['assign', 's', 1, true],
-        ['update', 1, { url }],
         ['bind', 1, { bookmarkId: 'bound', pinnedUrl: url }],
-        ['update', 1, { active: true }],
+        ['update', 1, { url, active: true }],
     ]);
 });
 
@@ -79,6 +82,78 @@ test('a Space pin whose destination disappeared closes the unused blank tab', as
         spaces: [], currentWindow: { id: 2 },
     }, true), /no longer available/);
     assert.deepEqual(removed, [1]);
+});
+
+function activationFixture() {
+    const { local } = mock();
+    local.pinnedTabStatesById = {};
+    let nextId = 0;
+    const tabs = new Map();
+    const activated = [];
+    const url = 'https://saved.test/';
+    chrome.tabs = {
+        create: async options => {
+            const tab = { ...options, id: ++nextId };
+            tabs.set(tab.id, tab);
+            return { ...tab };
+        },
+        query: async ({ windowId }) => [...tabs.values()].filter(tab => tab.windowId === windowId),
+        update: async (id, options) => ({ ...Object.assign(tabs.get(id), options) }),
+        remove: async id => { tabs.delete(id); },
+    };
+    chrome.runtime.sendMessage = async ({ tabId }) => ({
+        success: true, spaces: [{ id: 's', spaceBookmarks: [tabId], temporaryTabs: [] }],
+    });
+    const activate = (bookmarkId, windowId = 1) => BookmarkUtils.activateSpacePin(bookmarkId, 's', null, {
+        currentWindow: { id: windowId }, spaces: [{ id: 's', spaceBookmarks: [], temporaryTabs: [] }], saveSpaces() {},
+        readBookmark: async () => ({ bookmarkId, url, title: bookmarkId }),
+        Utils: { getPinnedTabStates: Utils.getPinnedTabStates.bind(Utils), setPinnedTabState: Utils.setPinnedTabState.bind(Utils),
+            removePinnedTabState: Utils.removePinnedTabState.bind(Utils), focusTab: async id => activated.push(id) },
+    });
+    return { activate, activated, tabs, local };
+}
+
+test('concurrent activation reuses only the exact bookmark in the invoking window', async () => {
+    const { activate, activated, tabs } = activationFixture();
+    const create = chrome.tabs.create;
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    let held = false;
+    chrome.tabs.create = async options => {
+        if (!held) {
+            held = true;
+            entered.resolve();
+            await resume.promise;
+        }
+        return create(options);
+    };
+    const first = activate('alpha');
+    await entered.promise;
+    const repeat = activate('alpha');
+    const [beta, secondWindow] = await Promise.all([activate('beta'), activate('alpha', 2)]);
+    assert.equal(tabs.size, 2, 'other identities and windows are not blocked by the first activation');
+    resume.resolve();
+    const [alpha, same] = await Promise.all([first, repeat]);
+    assert.equal(alpha.id, same.id);
+    assert.equal(alpha.windowId, 1);
+    assert.equal(secondWindow.windowId, 2);
+    assert.equal(new Set([alpha.id, beta.id, secondWindow.id]).size, 3);
+    assert.equal(tabs.size, 3);
+    assert.deepEqual(activated, [alpha.id]);
+});
+
+test('a failed pin navigation removes its provisional tab and binding before the queued retry', async () => {
+    const { activate, tabs, local } = activationFixture();
+    const update = chrome.tabs.update;
+    chrome.tabs.update = async (id, options) => {
+        if (id === 1) throw new Error('Navigation failed');
+        return update(id, options);
+    };
+    const [failed, retry] = await Promise.allSettled([activate('alpha'), activate('alpha')]);
+    assert.match(failed.reason?.message, /Navigation failed/);
+    assert.equal(retry.value?.id, 2);
+    assert.deepEqual([...tabs.keys()], [2]);
+    assert.deepEqual(Object.keys(local.pinnedTabStatesById), ['2']);
+    assert.equal(local.pinnedTabStatesById[2].bookmarkId, 'alpha');
 });
 
 test('a stale binding never deletes the first URL twin', async () => {
@@ -243,10 +318,35 @@ test('bulk unpin undo restores native bookmark siblings and cross-folder live ta
         { tabId: 10, spaceId: 'home', favoriteIndex: 0, parentId: 'one', index: 1, title: 'First live tab' },
         { tabId: 12, spaceId: 'home', favoriteIndex: 2, parentId: 'two', index: 0, title: 'Second live tab' },
     ];
-    await restoreSpacePinBatch(removed, async (spaceId, tabId, index) => {
-        assert.equal(spaceId, 'home');
-        pins.splice(index, 0, tabId);
+    await restoreSpacePinBatch(removed, async bindings => {
+        bindings.sort((a, b) => a.index - b.index);
+        assert.deepEqual(bindings.map(binding => binding.bookmarkId), ['First live tab', 'Second live tab']);
+        for (const { spaceId, tabId, index, fromSpaceId } of bindings) {
+            assert.equal(spaceId, 'home');
+            assert.equal(fromSpaceId, 'home');
+            pins.splice(index, 0, tabId);
+        }
     });
     assert.deepEqual(pins, [10, 11, 12, 13]);
     assert.deepEqual(folders, { one: ['old', 'First live tab'], two: ['Second live tab', 'keep'] });
+});
+
+test('Undo submits already-created bookmark IDs even when creating a later bookmark fails', async () => {
+    mock();
+    let creates = 0;
+    chrome.bookmarks.getChildren = async () => [];
+    chrome.bookmarks.create = async () => {
+        if (++creates === 1) return { id: 'first-restored' };
+        throw new Error('Second bookmark unavailable');
+    };
+    const passed = [];
+    await assert.rejects(restoreSpacePinBatch([
+        { tabId: 10, spaceId: 'home', fromSpaceId: 'work', favoriteIndex: 2, parentId: 'one', index: 0,
+            relatedTabs: [{ id: 11, index: 3 }] },
+        { tabId: 12, spaceId: 'home', favoriteIndex: 4, parentId: 'one', index: 1 },
+    ], async bindings => passed.push(bindings)), /Second bookmark unavailable/);
+    assert.deepEqual(passed, [[
+        { spaceId: 'home', fromSpaceId: 'work', tabId: 10, index: 2, bookmarkId: 'first-restored' },
+        { spaceId: 'home', fromSpaceId: 'home', tabId: 11, index: 3, bookmarkId: 'first-restored' },
+    ]]);
 });
