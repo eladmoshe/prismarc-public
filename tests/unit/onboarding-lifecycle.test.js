@@ -8,7 +8,7 @@ import { ElementCapture, ELEMENT_CAPTURE_COMMAND } from '../../element-capture.j
 
 const source = readFileSync(new URL('../../background.js', import.meta.url), 'utf8')
     .replace(/^import .*;\s*$/gm, '');
-function background(completed = false, onboardingVersion = undefined, version = '5.1.0') {
+function background(onboardingSettings = {}) {
     const installed = [], messages = [], commands = [], opened = [];
     const commandFailures = [];
     const menus = new Map();
@@ -21,7 +21,7 @@ function background(completed = false, onboardingVersion = undefined, version = 
             onInstalled: { addListener: listener => installed.push(listener) },
             onMessage: { addListener: listener => messages.push(listener) },
             onStartup: event,
-            getManifest: () => ({ version })
+            getManifest: () => ({ version: '5.1.0' })
         },
         sidePanel: { setPanelBehavior: async () => {} },
         windows: {}, permissions: {},
@@ -40,7 +40,7 @@ function background(completed = false, onboardingVersion = undefined, version = 
         commands: { onCommand: { addListener: listener => commands.push(listener) } },
         alarms: { onAlarm: event, get: async () => undefined, clear: async () => {} },
         bookmarks: { onCreated: event, onMoved: event, onChanged: event, onRemoved: event },
-        storage: { onChanged: event, local: { get: async () => ({ onboardingCompleted: completed, onboardingVersion }) } },
+        storage: { onChanged: event, local: { get: async () => onboardingSettings } },
         tabs: { create: async tab => opened.push(tab), onActivated: event, onUpdated: event, onRemoved: event }
     };
     runInNewContext(source, {
@@ -74,22 +74,28 @@ test('a fresh install opens the onboarding guide once', async () => {
     assert.equal(app.opened[0].active, true);
 });
 
-test('uncompleted updates and completed installs do not use the same version gate', async () => {
-    for (const [reason, completed, expected] of [['update', false, 1], ['install', true, 0]]) {
-        const app = background(completed);
-        await Promise.all(app.installed.map(listener => listener({ reason })));
-        assert.equal(app.opened.length, expected);
-    }
+test('an install with existing onboarding completion leaves the guide closed', async () => {
+    const app = background({ onboardingCompleted: true });
+    await Promise.all(app.installed.map(listener => listener({ reason: 'install' })));
+    assert.equal(app.opened.length, 0);
 });
 
-test('a completed install sees the onboarding once when this extension version changes', async () => {
-    const updated = background(true, '5.0.0');
-    await Promise.all(updated.installed.map(listener => listener({ reason: 'update', previousVersion: '5.0.0' })));
-    assert.equal(updated.opened.length, 1);
+test('an extension update leaves the guide closed with completion from a previous version', async () => {
+    const app = background({ onboardingCompleted: true, onboardingVersion: '5.0.0' });
+    await Promise.all(app.installed.map(listener => listener({ reason: 'update', previousVersion: '5.0.0' })));
+    assert.equal(app.opened.length, 0);
+});
 
-    const current = background(true, '5.1.0');
-    await Promise.all(current.installed.map(listener => listener({ reason: 'update', previousVersion: '5.0.0' })));
-    assert.equal(current.opened.length, 0);
+test('an extension update leaves the guide closed with no onboarding state', async () => {
+    const app = background();
+    await Promise.all(app.installed.map(listener => listener({ reason: 'update', previousVersion: '5.0.0' })));
+    assert.equal(app.opened.length, 0);
+});
+
+test('a Chrome update leaves the guide closed', async () => {
+    const app = background();
+    await Promise.all(app.installed.map(listener => listener({ reason: 'chrome_update' })));
+    assert.equal(app.opened.length, 0);
 });
 
 test('the Capture element menu stays registered once and opens the picker in the clicked tab', async () => {

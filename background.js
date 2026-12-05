@@ -23,7 +23,6 @@ const AUTO_ARCHIVE_ALARM_NAME = 'autoArchiveTabsAlarm';
 const MAX_AUTO_ARCHIVE_CHECK_MINUTES = 15;
 const TAB_ACTIVITY_STORAGE_KEY = 'tabLastActivity';
 const TAB_ACTIVITY_SESSION_KEY = 'tabActivitySessionInitialized';
-const ONBOARDING_VERSION_KEY = 'onboardingVersion';
 // Chrome stores custom assignments by this manifest ID.
 const QUICK_SWITCHER_COMMAND = 'mockQuickSwitcher';
 let archiveSafetyRevision = 0;
@@ -185,11 +184,10 @@ chrome.windows?.onRemoved?.addListener(forgetQuickSwitcherPrompt);
 chrome.windows?.onFocusChanged?.addListener(windowId => tabSwitcher.windowFocused(windowId).catch(Logger.error));
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+    if (reason !== 'install') return;
     try {
-        const { version } = chrome.runtime.getManifest();
-        const settings = await chrome.storage.local.get(['onboardingCompleted', ONBOARDING_VERSION_KEY]);
-        if ((reason === 'install' && !settings.onboardingCompleted) ||
-            (reason === 'update' && settings[ONBOARDING_VERSION_KEY] !== version)) {
+        const { onboardingCompleted } = await chrome.storage.local.get('onboardingCompleted');
+        if (!onboardingCompleted) {
             await chrome.tabs.create({ url: 'installation-onboarding.html', active: true });
         }
     } catch (error) {
