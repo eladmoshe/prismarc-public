@@ -4,7 +4,7 @@ import { SpaceStore, applySpacePatch, ownerOf } from '../../space-store.js';
 import { syncSpaceGroups } from '../../tab-group-sync.js';
 import { DEFAULT_SPACE_COLOR, LIGHT_SPACE_COLOR } from '../../space-colors.js';
 import { Utils } from '../../utils.js';
-import { restoreLifetime } from '../../space-restore.js';
+import { matchStartupRestores, restoreLifetime } from '../../space-restore.js';
 import { restoreSpacePinBatch } from '../../space-bookmarks.js';
 
 let local, session, tabs, mutations, groups;
@@ -23,7 +23,8 @@ beforeEach(() => {
         { id: 2, windowId: 1, index: 1, url: 'https://two.test/', groupId: -1 }];
     const event = () => ({ listeners: [], addListener(fn) { this.listeners.push(fn); }, emit(...args) { this.listeners.forEach(fn => fn(...args)); } });
     globalThis.chrome = {
-        runtime: { getURL: path => `chrome-extension://arcify/${path}` },
+        runtime: { getURL: path => `chrome-extension://arcify/${path}`, getManifest: () => ({ version: '5.3.0' }),
+            onInstalled: event(), onStartup: event() },
         storage: { local: area(local), session: area(session), onChanged: event() },
         windows: { get: async id => ({ id, focused: id === 1 }) },
         tabs: { onCreated: event(), onUpdated: event(), onRemoved: event(), onReplaced: event(), onActivated: event(), onMoved: event(), query: async query => tabs.filter(t => query.groupId === undefined || query.groupId === t.groupId),
@@ -835,6 +836,355 @@ test('stale panel patch preserves concurrent tabs, moves and metadata', () => {
     assert.deepEqual(result[1].temporaryTabs, [2, 1]);
     assert.equal(result[1].color, 'red');
 });
+for (const [name, change, expected, extra] of [
+    ['restores the native grouped creation batch', () => {}, true],
+    ['restores an all-unique native grouped creation batch', () => {}, true, 'unique'],
+    ['restores a grouped window with a native pinned tab at the front', () => {}, true, 'pin'],
+    ['keeps the closed selection ahead of a sidebar bootstrap fallback', () => {}, true, 'pin-bootstrap'],
+    ['does not transfer the closed selection to a mismatched pinned window', restored => { restored[2].groupId = 22; }, false, 'pin-mismatch'],
+    ['restores a grouped New Tab Page without a durable record', () => {}, true, 'newtab'],
+    ['does not recover linked tabs with a different group layout', restored => { restored[2].groupId = restored[0].groupId; }, false],
+    ['does not guess after native duplicate positions diverge', restored => { [restored[1].index, restored[2].index] = [restored[2].index, restored[1].index]; }, false],
+    ['does not recover linked tabs outside the first creation batch', () => {}, false],
+]) {
+    test(`closed-window recovery ${name}`, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const withNativePin = extra?.startsWith('pin');
+        const withNewTab = extra === 'newtab';
+        const duplicate = 'https://duplicate.test/';
+        const group = (id, windowId, title, collapsed) => ({ id, windowId, title, color: 'blue', collapsed });
+        tabs = [
+            { id: 1, windowId: 1, index: 0, groupId: 11, url: duplicate, active: true },
+            { id: 2, windowId: 2, index: 0, groupId: 12, url: 'https://work.test/', active: true },
+            { id: 3, windowId: 2, index: 1, groupId: 12, url: duplicate, discarded: true },
+            { id: 4, windowId: 2, index: 2, groupId: 13, url: 'https://home.test/' },
+            { id: 5, windowId: 2, index: 3, groupId: 13, url: duplicate },
+        ];
+        if (extra === 'unique') {
+            tabs[2].url = 'https://work-peer.test/';
+            tabs[2].discarded = false;
+            tabs[4].url = 'https://home-peer.test/';
+        }
+        if (withNativePin) {
+            for (const tab of tabs.slice(1)) tab.index++;
+            tabs.push({ id: 6, windowId: 2, index: 0, groupId: -1, pinned: true, active: false, url: 'https://native-pin.test/' });
+        }
+        if (withNewTab) {
+            for (const tab of tabs.slice(3)) tab.index++;
+            tabs.splice(3, 0, { id: 6, windowId: 2, index: 2, groupId: 12, url: 'chrome://newtab/' });
+        }
+        chrome.tabs.query = async ({ groupId }) => structuredClone(tabs.filter(tab => groupId === undefined || tab.groupId === groupId));
+        local.spaces = [space('a', [1, 4, 5]), space('b', withNewTab ? [2, 3, 6] : [2, 3])];
+        local.syncTabGroups = true;
+        session.activeSpaces = { 1: 'a', 2: 'b' };
+        session.lastActiveSpaceId = 'a';
+        session.spaceGroupProjection = { 'a:1': 11, 'b:2': 12, 'a:2': 13 };
+        groups = [group(11, 1, 'a', false), group(12, 2, 'b', false), group(13, 2, 'a', true)];
+        const store = new SpaceStore();
+        store.install();
+        await store.run(() => {});
+
+        if (withNewTab) assert.ok(local.spaceTabSnapshot.every(record => record.tabId !== 6));
+        const closed = tabs.splice(1);
+        groups.splice(1);
+        if (withNativePin) chrome.tabs.onUpdated.emit(6, { pinned: false }, { ...closed.at(-1), index: -1, pinned: false });
+        // Native window teardown first strips group membership from detached tabs,
+        // then dispatches the actual window-closing removals.
+        const closing = [...closed].reverse();
+        for (const tab of closing) if (tab.groupId >= 0) {
+            chrome.tabs.onUpdated.emit(tab.id, { groupId: -1 }, { ...tab, index: -1, groupId: -1 });
+        }
+        for (const tab of closing) chrome.tabs.onRemoved.emit(tab.id, { windowId: 2, isWindowClosing: true });
+        await store.run(() => store.persist());
+        assert.deepEqual(session.spaceRestoreQueue.map(({ tabId, groupId }) => [tabId, groupId]),
+            closed.filter(tab => !tab.pinned).map(tab => [tab.id, tab.groupId]));
+        if (withNativePin) assert.ok(session.spaceRestoreQueue.every(record => record.tabId !== 6));
+        const restored = closed.map((tab, i) => ({ ...tab, id: tab.id + 20, windowId: 3,
+            ...(withNativePin && { active: Boolean(tab.pinned) }), groupId: tab.pinned ? -1 : tab.groupId === 12 ? 22 : 23,
+            openerTabId: tab.pinned ? undefined : withNativePin ? 26 : i ? 22 : undefined }));
+        change(restored);
+        groups.push(group(22, 3, 'b', false), group(23, 3, 'a', true));
+        const create = tab => {
+            tabs.push({ ...tab, groupId: -1 });
+            chrome.tabs.onCreated.emit({ ...tab, url: '', pendingUrl: tab.url, groupId: -1 });
+            if (tab.active) chrome.tabs.onActivated.emit({ windowId: tab.windowId, tabId: tab.id });
+        };
+        if (withNativePin) create(restored.at(-1));
+        create(restored[0]);
+        if (name.includes('outside')) await store.run(() => store.persist());
+        restored.slice(1).filter(tab => !tab.pinned).forEach(create);
+        for (const tab of restored.filter(tab => !tab.pinned)) {
+            const live = tabs.find(item => item.id === tab.id);
+            live.groupId = tab.groupId;
+            chrome.tabs.onUpdated.emit(tab.id, { groupId: tab.groupId }, structuredClone(live));
+        }
+        const bootstrap = () => store.dispatch({ action: 'activate', windowId: 3, spaceId: 'a', onlyIfUnset: true });
+        if (extra === 'pin-bootstrap') await bootstrap();
+        else await store.run(() => store.persist());
+
+        const own = id => ownerOf(local.spaces, id)?.id;
+        assert.equal(own(1), 'a');
+        if (extra === 'pin-mismatch') {
+            assert.deepEqual(session.activeSpaces, { 1: 'a' });
+            await bootstrap();
+            assert.deepEqual(session.activeSpaces, { 1: 'a', 3: 'a' });
+            assert.equal(own(26), undefined);
+            return;
+        }
+        assert.equal(own(22), 'b');
+        assert.equal(own(23), 'b');
+        assert.equal(own(24), expected ? 'a' : 'b');
+        assert.equal(own(25), expected ? 'a' : 'b');
+        assert.deepEqual(session.activeSpaces, { 1: 'a', 3: 'b' });
+        assert.equal(tabs[0].groupId, 11);
+        if (expected) {
+            assert.deepEqual(session.spaceGroupProjection, { 'a:1': 11, 'a:3': 23, 'b:3': 22 });
+            assert.deepEqual(mutations, []);
+            assert.deepEqual(local.spaces[0].temporaryTabs.filter(id => id !== 1), [24, 25]);
+            assert.deepEqual(local.spaces[1].temporaryTabs, withNewTab ? [22, 23, 26] : [22, 23]);
+            if (withNewTab) assert.ok(local.spaceTabSnapshot.every(record => record.tabId !== 26));
+            assert.deepEqual(tabs.filter(tab => tab.windowId === 3),
+                [...(withNativePin ? [restored.at(-1)] : []), ...restored.filter(tab => !tab.pinned)]);
+            if (withNativePin) {
+                assert.equal(own(26), undefined);
+                assert.equal(session.lastActiveSpaceId, 'a');
+                await bootstrap();
+                chrome.tabs.onActivated.emit({ windowId: 3, tabId: 24 }); // Stale when Chrome already selected the pin.
+                await store.run(() => store.persist());
+                assert.deepEqual(session.activeSpaces, { 1: 'a', 3: 'b' });
+
+                tabs.find(tab => tab.id === 26).active = false;
+                tabs.find(tab => tab.id === 24).active = true;
+                chrome.tabs.onActivated.emit({ windowId: 3, tabId: 24 });
+                await store.run(() => store.persist());
+                assert.deepEqual(session.activeSpaces, { 1: 'a', 3: 'a' });
+            }
+            assert.deepEqual(session.spaceRestoreQueue, []);
+        } else {
+            assert.deepEqual(session.spaceRestoreQueue.map(record => record.tabId).sort(), [3, 4, 5]);
+        }
+    });
+}
+
+async function groupedPinRestoreFixture(t, {
+    swap, fresh, distinct, lateGroups, homeActive, ungroupPeer, airTraffic, mixedOrder,
+} = {}) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const duplicate = 'https://duplicate.test/';
+    const peer = distinct ? 'https://distinct.test/' : duplicate;
+    const group = (id, windowId, title, collapsed = false) => ({ id, windowId, title, color: 'blue', collapsed });
+    tabs = [
+        { id: 1, windowId: 1, index: 0, groupId: 11, url: 'https://control.test/', active: true },
+        { id: 2, windowId: 2, index: 0, groupId: 12, url: 'https://anchor.test/', active: !homeActive },
+        { id: 3, windowId: 2, index: 1, groupId: 13, url: duplicate, active: Boolean(homeActive) },
+        { id: 4, windowId: 2, index: 2, groupId: 13, url: peer },
+    ];
+    local.spaces = [space('a', [1]), space('b', [2]), space('c')];
+    local.spaces[0].spaceBookmarks = [3, 4];
+    local.pinnedTabStatesById = { 3: { bookmarkId: 'B1', pinnedUrl: duplicate }, 4: { bookmarkId: 'B2', pinnedUrl: peer } };
+    local.tabNameOverridesById = { 3: { title: 'First' }, 4: { title: 'Second' } };
+    if (airTraffic) {
+        Object.assign(tabs[2], { url: 'https://routed.test/', status: 'complete' });
+        [tabs[2].index, tabs[3].index] = [tabs[3].index, tabs[2].index];
+        local.spaces[0].spaceBookmarks = [4];
+        local.spaces[0].temporaryTabs.push(3);
+        delete local.pinnedTabStatesById[3];
+        local.airTrafficRules = [{ pattern: 'routed.test', spaceId: 'c' }];
+    }
+    if (mixedOrder) {
+        tabs[3].index++;
+        const url = 'https://unique-pin.test/';
+        tabs.push({ id: 5, windowId: 2, index: 2, groupId: 13, url });
+        local.spaces[0].spaceBookmarks = [3, 5, 4];
+        local.pinnedTabStatesById[5] = { bookmarkId: 'U', pinnedUrl: url };
+    }
+    local.syncTabGroups = true;
+    session.activeSpaces = { 1: 'a', 2: homeActive ? 'a' : 'b' };
+    session.lastActiveSpaceId = 'b';
+    session.spaceGroupProjection = { 'a:1': 11, ...(!lateGroups && { 'a:2': 13, 'b:2': 12 }) };
+    groups = [group(11, 1, 'a')];
+    if (lateGroups) tabs.slice(1).forEach(tab => { tab.groupId = -1; });
+    else groups.push(group(12, 2, 'b', Boolean(homeActive)), group(13, 2, 'a', !homeActive));
+    chrome.tabs.query = async ({ groupId }) => structuredClone(tabs.filter(tab => groupId === undefined || tab.groupId === groupId));
+    chrome.tabs.group = async ({ tabIds, groupId, createProperties }) => {
+        const id = groupId ?? 100 + groups.length;
+        if (!groupId) groups.push(group(id, createProperties.windowId, ''));
+        for (const tab of tabs.filter(tab => tabIds.includes(tab.id))) {
+            tab.groupId = id;
+            chrome.tabs.onUpdated.emit(tab.id, { groupId: id }, structuredClone(tab));
+        }
+        return id;
+    };
+    chrome.tabs.move = async (ids, { index }) => {
+        mutations.push(['move', ids]);
+        ids.forEach((id, i) => {
+            const tab = tabs.find(tab => tab.id === id);
+            const fromIndex = tab.index;
+            tab.index = index + i;
+            if (fromIndex !== tab.index) chrome.tabs.onMoved.emit(id, { windowId: tab.windowId, fromIndex, toIndex: tab.index });
+        });
+    };
+    const store = new SpaceStore();
+    store.install();
+    await store.run(() => {});
+    if (swap) {
+        const before = structuredClone(local.spaces);
+        const after = structuredClone(before);
+        after[0].spaceBookmarks.reverse();
+        await store.dispatch({ action: 'patch', before, after });
+        assert.deepEqual(tabs.slice(1).map(tab => tab.index), [0, 2, 1]);
+        if (fresh) await store.run(() => store.persist());
+    }
+    if (ungroupPeer) {
+        const peer = tabs.find(tab => tab.id === 4);
+        peer.groupId = -1;
+        chrome.tabs.onUpdated.emit(peer.id, { groupId: -1 }, structuredClone(peer));
+    }
+    const closed = tabs.splice(1).sort((a, b) => a.index - b.index);
+    groups.splice(1);
+    for (const tab of closed) chrome.tabs.onRemoved.emit(tab.id, { windowId: 2, isWindowClosing: true });
+    await store.run(() => store.persist());
+    const reopened = closed.map(tab => ({ ...tab, id: tab.id + 20, windowId: 3, groupId: -1,
+        openerTabId: tab.index ? 22 : undefined }));
+    for (const tab of reopened) {
+        tabs.push(tab);
+        chrome.tabs.onCreated.emit({ ...tab, url: '', pendingUrl: tab.url });
+        if (tab.active) chrome.tabs.onActivated.emit({ windowId: 3, tabId: tab.id });
+    }
+    groups.push(group(22, 3, 'b', Boolean(homeActive)), group(23, 3, 'a', !homeActive));
+    for (const tab of reopened) {
+        tab.groupId = tab.index ? 23 : 22;
+        chrome.tabs.onUpdated.emit(tab.id, { groupId: tab.groupId }, structuredClone(tab));
+    }
+    await store.run(() => {});
+    return store;
+}
+
+for (const [name, options, expected] of [
+    ['rejects stale positions after a native reorder and immediate close', { swap: true }, 'b'],
+    ['restores fresh duplicate membership without guessing pin IDs or names', { swap: true, fresh: true }, 'a'],
+    ['captures group-only changes without another snapshot', { lateGroups: true }, 'a'],
+    ['honors a live ungroup before close instead of restoring a stale group', { ungroupPeer: true }, 'b'],
+    ['preserves distinct named pins with fresh evidence', { swap: true, fresh: true, distinct: true }, 'a'],
+]) {
+    test(`closed-window recovery ${name}`, async t => {
+        const store = await groupedPinRestoreFixture(t, options);
+        await store.run(() => store.persist());
+        for (const id of [23, 24]) {
+            assert.equal(ownerOf(local.spaces, id)?.id, expected);
+            assert.equal(local.pinnedTabStatesById[id]?.bookmarkId, options.distinct ? `B${id - 22}` : undefined);
+            assert.deepEqual(local.tabNameOverridesById[id], options.distinct ? { title: id === 23 ? 'First' : 'Second' } : undefined);
+            assert.equal(local.spaces[0].spaceBookmarks.includes(id), Boolean(options.distinct));
+        }
+        if (options.swap && options.fresh) assert.deepEqual(tabs.slice(2).map(tab => [tab.id, tab.index]), [[24, 1], [23, 2]]);
+    });
+}
+
+for (const outcome of ['recover', 'reject', 'explicit move']) {
+    test(`closed-window recovery defers initial Air Traffic until ${outcome}`, async t => {
+        const store = await groupedPinRestoreFixture(t, { airTraffic: true, ungroupPeer: outcome === 'reject' });
+        const routed = tabs.find(tab => tab.id === 23);
+        chrome.tabs.onUpdated.emit(routed.id, { url: routed.url }, structuredClone(routed));
+        if (outcome === 'explicit move') {
+            await store.dispatch({ action: 'assign', tabId: routed.id, spaceId: 'a' });
+        } else {
+            await store.run(() => store.persist());
+        }
+        const own = id => ownerOf(local.spaces, id)?.id;
+        const recovered = outcome === 'recover';
+        assert.equal(own(23), outcome === 'reject' ? 'c' : 'a');
+        assert.equal(own(24), recovered ? 'a' : 'b');
+        if (recovered) {
+            assert.equal(local.pinnedTabStatesById[24]?.bookmarkId, 'B2');
+            assert.deepEqual(mutations, []);
+            chrome.tabs.onUpdated.emit(routed.id, { status: 'loading' }, structuredClone(routed));
+            await store.run(() => store.persist());
+            assert.equal(own(23), 'c');
+            assert.equal(own(24), 'a');
+        }
+    });
+}
+
+for (const action of ['Space reorder', 'native order change']) {
+    test(`closed-window recovery retains verified mixed pin order until a ${action}`, async t => {
+        const store = await groupedPinRestoreFixture(t, { mixedOrder: true });
+        const order = () => tabs.filter(tab => tab.groupId === 23).sort((a, b) => a.index - b.index).map(tab => tab.id);
+        await store.run(() => store.persist());
+        assert.deepEqual(local.spaces[0].spaceBookmarks, [25]);
+        assert.deepEqual(local.spaces[0].temporaryTabs.filter(id => id !== 1), [23, 24]);
+        assert.equal(local.pinnedTabStatesById[23], undefined);
+        assert.equal(local.pinnedTabStatesById[24], undefined);
+        assert.equal(local.pinnedTabStatesById[25]?.bookmarkId, 'U');
+        assert.deepEqual(order(), [23, 25, 24]);
+        assert.deepEqual(mutations, []);
+
+        t.mock.timers.tick(200); // A follow-up group-only projection must also leave the strip alone.
+        await store.run(() => {});
+        assert.deepEqual(order(), [23, 25, 24]);
+        assert.deepEqual(mutations, []);
+
+        if (action === 'Space reorder') {
+            const before = structuredClone(local.spaces);
+            const after = structuredClone(before);
+            after[0].temporaryTabs = [1, 24, 23];
+            await store.dispatch({ action: 'patch', before, after });
+            assert.deepEqual(order(), [25, 24, 23]);
+        } else {
+            await chrome.tabs.move([24, 25, 23], { index: 1 });
+            await store.run(() => store.persist());
+            assert.deepEqual(order(), [25, 23, 24]);
+        }
+        assert.equal(tabs.find(tab => tab.id === 1).groupId, 11);
+    });
+}
+
+test('closed-window recovery cannot overwrite an explicit move before the first write', async t => {
+    const store = await groupedPinRestoreFixture(t, { distinct: true });
+    const before = structuredClone(store.spaces);
+    const after = structuredClone(before);
+    after[1].temporaryTabs = after[1].temporaryTabs.filter(id => id !== 23);
+    after[2].temporaryTabs.push(23);
+    const result = await store.dispatch({ action: 'patch', before, after });
+    assert.equal(ownerOf(result, 23)?.id, 'c');
+    assert.equal(ownerOf(local.spaces, 23)?.id, 'c');
+    assert.equal(local.pinnedTabStatesById[23], undefined);
+});
+
+test('closed-window recovery cannot override an explicit selection before the first write', async t => {
+    const store = await groupedPinRestoreFixture(t, { homeActive: true });
+    await store.dispatch({ action: 'activate', windowId: 3, spaceId: 'b' });
+    assert.equal(session.activeSpaces[3], 'b');
+    assert.equal(session.lastActiveSpaceId, 'b');
+    assert.equal(local.spaces[1].lastTab, 23);
+});
+
+for (const [limit, count, padding] of [['count', 505, ''], ['bytes', 160, 'x'.repeat(7500)]]) {
+    test(`closed-window recovery rejects a batch beyond the ${limit} budget`, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const closed = Array.from({ length: count }, (_, index) => ({ id: index + 2, windowId: 2, index,
+            groupId: index ? 13 : 12, url: `https://batch.test/${index}/${padding}` }));
+        tabs = [tabs[0], ...closed];
+        local.spaces = [space('a', [1, ...closed.slice(1).map(tab => tab.id)]), space('b', [2])];
+        session.lastActiveSpaceId = 'b';
+        const store = new SpaceStore();
+        store.install();
+        await store.run(() => {});
+        tabs.splice(1);
+        for (const tab of closed) chrome.tabs.onRemoved.emit(tab.id, { windowId: 2, isWindowClosing: true });
+        const reopened = closed.map(tab => ({ ...tab, id: tab.id + 1000, windowId: 3, groupId: tab.index ? 23 : 22,
+            openerTabId: tab.index ? 1002 : undefined }));
+        for (const tab of reopened) {
+            tabs.push(tab);
+            chrome.tabs.onCreated.emit({ ...tab, groupId: -1 });
+        }
+        await store.run(() => {});
+        assert.equal(store.closedRestoreBatches.size, 0);
+        await store.run(() => store.persist());
+        assert.deepEqual(local.spaces[0].temporaryTabs, [1]);
+        assert.equal(local.spaces[1].temporaryTabs.length, count);
+    });
+}
+
 for (const [defaultName, protectedId] of [['b', 'b'], ['missing', 'a']]) {
     test(`a panel patch cannot remove the main space when the configured default is ${defaultName}`, async () => {
         local.defaultSpaceName = defaultName;
@@ -857,6 +1207,108 @@ test('restart remaps URLs to new IDs and retains stored order', async () => {
     assert.deepEqual(store.spaces[0].temporaryTabs, [8, 9, 2]);
     assert.deepEqual(store.spaces[1].temporaryTabs, []);
 });
+async function saveSplitDuplicateWindows() {
+    const duplicate = 'https://duplicate.test/';
+    local.spaces = [space('a', [1, 3]), space('b', [2, 4])];
+    local.spaces[0].spaceBookmarks = [5];
+    local.lastActiveSpaceId = 'b';
+    local.pinnedTabStatesById = { 5: { bookmarkId: 'home-pin', pinnedUrl: duplicate } };
+    local.tabNameOverridesById = { 4: 'Work duplicate', 5: 'Home duplicate' };
+    tabs = [
+        { id: 1, windowId: 1, index: 0, active: true, url: 'https://one.test/' },
+        { id: 3, windowId: 1, index: 1, url: duplicate },
+        { id: 2, windowId: 2, index: 0, active: true, url: 'https://two.test/' },
+        { id: 4, windowId: 2, index: 1, url: duplicate, discarded: true },
+        { id: 5, windowId: 2, index: 2, url: duplicate }
+    ];
+    await new SpaceStore().dispatch({ action: 'get' });
+    session = {};
+    chrome.storage.session = area(session);
+}
+
+async function startAfterExtensionReload() {
+    const store = new SpaceStore();
+    store.install();
+    // The worker can evaluate before Chrome delivers its lifecycle event.
+    await store.enqueue(() => {});
+    chrome.runtime.onInstalled.emit({ reason: 'update', previousVersion: chrome.runtime.getManifest().version });
+    return store;
+}
+
+test('extension reload keeps exact live duplicates despite unsaved shifts in native indices', async () => {
+    await saveSplitDuplicateWindows();
+    // The manager opened just before Reload, before the debounced snapshot ran.
+    tabs[2].active = false;
+    tabs[3].index++;
+    tabs[4].index++;
+    tabs.splice(3, 0, { id: 6, windowId: 2, index: 1, active: true, url: 'chrome://extensions/' });
+    local.tabNameOverridesById[5] = 'More recent Home name';
+    const store = await startAfterExtensionReload();
+    await store.dispatch({ action: 'get' });
+    assert.deepEqual(local.spaces.map(space => space.temporaryTabs), [[1, 3], [2, 4, 6]]);
+    assert.deepEqual(local.spaces.map(space => space.spaceBookmarks), [[5], []]);
+    assert.deepEqual(local.pinnedTabStatesById, { 5: { bookmarkId: 'home-pin', pinnedUrl: tabs[5].url } });
+    assert.deepEqual(local.tabNameOverridesById, { 4: 'Work duplicate', 5: 'More recent Home name' });
+    assert.deepEqual(session.activeSpaces, { 1: 'a', 2: 'b' });
+});
+
+test('extension reload does not lend a departed duplicate’s pin or name to a new tab at its index', async () => {
+    await saveSplitDuplicateWindows();
+    tabs[4] = { ...tabs[4], id: 9 };
+    const store = await startAfterExtensionReload();
+    await store.dispatch({ action: 'get' });
+    assert.deepEqual(local.spaces.map(space => space.temporaryTabs), [[1, 3], [2, 4, 9]]);
+    assert.deepEqual(local.spaces.map(space => space.spaceBookmarks), [[], []]);
+    assert.deepEqual(local.pinnedTabStatesById, {});
+    assert.deepEqual(local.tabNameOverridesById, { 4: 'Work duplicate' });
+});
+
+test('extension reload requires the same URL and window before retaining per-tab metadata', async () => {
+    await saveSplitDuplicateWindows();
+    tabs[3].url = 'https://different.test/';
+    Object.assign(tabs[4], { windowId: 1, index: 2 });
+    const store = await startAfterExtensionReload();
+    await store.dispatch({ action: 'get' });
+    assert.deepEqual(local.spaces.map(space => space.spaceBookmarks), [[], []]);
+    assert.deepEqual(local.pinnedTabStatesById, {});
+    assert.deepEqual(local.tabNameOverridesById, {});
+});
+
+test('browser restart uses positions rather than recycled tab and window IDs for identical URLs', async () => {
+    await saveSplitDuplicateWindows();
+    const duplicate = tabs[4].url;
+    [tabs[3].id, tabs[4].id] = [tabs[4].id, tabs[3].id];
+    const store = new SpaceStore();
+    store.install();
+    chrome.runtime.onStartup.emit();
+    await store.dispatch({ action: 'get' });
+    assert.deepEqual(local.spaces.map(space => space.temporaryTabs), [[1, 3], [2, 5]]);
+    assert.deepEqual(local.spaces.map(space => space.spaceBookmarks), [[4], []]);
+    assert.deepEqual(local.pinnedTabStatesById, { 4: { bookmarkId: 'home-pin', pinnedUrl: duplicate } });
+    assert.deepEqual(local.tabNameOverridesById, { 4: 'Home duplicate', 5: 'Work duplicate' });
+});
+
+for (const [wake, signal] of [
+    ['browser startup', () => chrome.runtime.onStartup.emit()],
+    ['version-changing update', () => chrome.runtime.onInstalled.emit({ reason: 'update', previousVersion: '5.2.0' })],
+    ['wake without a lifecycle signal', () => {}]
+]) {
+    test(`${wake} drops ambiguous duplicate metadata even when tab and window IDs collide`, async () => {
+        await saveSplitDuplicateWindows();
+        // Only duplicate URLs returned, at the same index in two unanchored windows.
+        tabs = tabs.filter(tab => [3, 5].includes(tab.id));
+        tabs[1].index = 1;
+        const store = new SpaceStore();
+        store.install();
+        signal();
+        await store.dispatch({ action: 'get' });
+        assert.deepEqual(local.spaces.map(space => space.temporaryTabs), [[], [3, 5]]);
+        assert.deepEqual(local.spaces.map(space => space.spaceBookmarks), [[], []]);
+        assert.deepEqual(local.pinnedTabStatesById, {});
+        assert.deepEqual(local.tabNameOverridesById, {});
+    });
+}
+
 test('worker restart preserves session membership and opener determines new tab space', async () => {
     const store = new SpaceStore(); await store.dispatch({ action: 'get' });
     const child = { id: 3, windowId: 1, openerTabId: 2, url: 'https://child.test/' }; tabs.push(child);
@@ -1144,6 +1596,56 @@ test('space order follows the order of space folders under Arcify', async () => 
     assert.deepEqual(local.spaces.map(s => s.id), ['a', 'b']);
 });
 
+function startupLayouts(layouts, windowIds, tabIds) {
+    return layouts.flatMap((layout, window) => layout.map((path, index) => ({
+        id: tabIds[window] + index, windowId: windowIds[window], index, active: index === 0,
+        ...(path && { url: `https://startup.test/${path}` }),
+    })));
+}
+
+for (const sample of ['duplicate-only', 'recycled IDs', 'unique anchor']) {
+    test(`startup keeps both Spaces when window order distinguishes ${sample}`, async () => {
+        delete session.spaceSession;
+        local.lastActiveSpaceId = 'a';
+        const layouts = [['a', 'b', 'c'], ['b', 'a', 'c']];
+        if (sample === 'unique anchor') layouts[0].push('unique');
+        const old = startupLayouts(layouts, [1, 2], [10, 20]);
+        local.spaces = [space('a', old.filter(tab => tab.windowId === 1).map(tab => tab.id)),
+            space('b', old.filter(tab => tab.windowId === 2).map(tab => tab.id))];
+        local.spaceTabSnapshot = old.map(({ id, windowId, index, url }) => ({
+            tabId: id, windowId, index, url, spaceId: windowId === 1 ? 'a' : 'b', section: 'temporaryTabs', order: index,
+        }));
+        const windows = sample === 'recycled IDs' ? [2, 1] : [11, 12];
+        const ids = sample === 'recycled IDs' ? [20, 10] : [110, 120];
+        tabs = startupLayouts(layouts, windows, ids).reverse();
+        const store = new SpaceStore();
+        await store.dispatch({ action: 'get' });
+        assert.deepEqual(local.spaces.map(space => space.temporaryTabs),
+            layouts.map((layout, window) => layout.map((_, index) => ids[window] + index)));
+        assert.deepEqual(session.activeSpaces, { [windows[0]]: 'a', [windows[1]]: 'b' });
+    });
+}
+
+for (const [name, savedLayout, currentLayout] of [
+    ['indistinguishable windows', [['a', 'b', 'c'], ['a', 'b', 'c']], [['a', 'b', 'c'], ['a', 'b', 'c']]],
+    ['a missing live row', [['a', 'b', 'c'], ['b', 'a', 'c']], [['a', 'b', 'c'], ['b', 'c']]],
+    ['a missing saved row', [['a', 'b', 'c'], ['b', 'a']], [['a', 'b', 'c'], ['b', 'a', 'c']]],
+    ['a missing address', [['a', 'b', 'c'], ['b', 'a', 'c']], [['a', 'b', 'c'], [null, 'a', 'c']]],
+    ['a reordered window', [['a', 'b', 'c'], ['b', 'a', 'c']], [['a', 'b', 'c'], ['b', 'c', 'a']]],
+    ['a competing live layout', [['a', 'b', 'c'], ['b', 'a', 'c']], [['a', 'b', 'c'], ['a', 'b', 'c']]],
+    ['a competing saved layout', [['a', 'b', 'c'], ['a', 'b', 'c']], [['a', 'b', 'c'], ['b', 'a', 'c']]],
+    ['indistinguishable same-window peers', [['a', 'b', 'c', 'c'], ['b', 'a', 'c', 'c']], [['a', 'b', 'c', 'c'], ['b', 'a', 'c', 'c']]],
+]) {
+    test(`startup layout evidence does not rebind duplicates with ${name}`, () => {
+        const saved = startupLayouts(savedLayout, [1, 2], [10, 20]).map(({ id, windowId, index, url }) => ({
+            tabId: id, windowId, index, url, pinnedState: { bookmarkId: `old-${id}` }, nameOverride: `old name ${id}`,
+        }));
+        const current = startupLayouts(currentLayout, [2, 1], [20, 10]);
+        const matches = matchStartupRestores(saved, current);
+        for (const tab of current.filter(tab => tab.url?.endsWith('/c'))) assert.equal(matches.has(tab.id), false);
+    });
+}
+
 test('restart uses positions and unique window anchors for duplicate URLs', async () => {
     delete session.spaceSession;
     local.spaces = [space('a', [1, 3]), space('b', [2, 4, 5])];
@@ -1250,6 +1752,176 @@ test('window-close recovery is session-local, position-matched, and expires', as
     assert.equal(session.spaceRestoreQueue.length, 0);
 });
 
+async function selectiveRestoreFixture(t, { shared, anchorFirst, identical, mixed, competing, duplicate } = {}) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const tab = (id, windowId, index, url, active = false) => ({ id, windowId, index, url, active, groupId: -1 });
+    const ntp = 'chrome://newtab/';
+    const x = 'https://shared.test/';
+    const closed = shared ? [tab(2, 2, 0, x), tab(3, 2, 1, 'https://earlier.test/', true)] : [
+        tab(2, 2, 0, ntp), tab(3, 2, 1, 'https://work.test/'), tab(4, 2, 2, 'https://peer.test/'),
+        tab(5, 2, 3, 'https://other.test/'), tab(6, 2, 4, 'https://tail.test/', true),
+    ];
+    const newer = shared ? [tab(4, 3, 0, x), tab(5, 3, 1, identical ? closed[1].url : 'https://newer.test/', true)] :
+        competing ? [tab(7, 3, 0, 'https://matching-navigation.test/', true)] : [];
+    if (duplicate) closed[2].url = closed[1].url;
+    if (anchorFirst) {
+        for (const window of [closed, newer].filter(window => window.length)) {
+            window.push(window.shift());
+            window.forEach((tab, index) => { tab.index = index; });
+        }
+    }
+    const keeper = tab(1, 1, 0, 'https://keeper.test/', true);
+    tabs = [keeper, ...closed, ...newer];
+    const savedMembers = closed.map(tab => [tab.id, mixed && tab.id === 5 ? 'a' : shared ? 'a' : 'b']);
+    local.spaces = [space('a', [...(shared ? [] : [1]), ...savedMembers.filter(([, id]) => id === 'a').map(([id]) => id)]),
+        space('b', [...(shared ? [1] : []), ...savedMembers.filter(([, id]) => id === 'b').map(([id]) => id), ...newer.map(tab => tab.id)])];
+    if (duplicate) {
+        local.spaces[1].temporaryTabs = [2, 5, 6];
+        local.spaces[1].spaceBookmarks = [3, 4];
+        local.pinnedTabStatesById = { 3: { bookmarkId: 'first', pinnedUrl: closed[1].url },
+            4: { bookmarkId: 'second', pinnedUrl: closed[2].url } };
+        local.tabNameOverridesById = { 3: { title: 'First' }, 4: { title: 'Second' }, 5: { title: 'Unique' } };
+    }
+    session.activeSpaces = { 1: shared ? 'b' : 'a', 2: shared ? 'a' : 'b', ...(newer.length && { 3: 'b' }) };
+    session.lastActiveSpaceId = 'b';
+    const store = new SpaceStore();
+    store.install();
+    const flush = () => store.run(() => store.persist());
+    await store.run(() => {});
+    for (const window of [closed, newer]) {
+        tabs = tabs.filter(tab => !window.includes(tab));
+        for (const tab of [...window].reverse()) chrome.tabs.onRemoved.emit(tab.id, { windowId: tab.windowId, isWindowClosing: true });
+    }
+    chrome.tabs.onActivated.emit({ windowId: 1, tabId: 1 });
+    await flush();
+    const reopened = closed.map(tab => ({ ...tab, id: tab.id + 20, windowId: 4 }));
+    const create = (tab, first = false) => {
+        if (tab.active) for (const existing of tabs) if (existing.windowId === 4) existing.active = false;
+        const live = { ...tab, active: first || tab.active };
+        tabs.push(live);
+        chrome.tabs.onCreated.emit({ ...live, pendingUrl: tab.url });
+        if (live.active) chrome.tabs.onActivated.emit({ windowId: 4, tabId: tab.id });
+        return live;
+    };
+    const own = tabId => ownerOf(local.spaces, tabId)?.id;
+    return { store, flush, reopened, create, own, keeper, newer, savedMembers };
+}
+
+for (const [scenario, options] of [
+    ['leading New Tab Page', {}],
+    ['trailing New Tab Page control', { anchorFirst: true }],
+    ['leading New Tab Page with split memberships', { mixed: true }],
+    ['shared first address in an earlier closed window', { shared: true }],
+    ['first unique anchor control', { shared: true, anchorFirst: true }],
+]) {
+    test(`sync-off window recovery: ${scenario}`, async t => {
+        const { flush, reopened, create, own, keeper, newer, savedMembers } = await selectiveRestoreFixture(t, options);
+        reopened.forEach((tab, index) => create(tab, index === 0));
+        await flush();
+        for (const [id, spaceId] of savedMembers) assert.equal(own(id + 20), spaceId, `tab ${id} should recover in ${spaceId}`);
+        const selected = options.shared ? 'a' : 'b';
+        assert.deepEqual(session.activeSpaces, { 1: options.shared ? 'b' : 'a', 4: selected });
+        assert.equal(session.lastActiveSpaceId, selected);
+        assert.deepEqual(session.spaceRestoreQueue.map(record => record.tabId), newer.map(tab => tab.id));
+        assert.deepEqual(local.spaces.find(space => space.id === selected).temporaryTabs,
+            savedMembers.filter(([, id]) => id === selected).map(([id]) => id + 20));
+        assert.ok(local.spaceTabSnapshot.every(record => record.url !== 'chrome://newtab/'));
+        assert.deepEqual(tabs, [keeper, ...reopened]);
+        assert.deepEqual(mutations, []);
+    });
+}
+
+for (const scenario of ['ordinary NTP then navigation', 'NTP navigation during creation', 'late matching tabs',
+    'mismatched layout', 'opener link', 'private tab', 'native pin', 'ambiguous source', 'moved and returned', 'expired source']) {
+    test(`sync-off cohort does not claim a window after ${scenario}`, async t => {
+        const shared = scenario === 'ambiguous source' || scenario === 'late matching tabs';
+        let now = 10_000;
+        t.mock.method(Date, 'now', () => now);
+        const competing = scenario.includes('navigation');
+        const { store, flush, reopened, create, own, newer } = await selectiveRestoreFixture(t, {
+            shared, competing, identical: scenario === 'ambiguous source',
+        });
+        const queueBefore = structuredClone(session.spaceRestoreQueue);
+        if (scenario === 'expired source') now += restoreLifetime - 1;
+        const first = create(reopened[0], true);
+        await store.run(() => {});
+        if (competing) {
+            if (scenario === 'ordinary NTP then navigation') await flush();
+            first.url = newer[0].url; // An exact URL/index match to a different closed window.
+            chrome.tabs.onUpdated.emit(first.id, { url: first.url }, { ...first });
+        }
+        if (scenario !== 'ordinary NTP then navigation') {
+            if (scenario === 'late matching tabs') {
+                // Elapse the creation interval even if persistence hasn't run.
+                now += 1000;
+            }
+            if (scenario === 'expired source') now += 1;
+            if (scenario === 'mismatched layout') reopened.at(-1).url = 'https://unrelated.test/';
+            if (scenario === 'opener link') reopened[1].openerTabId = first.id;
+            if (scenario === 'private tab') reopened[1].incognito = true;
+            if (scenario === 'native pin') reopened[1].pinned = true;
+            reopened.slice(1).forEach(tab => create(tab));
+            if (scenario === 'moved and returned') {
+                chrome.tabs.onMoved.emit(first.id, { windowId: 4, fromIndex: 0, toIndex: 1 });
+                chrome.tabs.onMoved.emit(first.id, { windowId: 4, fromIndex: 1, toIndex: 0 });
+            }
+        }
+        await flush();
+        const fallback = shared ? 'b' : 'a';
+        for (const tab of reopened.filter(tab => tabs.some(live => live.id === tab.id))) {
+            assert.equal(own(tab.id), tab.pinned ? undefined : fallback);
+        }
+        assert.equal(session.activeSpaces[4], fallback);
+        assert.deepEqual(session.spaceRestoreQueue, scenario === 'expired source' ? [] : queueBefore);
+        assert.deepEqual(mutations, []);
+    });
+}
+
+test('sync-off recovery does not bind same-source duplicate pins or names by their URL', async t => {
+    const { flush, reopened, create, own } = await selectiveRestoreFixture(t, { duplicate: true });
+    reopened.forEach((tab, index) => create(tab, index === 0));
+    await flush();
+    assert.ok(reopened.every(tab => own(tab.id) === 'b'));
+    assert.deepEqual(local.spaces[1].spaceBookmarks, []);
+    for (const id of [23, 24]) {
+        assert.equal(local.pinnedTabStatesById[id], undefined);
+        assert.equal(local.tabNameOverridesById[id], undefined);
+    }
+    assert.deepEqual(local.tabNameOverridesById[25], { title: 'Unique' });
+});
+
+for (const accept of [true, false]) {
+    test(`sync-off recovery ${accept ? 'protects the initial load but not the next one' : 'routes normally if the strip fails proof'}`, async t => {
+        const { store, flush, reopened, create, own } = await selectiveRestoreFixture(t, { mixed: true });
+        await store.airTraffic({ action: 'set', rules: [{ pattern: 'other.test/*', spaceId: 'b' }] });
+        const live = reopened.map((tab, index) => create(tab, index === 0));
+        const routed = live[3];
+        routed.status = 'loading';
+        chrome.tabs.onUpdated.emit(routed.id, { status: 'loading', url: routed.url }, { ...routed });
+        await store.run(() => {});
+        assert.equal(ownerOf(store.spaces, routed.id).id, 'a'); // Still provisional.
+        if (!accept) live.at(-1).url = 'https://changed.test/'; // Fresh query no longer matches.
+        await flush();
+        assert.equal(own(routed.id), accept ? 'a' : 'b');
+        if (!accept) return;
+        for (const status of ['complete', 'loading']) {
+            routed.status = status;
+            chrome.tabs.onUpdated.emit(routed.id, { status }, { ...routed });
+        }
+        await flush();
+        assert.equal(own(routed.id), 'b');
+    });
+}
+
+test('sync-off window proof wins over sidebar bootstrap but not an explicit Space switch', async t => {
+    const { store, reopened, create } = await selectiveRestoreFixture(t);
+    reopened.forEach((tab, index) => create(tab, index === 0));
+    await store.dispatch({ action: 'activate', windowId: 4, spaceId: 'a', onlyIfUnset: true });
+    assert.equal(session.activeSpaces[4], 'b');
+    await store.dispatch({ action: 'activate', windowId: 4, spaceId: 'a' });
+    assert.equal(session.activeSpaces[4], 'a');
+});
+
 test('durable snapshot caps entries and skips oversize URLs without dropping live membership', async () => {
     tabs = [{ id: 1, windowId: 1, index: 0, url: `data:text/plain,${'x'.repeat(9000)}` },
         ...Array.from({ length: 520 }, (_, index) => ({
@@ -1262,7 +1934,8 @@ test('durable snapshot caps entries and skips oversize URLs without dropping liv
     assert.equal(local.spaceTabSnapshot.some(record => record.tabId === 1), false);
 });
 
-test('tab event bursts coalesce and explicit assignments await storage', async () => {
+test('tab event bursts coalesce and explicit assignments await storage', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const store = new SpaceStore();
     store.install();
     await store.run(() => {});
@@ -1287,12 +1960,15 @@ test('tab event bursts coalesce and explicit assignments await storage', async (
     }
     await store.run(() => {});
     assert.equal(ownerOf(store.spaces, 5).id, 'a');
+    t.mock.timers.tick(149);
     assert.equal(snapshotWrites, 0);
+    t.mock.timers.tick(1);
     await afterWrite;
     await store.run(() => {});
     assert.equal(snapshotWrites, 1);
     assert.equal(ownerOf(local.spaces, 5).id, 'a');
 
+    tabs[0].active = true;
     chrome.tabs.onActivated.emit({ tabId: 1, windowId: 1 });
     await store.dispatch({ action: 'assign', tabId: 5, spaceId: 'b', pinned: true });
     assert.equal(snapshotWrites, 2);

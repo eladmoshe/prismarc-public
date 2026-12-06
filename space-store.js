@@ -7,7 +7,8 @@ import { LocalStorage } from './localstorage.js';
 import { getMovedPinPlacements, getSpaceBookmarkById, getSpaceBookmarkFolder, isFolderInBookmarkRoot, removeSpacePin, withSpacePinMoves } from './space-bookmarks.js';
 import { Utils } from './utils.js';
 import { APPEARANCE_THEME_KEY, DEFAULT_SPACE_COLOR, LIGHT_SPACE_COLOR, isAppearanceTheme } from './space-colors.js';
-import { boundRestoreRecords, matchStartupRestores, restoreLifetime, restoreUrl } from './space-restore.js';
+import { beginUngroupedCohort, boundRestoreRecords, groupedWindowUrl, matchGroupedWindowRestore, matchStartupRestores,
+    matchUngroupedWindowRestore, restoreLifetime, restoreUrl, ungroupedCreationUrl } from './space-restore.js';
 
 const sections = ['spaceBookmarks', 'temporaryTabs'];
 export const tabIds = space => sections.flatMap(key => space?.[key] || []);
@@ -25,6 +26,26 @@ async function storageCall(operation) {
     try { return await operation(); }
     catch (error) { throw storageUnavailable(error); }
 }
+// Only use native IDs after Chrome reports an in-place extension reload.
+// A tab's index can move before the previous worker flushes its snapshot.
+function matchReloadTabs(records, liveById) {
+    const matches = new Map();
+    const seen = new Set();
+    for (const record of records) {
+        const id = record.tabId;
+        if (seen.has(id)) {
+            matches.delete(id);
+            continue;
+        }
+        seen.add(id);
+        const tab = liveById.get(id);
+        if (tab && !tab.pinned && !tab.incognito && tab.windowId === record.windowId && restoreUrl(tab) === record.url) {
+            matches.set(id, record);
+        }
+    }
+    return matches;
+}
+
 // The service worker is the only writer. UI patches express changes relative to the
 // panel's previous view, so a stale panel cannot erase tabs created in another window.
 export function applySpacePatch(current, before, after) {
@@ -68,6 +89,11 @@ export class SpaceStore {
         this.chain = Promise.resolve();
         this.initialized = false;
         this.restoredDestinations = new Map();
+        this.closedRestoreBatches = new Map();
+        this.ungroupedRestoreCohorts = new Map();
+        this.deferredGroupedRoutes = new Map();
+        this.retainedNativeOrders = new Map();
+        this.nativeLayouts = new Map();
         this.removedBookmarkIds = new Set();
         this.movedBookmarkIds = new Set();
     }
@@ -155,17 +181,19 @@ export class SpaceStore {
         return { id: entry.spaceUuid, spaceUuid: entry.spaceUuid, uuid: entry.spaceUuid,
             bookmarkFolderId: folder.id, name, color: color || entry.color || DEFAULT_SPACE_COLOR, spaceBookmarks: [], temporaryTabs: [] };
     }
-    async initialize() {
+    async initialize({ workerWakeOnly = false } = {}) {
         if (this.initialized) return;
-        const data = await storageCall(() => chrome.storage.local.get([
-            'spaces', 'spaceModelVersion', 'spaceTabSnapshot', 'archivedTabs', 'lastActiveSpaceId', 'defaultSpaceName',
-            AIR_TRAFFIC_RULES_KEY
-        ]));
         const session = await storageCall(() => chrome.storage.session.get([
             'spaceSession', 'spaceRestoreQueue', 'spaceRestoreWindows', 'spaceKnownWindows', 'spaceStartupPending', 'activeSpaces',
             'lastActiveSpaceId', 'restoredTabRanks', 'pendingRestoredTabs'
         ]));
+        if (workerWakeOnly && !session.spaceSession) return;
+        const data = await storageCall(() => chrome.storage.local.get([
+            'spaces', 'spaceModelVersion', 'spaceTabSnapshot', 'archivedTabs', 'lastActiveSpaceId', 'defaultSpaceName',
+            AIR_TRAFFIC_RULES_KEY, 'syncTabGroups'
+        ]));
         this.spaces = data.spaces || [];
+        this.groupSyncEnabled = Boolean(data.syncTabGroups);
         const rules = data[AIR_TRAFFIC_RULES_KEY];
         this.airTrafficRules = Array.isArray(rules) ?
             rules.slice(0, AIR_TRAFFIC_RULE_LIMIT).map(compileAirTrafficRule).filter(Boolean) : [];
@@ -179,7 +207,7 @@ export class SpaceStore {
         this.lastActiveSpaceId = session.lastActiveSpaceId || data.lastActiveSpaceId || null;
         this.defaultSpaceName = data.defaultSpaceName || 'Home';
         const live = await chrome.tabs.query({});
-        this.liveDetails = new Map(live.map(tab => [tab.id, tab]));
+        this.rememberNativeLayout(new Map(live.map(tab => [tab.id, tab])));
         this.knownWindows = new Set(live.map(tab => tab.windowId));
         let startupMatches = new Map();
         if (data.spaceModelVersion !== 2) {
@@ -207,18 +235,35 @@ export class SpaceStore {
                 archivedTabs: data.archivedTabs.map(t => ({ ...t, spaceId: idMap.get(t.spaceId) || t.spaceId }))
             }));
         } else if (!session.spaceSession) {
-            // Chrome tab IDs are session-local. Never accept an old ID after restart.
             // Older versions mixed closed tabs into the durable snapshot. A recorded
             // ID must still be listed as live in the saved space and section.
-            const expiresAt = Date.now() + restoreLifetime;
-            this.restoreQueue = boundRestoreRecords((data.spaceTabSnapshot || [])
-                .filter(record => sections.includes(record?.section) && this.spaces.some(space =>
-                    space.id === record.spaceId && (record.tabId == null || space[record.section]?.includes(record.tabId))))
-                .map(record => ({ ...record, source: 'startup', expiresAt })));
-            startupMatches = matchStartupRestores(this.restoreQueue, live);
-            this.startupPending = new Set(live.filter(tab => !tab.pinned && !tab.incognito &&
-                !tab.url && !tab.pendingUrl).map(tab => tab.id));
-            this.spaces.forEach(s => { s.spaceBookmarks = []; s.temporaryTabs = []; delete s.lastTab; });
+            const records = (data.spaceTabSnapshot || []).filter(record => sections.includes(record?.section) &&
+                this.spaces.some(space => space.id === record.spaceId &&
+                    (record.tabId == null || space[record.section]?.includes(record.tabId))));
+            if (this.extensionReloaded && !this.browserStarting) {
+                const matches = matchReloadTabs(boundRestoreRecords(records), this.liveDetails);
+                this.reloadedTabIds = new Set(matches.keys());
+                for (const space of this.spaces) {
+                    for (const key of sections) space[key] = (space[key] || []).filter(id => {
+                        const record = matches.get(id);
+                        return record?.spaceId === space.id && record.section === key;
+                    });
+                    if (matches.get(space.lastTab)?.spaceId !== space.id) delete space.lastTab;
+                }
+                for (const [id, record] of matches) {
+                    const tab = this.liveDetails.get(id);
+                    if (tab.status !== 'complete' || tab.discarded || tab.pendingUrl) this.keepRestoredDestination(id, record.url);
+                }
+            } else {
+                // Native IDs can be reused after a browser restart. Only use URL
+                // and layout evidence in this path, even if the old IDs all exist.
+                const expiresAt = Date.now() + restoreLifetime;
+                this.restoreQueue = boundRestoreRecords(records.map(record => ({ ...record, source: 'startup', expiresAt })));
+                startupMatches = matchStartupRestores(this.restoreQueue, live);
+                this.startupPending = new Set(live.filter(tab => !tab.pinned && !tab.incognito &&
+                    !tab.url && !tab.pendingUrl).map(tab => tab.id));
+                this.spaces.forEach(s => { s.spaceBookmarks = []; s.temporaryTabs = []; delete s.lastTab; });
+            }
             this.active = {};
             this.restoredRanks.clear();
             this.resetTabMetadata = true;
@@ -298,42 +343,224 @@ export class SpaceStore {
             (rank.get(a.bookmarkFolderId) ?? folders.length) - (rank.get(b.bookmarkFolderId) ?? folders.length));
         return before !== JSON.stringify(this.spaces);
     }
-    pruneRestoreQueue() {
-        const now = Date.now();
-        const validSpaces = new Set(this.spaces.map(space => space.id));
-        this.restoreQueue = boundRestoreRecords(this.restoreQueue.filter(record => record?.expiresAt > now
-            && sections.includes(record.section) && validSpaces.has(record.spaceId)));
-    }
-    registerWindow(tab) {
-        if (this.knownWindows.has(tab.windowId)) return;
-        this.knownWindows.add(tab.windowId);
-        // A normal new-tab page marks an ordinary new window. Chrome can
-        // instead report an as-yet unresolved address for a restored tab.
-        if (tab.incognito || tab.openerTabId || (!restoreUrl(tab) && (tab.url || tab.pendingUrl))) return;
-        const now = Date.now();
-        if (this.restoreQueue.some(record => record.source === 'closed' && record.expiresAt > now)) {
-            this.restoreWindows.set(tab.windowId, { expiresAt: now + restoreLifetime, pendingTabs: [] });
+    rememberNativeLayout(tabs) {
+        this.liveDetails = tabs;
+        this.nativeLayouts.clear();
+        for (const tab of tabs.values()) {
+            // Native pins never enter the Space model. Keep the original indices
+            // of the other tabs, but don't require records for native pins.
+            if (tab.pinned) continue;
+            const layout = this.nativeLayouts.get(tab.windowId) || { size: 0, ungrouped: true };
+            layout.size++;
+            if (tab.groupId >= 0) layout.ungrouped = false;
+            this.nativeLayouts.set(tab.windowId, layout);
         }
     }
-    matchClosedWindow(tab) {
+    boundedRestoreQueue() {
+        const now = Date.now();
+        const validSpaces = new Set(this.spaces.map(space => space.id));
+        return boundRestoreRecords(this.restoreQueue.filter(record => record?.expiresAt > now
+            && sections.includes(record.section) && validSpaces.has(record.spaceId)));
+    }
+    pruneRestoreQueue() {
+        this.restoreQueue = this.boundedRestoreQueue();
+    }
+    registerWindow(tab, createdAt) {
+        if (this.knownWindows.has(tab.windowId)) return;
+        this.knownWindows.add(tab.windowId);
+        const now = Date.now();
+        if (!this.groupSyncEnabled && this.restoreQueue.length && tab.index === 0 && ungroupedCreationUrl(tab)) {
+            const closed = this.boundedRestoreQueue().filter(record => record.source === 'closed' && record.windowId !== tab.windowId);
+            const cohort = beginUngroupedCohort(closed, tab, createdAt + persistenceDelay);
+            if (cohort) {
+                // Withhold every restore assignment until the whole strip agrees.
+                // A failed cohort must not fall through to matching later links.
+                this.ungroupedRestoreCohorts.set(tab.windowId, cohort);
+                return;
+            }
+        }
+        // Outside a corroborated cohort, an NTP marks an ordinary new window.
+        // Chrome can instead report an unresolved address for a restored tab.
+        if (tab.incognito || tab.openerTabId || (!restoreUrl(tab) && (tab.url || tab.pendingUrl))) return;
+        if (this.restoreQueue.some(record => record.source === 'closed' && record.expiresAt > now)) {
+            this.restoreWindows.set(tab.windowId, { expiresAt: now + restoreLifetime, pendingTabs: [],
+                ...(tab.pinned && { firstPinnedTabId: tab.id }) });
+        }
+    }
+    recordUngroupedCreation(tab, createdAt) {
+        const cohort = this.ungroupedRestoreCohorts.get(tab.windowId);
+        if (!cohort) return;
+        const url = ungroupedCreationUrl(tab);
+        if (url && tab.index === cohort.created.size && !cohort.created.has(tab.id) && createdAt <= cohort.deadline) {
+            cohort.candidates = cohort.candidates.filter(strip => strip[tab.index]?.url === url);
+            if (cohort.candidates.length) {
+                cohort.created.set(tab.id, { index: tab.index, url });
+                return;
+            }
+        }
+        this.ungroupedRestoreCohorts.delete(tab.windowId);
+    }
+    checkUngroupedCreation(tab) {
+        const cohort = this.ungroupedRestoreCohorts.get(tab.windowId);
+        const creation = cohort?.created.get(tab.id);
+        if (creation && (tab.index !== creation.index || ungroupedCreationUrl(tab) !== creation.url)) {
+            this.ungroupedRestoreCohorts.delete(tab.windowId);
+        }
+    }
+    reconcileUngroupedWindowRestores(tabs) {
+        const recovered = new Set();
+        if (!this.ungroupedRestoreCohorts.size) return recovered;
+        const now = Date.now();
+        const pending = new Set(this.restoreQueue.filter(record => record.expiresAt > now));
+        const claimed = new Set([...this.restoreWindows.values()]
+            .filter(state => state.expiresAt > now).map(state => state.sourceWindowId));
+        for (const [windowId, cohort] of this.ungroupedRestoreCohorts) {
+            const live = [...tabs.values()].filter(tab => tab.windowId === windowId);
+            const strip = matchUngroupedWindowRestore(cohort, live, pending, claimed);
+            if (!strip || live.some(tab => !ownerOf(this.spaces, tab.id))) continue;
+            const selected = strip[0].selectedSpaceId;
+            const keepSelection = this.spaces.some(space => space.id === selected) &&
+                strip.every(record => record.selectedSpaceId === selected);
+            const duplicateUrls = new Set(strip.filter(record => strip.some(other => other !== record && other.url === record.url))
+                .map(record => record.url));
+            for (const tab of live) {
+                const record = strip[tab.index];
+                const previous = ownerOf(this.spaces, tab.id);
+                this.track(tab, record, { withoutIdentity: !restoreUrl(tab) || duplicateUrls.has(record.url) });
+                if (previous?.id !== record.spaceId && previous?.lastTab === tab.id) delete previous.lastTab;
+                if (!tab.active) continue;
+                const space = ownerOf(this.spaces, tab.id);
+                space.lastTab = tab.id;
+                this.active[windowId] = keepSelection ? selected : space.id;
+                if (this.lastActivatedTabId === tab.id) this.lastActiveSpaceId = this.active[windowId];
+            }
+            claimed.add(strip[0].windowId);
+            recovered.add(windowId);
+        }
+        // Never carry provisional creation evidence across persistence or a wake.
+        this.ungroupedRestoreCohorts.clear();
+        return recovered;
+    }
+    matchClosedWindow(tab, isCreated) {
         const now = Date.now();
         const window = this.restoreWindows.get(tab.windowId);
         const url = restoreUrl(tab);
-        if (!url || !window || window.expiresAt <= now || tab.openerTabId || !Number.isInteger(tab.index)) return;
+        if (!url || !window || window.expiresAt <= now || !Number.isInteger(tab.index)) return;
+        const linkedToNativePin = tab.openerTabId && isCreated && tab.openerTabId === window.firstPinnedTabId;
+        if (tab.openerTabId && !linkedToNativePin) return;
         const matches = this.restoreQueue.filter(record => record.source === 'closed' && record.expiresAt > now
             && record.url === url && record.index === tab.index && record.windowId !== tab.windowId
             && (window.sourceWindowId === undefined || window.sourceWindowId === record.windowId)
             && ![...this.restoreWindows].some(([id, state]) =>
                 id !== tab.windowId && state.expiresAt > now && state.sourceWindowId === record.windowId));
         if (matches.length === 1) {
-            window.sourceWindowId = matches[0].windowId;
-            return matches[0];
+            const record = matches[0];
+            if (window.sourceWindowId === undefined) {
+                this.beginGroupedWindowRestore(tab.windowId, record);
+                if (!linkedToNativePin || this.closedRestoreBatches.has(tab.windowId)) window.sourceWindowId = record.windowId;
+            }
+            // A pinned foreground tab can be the opener for the whole batch.
+            // That link only permits collecting evidence, not matching a tab.
+            if (!linkedToNativePin) return record;
         }
     }
-    track(tab, restored, isCreated = false) {
+    beginGroupedWindowRestore(windowId, anchor) {
+        if (!anchor.windowSize) return;
+        // Bound by count and bytes before copying any records into a batch.
+        this.pruneRestoreQueue();
+        const records = this.restoreQueue.filter(record => record.source === 'closed' && record.windowId === anchor.windowId);
+        if (records.length !== anchor.windowSize || !records.includes(anchor) ||
+            records.some(record => record.windowSize !== anchor.windowSize) ||
+            !records.some(record => record.groupId >= 0)) return;
+        const byIndex = new Map(records.map(record => [record.index, record]));
+        if (byIndex.size !== records.length) return;
+        const seen = new Set(), ambiguousUrls = new Set();
+        for (const { url } of records) {
+            if (seen.has(url)) ambiguousUrls.add(url);
+            seen.add(url);
+        }
+        this.closedRestoreBatches.set(windowId, { records, byIndex, ambiguousUrls, created: new Map(), matched: new Map() });
+    }
+    recordGroupedCreation(tab) {
+        const batch = this.closedRestoreBatches.get(tab.windowId);
+        if (!batch) return;
+        const record = batch.byIndex.get(tab.index);
+        if (batch.created.size >= batch.records.length || !record || record.url !== groupedWindowUrl(tab)) {
+            this.closedRestoreBatches.delete(tab.windowId);
+        } else {
+            batch.created.set(tab.id, tab.index);
+        }
+    }
+    reconcileGroupedWindowRestores(tabs) {
+        const recoveredWindows = new Set();
+        const recoveredOrders = new Map();
+        const pending = new Set(this.restoreQueue);
+        const now = Date.now();
+        for (const [windowId, { records, created, matched, ambiguousUrls }] of this.closedRestoreBatches) {
+            if (records.some(record => record.expiresAt <= now)) continue;
+            const windowTabs = [...tabs.values()].filter(tab => tab.windowId === windowId);
+            const matches = matchGroupedWindowRestore(records, created, windowTabs.filter(tab => !tab.pinned));
+            // A record absent from the queue must have been matched to this exact
+            // tab already. An eviction or changed record invalidates the batch.
+            if (!matches || [...matches].some(([tab, record]) =>
+                !pending.has(record) && matched.get(record) !== tab.id)) continue;
+            for (const [tab, record] of matches) {
+                if (!pending.has(record)) continue;
+                const previous = ownerOf(this.spaces, tab.id);
+                this.track(tab, record);
+                if (tab.active && (!this.active[windowId] || this.active[windowId] === previous?.id)) {
+                    this.active[windowId] = record.spaceId;
+                    if (previous?.lastTab === tab.id) delete previous.lastTab;
+                    ownerOf(this.spaces, tab.id).lastTab = tab.id;
+                    if (this.lastActivatedTabId === tab.id) this.lastActiveSpaceId = record.spaceId;
+                }
+            }
+            // Chrome can make a native pin foreground on reopen. It has no
+            // Space owner, so use the selection from this proven source window,
+            // not the last global selection or a URL-based guess.
+            const selected = records[0].selectedSpaceId;
+            if (windowTabs.some(tab => tab.pinned && tab.active) && this.spaces.some(space => space.id === selected) &&
+                records.every(record => record.selectedSpaceId === selected)) {
+                this.active[windowId] = selected;
+            }
+            recoveredWindows.add(windowId);
+            // Demoting an ambiguous pin changes its sidebar section, not its
+            // verified native slot. Record only the affected groups' exact order.
+            const demotedSpaces = new Set(records.filter(record => record.section === 'spaceBookmarks' &&
+                ambiguousUrls.has(record.url)).map(record => record.spaceId));
+            for (const spaceId of demotedSpaces) {
+                const members = [...matches].filter(([, record]) => record.spaceId === spaceId).map(([tab]) => tab);
+                recoveredOrders.set(`${spaceId}:${windowId}`, members.sort((a, b) => a.index - b.index).map(tab => tab.id));
+            }
+        }
+        // This is creation-burst evidence, not permission to match later links.
+        this.closedRestoreBatches.clear();
+        return { recoveredWindows, recoveredOrders };
+    }
+    invalidateGroupedRestoreForTabs(ids) {
+        for (const id of ids) {
+            const windowId = this.liveDetails.get(id)?.windowId;
+            this.closedRestoreBatches.delete(windowId);
+            this.ungroupedRestoreCohorts.delete(windowId);
+            this.deferredGroupedRoutes.delete(id);
+        }
+    }
+    invalidateGroupedRestoreForWindow(windowId) {
+        this.closedRestoreBatches.delete(windowId);
+        this.ungroupedRestoreCohorts.delete(windowId);
+        for (const [id, route] of this.deferredGroupedRoutes) {
+            if (route.windowId === windowId) this.deferredGroupedRoutes.delete(id);
+        }
+    }
+    track(tab, restored, { createdAt, withoutIdentity = false } = {}) {
+        const isCreated = createdAt !== undefined;
         const url = tab.url || tab.pendingUrl;
+        if (isCreated && !this.liveDetails.has(tab.id)) this.nativeLayouts.delete(tab.windowId);
         this.liveDetails.set(tab.id, tab);
-        if (isCreated) this.registerWindow(tab);
+        if (isCreated) {
+            this.registerWindow(tab, createdAt);
+            this.recordUngroupedCreation(tab, createdAt);
+        } else this.checkUngroupedCreation(tab);
         if (tab.pinned) {
             this.startupPending.delete(tab.id);
             for (const space of this.spaces) for (const key of sections) space[key] = space[key].filter(id => id !== tab.id);
@@ -348,7 +575,7 @@ export class SpaceStore {
             if (this.startupPending.has(tab.id) && restoreUrl(tab)) {
                 const now = Date.now();
                 restored = matchStartupRestores(this.restoreQueue.filter(record => record.source === 'startup' &&
-                    record.expiresAt > now), [...this.liveDetails.values()]).get(tab.id);
+                    record.expiresAt > now), [...this.liveDetails.values()], { exactLayouts: false }).get(tab.id);
                 this.startupPending.delete(tab.id);
             }
             const state = this.restoreWindows.get(tab.windowId);
@@ -356,9 +583,14 @@ export class SpaceStore {
                 const pendingIndex = state.pendingTabs.indexOf(tab.id);
                 if (isCreated && !url && !tab.openerTabId && pendingIndex < 0) state.pendingTabs.push(tab.id);
                 if (url && pendingIndex >= 0) state.pendingTabs.splice(pendingIndex, 1);
-                if (!restored && (isCreated || pendingIndex >= 0)) restored = this.matchClosedWindow(tab);
+                if (!restored && (isCreated || pendingIndex >= 0)) restored = this.matchClosedWindow(tab, isCreated);
             }
         }
+        if (isCreated) this.recordGroupedCreation(tab);
+        const batch = this.closedRestoreBatches.get(tab.windowId);
+        const groupedMatch = restored?.source === 'closed' && batch?.byIndex.get(restored.index) === restored;
+        withoutIdentity ||= groupedMatch && batch.ambiguousUrls.has(restored.url);
+        if (groupedMatch) batch.matched.set(restored, tab.id);
         const existing = ownerOf(this.spaces, tab.id);
         if (existing) {
             if (!restored) return;
@@ -375,14 +607,16 @@ export class SpaceStore {
             || selectedSpace
             || resolveDefaultSpace(this.spaces, this.defaultSpaceName);
         if (!space) return;
-        const key = restored?.section || 'temporaryTabs';
+        // Without independent identity, leave the saved bookmark closed. Putting
+        // the tab in spaceBookmarks would let sidebar hydration guess by URL.
+        const key = (!withoutIdentity && restored?.section) || 'temporaryTabs';
         if (restored) {
             if (tab.status !== 'complete' || tab.discarded || tab.pendingUrl) {
                 this.keepRestoredDestination(tab.id, restored.url);
             }
-            this.restoredMetadata.push({ ...restored, tabId: tab.id });
+            if (!withoutIdentity) this.restoredMetadata.push({ ...restored, tabId: tab.id });
             // Preserve extension order when Chrome restores tabs in a different order.
-            this.restoredRanks.set(tab.id, restored.order);
+            this.restoredRanks.set(tab.id, groupedMatch ? restored.index : restored.order);
             space[key].push(tab.id);
             space[key].sort((a, b) => (this.restoredRanks.get(a) ?? Infinity) - (this.restoredRanks.get(b) ?? Infinity));
             return true;
@@ -392,6 +626,7 @@ export class SpaceStore {
         else space[key].push(tab.id);
     }
     assignTab(tabId, target, pinned) {
+        this.invalidateGroupedRestoreForTabs([tabId]);
         this.startupPending.delete(tabId);
         this.restoredRanks.delete(tabId);
         for (const space of this.spaces) for (const key of sections) space[key] = space[key].filter(id => id !== tabId);
@@ -401,6 +636,7 @@ export class SpaceStore {
         this.restoredDestinations.set(tabId, url);
     }
     async routeTab(tab, checkedTab) {
+        this.checkUngroupedCreation(tab);
         const restored = this.restoredDestinations.get(tab.id);
         if (restored) {
             // Created and committed-URL events can both describe the reopened page.
@@ -420,6 +656,13 @@ export class SpaceStore {
         if (!current || current.url !== tab.url || current.pinned || current.incognito || current.discarded ||
             (current.pendingUrl && current.pendingUrl !== current.url)) return Boolean(restored);
 
+        if (this.closedRestoreBatches.get(current.windowId)?.created.has(current.id) ||
+            this.ungroupedRestoreCohorts.get(current.windowId)?.created.has(current.id)) {
+            // The initial navigation can commit before the restore is verified.
+            // Only route it if the creation cohort does not recover the window.
+            this.deferredGroupedRoutes.set(current.id, { url: current.url, windowId: current.windowId });
+            return Boolean(restored);
+        }
         this.assignTab(current.id, target, false);
         if (source.lastTab === current.id) delete source.lastTab;
         if (current.active) {
@@ -463,15 +706,15 @@ export class SpaceStore {
         this.persistencePending = true;
         try {
             const snapshot = () => this.writeSnapshot({ canSkip, restorePins });
-            let written;
-            try { written = await snapshot(); }
+            let result;
+            try { result = await snapshot(); }
             catch (error) {
                 if (!restorePins || error.code !== 'space_storage_unavailable') throw error;
                 // Only Undo retries the uncommitted local batch. The next
                 // attempt rereads eligibility and never recreates bookmarks.
-                written = await snapshot();
+                result = await snapshot();
             }
-            if (written) {
+            if (result.written) {
                 try { await this.writeSessionSnapshot(); }
                 catch (error) {
                     if (!restorePins) throw error;
@@ -485,8 +728,10 @@ export class SpaceStore {
                         return;
                     }
                 }
-                try { await syncSpaceGroups(this.spaces, this.active); }
-                catch (error) { Logger.warn('Tab group sync deferred:', error); }
+                const { recoveredWindows, recoveredOrders } = result;
+                try {
+                    await syncSpaceGroups(this.spaces, this.active, { recoveredWindows, recoveredOrders, retainedOrders: this.retainedNativeOrders });
+                } catch (error) { Logger.warn('Tab group sync deferred:', error); }
             }
             this.persistencePending = false;
             this.persistenceFailed = false;
@@ -499,16 +744,30 @@ export class SpaceStore {
     async writeSnapshot({ canSkip, restorePins }) {
         const tabs = new Map((await chrome.tabs.query({})).map(t => [t.id, t]));
         this.pruneRestoreQueue();
+        const recovery = this.reconcileGroupedWindowRestores(tabs);
+        const recoveredUngrouped = this.reconcileUngroupedWindowRestores(tabs);
+        const routes = this.deferredGroupedRoutes;
+        this.deferredGroupedRoutes = new Map();
+        for (const [id, { url, windowId }] of routes) {
+            if (recoveredUngrouped.has(windowId) || recovery.recoveredWindows.has(windowId)) continue;
+            const tab = tabs.get(id);
+            if (tab?.windowId === windowId && tab.url === url) await this.routeTab(tab);
+        }
         for (const [id, state] of this.restoreWindows) {
             if (state.expiresAt <= Date.now()) this.restoreWindows.delete(id);
-            else state.pendingTabs = state.pendingTabs.filter(tabId => tabs.has(tabId));
+            else {
+                // A new window's native pin is only evidence for its initial burst.
+                delete state.firstPinnedTabId;
+                state.pendingTabs = state.pendingTabs.filter(tabId => tabs.has(tabId));
+            }
         }
         const hasStartupRecords = this.restoreQueue.some(record => record.source === 'startup');
         for (const id of this.startupPending) {
             if (!tabs.has(id) || !hasStartupRecords) this.startupPending.delete(id);
         }
         if (!this.startupPending.size) this.restoreQueue = this.restoreQueue.filter(record => record.source !== 'startup');
-        return Utils.withPinnedTabStates(() => this.writeLocalSnapshot(tabs, { canSkip, restorePins }));
+        const written = await Utils.withPinnedTabStates(() => this.writeLocalSnapshot(tabs, { canSkip, restorePins }));
+        return { written, ...recovery };
     }
     async writeSessionSnapshot() {
         await storageCall(() => chrome.storage.session.set({
@@ -522,10 +781,14 @@ export class SpaceStore {
         }));
     }
     async writeLocalSnapshot(tabs, { canSkip, restorePins }) {
-        const metadata = this.resetTabMetadata ? {} : await storageCall(() =>
-            chrome.storage.local.get(['pinnedTabStatesById', 'tabNameOverridesById']));
-        const pinnedStates = metadata.pinnedTabStatesById || {};
-        const overrides = metadata.tabNameOverridesById || {};
+        const metadata = !this.resetTabMetadata || this.reloadedTabIds?.size ? await storageCall(() =>
+            chrome.storage.local.get(['pinnedTabStatesById', 'tabNameOverridesById'])) : {};
+        // Use the latest per-ID data on reload, not an older copy in the debounced
+        // snapshot. Never carry it over to another occurrence of the same URL.
+        const retainMetadata = states => this.reloadedTabIds ? Object.fromEntries(Object.entries(states || {})
+            .filter(([id]) => this.reloadedTabIds.has(Number(id)) && tabs.has(Number(id)))) : states || {};
+        const pinnedStates = retainMetadata(metadata.pinnedTabStatesById);
+        const overrides = retainMetadata(metadata.tabNameOverridesById);
         for (const record of this.restoredMetadata) {
             if (!tabs.has(record.tabId)) continue;
             if (record.pinnedState && !pinnedStates[record.tabId]) pinnedStates[record.tabId] = record.pinnedState;
@@ -610,7 +873,7 @@ export class SpaceStore {
             });
         }
         for (const id of this.restoredRanks.keys()) if (!liveIds.has(id)) this.restoredRanks.delete(id);
-        this.liveDetails = tabs;
+        this.rememberNativeLayout(tabs);
         const nextSnapshot = boundRestoreRecords(snapshot);
         // A removal callback can be queued while tabs.query is in flight.
         const writeMetadata = this.resetTabMetadata || this.restoredMetadata.length;
@@ -629,6 +892,7 @@ export class SpaceStore {
         this.movedBookmarkIds.clear();
         this.restoredMetadata = [];
         this.resetTabMetadata = false;
+        this.reloadedTabIds = null;
         return true;
     }
     async attachRestoredPins(spaces, pinnedStates, bindings) {
@@ -759,6 +1023,7 @@ export class SpaceStore {
                     for (const next of message.after) {
                         const prev = message.before.find(s => s.id === next.id);
                         for (const key of sections) if (JSON.stringify(next[key]) !== JSON.stringify(prev?.[key])) {
+                            this.invalidateGroupedRestoreForTabs([...(prev?.[key] || []), ...(next[key] || [])]);
                             for (const id of next[key] || []) this.restoredRanks.delete(id);
                         }
                     }
@@ -780,15 +1045,21 @@ export class SpaceStore {
                     return clone(this.spaces);
                 }
                 case 'activate':
+                    if (message.onlyIfUnset && this.ungroupedRestoreCohorts.has(message.windowId)) await this.persist();
+                    // A sidebar bootstrap is a fallback, not a newer user choice.
+                    if (message.onlyIfUnset && this.closedRestoreBatches.has(message.windowId)) await this.persist();
                     if (message.onlyIfUnset && this.spaces.some(space => space.id === this.active[message.windowId])) {
                         return clone(this.spaces);
                     }
+                    if (!message.onlyIfUnset) this.invalidateGroupedRestoreForWindow(message.windowId);
                     this.active[message.windowId] = message.spaceId;
+                    this.lastActivatedTabId = undefined;
                     this.lastActiveSpaceId = message.spaceId;
                     break;
                 case 'restoreFavoriteTabs': {
                     const restorePins = (Array.isArray(message.bindings) ? message.bindings : []).filter(binding => binding && Number.isInteger(binding.tabId) &&
                         Number.isInteger(binding.index) && typeof binding.bookmarkId === 'string');
+                    this.invalidateGroupedRestoreForTabs(restorePins.map(binding => binding.tabId));
                     if (restorePins.length) await this.persist({ restorePins });
                     return clone(this.spaces);
                 }
@@ -811,6 +1082,7 @@ export class SpaceStore {
                     break;
                 }
                 case 'import': {
+                    this.invalidateGroupedRestoreForWindow(message.windowId);
                     const groups = await chrome.tabGroups.query({ windowId: message.windowId });
                     const tabs = await chrome.tabs.query({ windowId: message.windowId });
                     for (const group of groups) {
@@ -836,6 +1108,19 @@ export class SpaceStore {
         });
     }
     install() {
+        // An unpacked Reload reports an update with the same manifest version.
+        // Session storage disappearing alone cannot distinguish it from Chrome
+        // restarting. Let the lifecycle event start recovery instead of running
+        // ahead of it at worker evaluation. Other wakes can still initialize on demand.
+        const initialize = () => this.run(() => {}).catch(error => this.reportFailure(error));
+        chrome.runtime.onStartup?.addListener(() => {
+            this.browserStarting = true;
+            return initialize();
+        });
+        chrome.runtime.onInstalled?.addListener(({ reason, previousVersion }) => {
+            this.extensionReloaded = reason === 'update' && previousVersion === chrome.runtime.getManifest().version;
+            return initialize();
+        });
         const handle = operation => this.run(async () => {
             if (await operation() !== false) this.schedulePersistence();
         }).catch(error => this.reportFailure(error));
@@ -859,11 +1144,20 @@ export class SpaceStore {
             }
             await this.persist({ bookmarkEventsOnly: true });
         }).catch(error => this.reportFailure(error)));
-        chrome.tabs.onCreated.addListener(tab => handle(async () => {
-            if (!this.track(tab, undefined, true)) await this.routeTab(tab);
-        }));
+        chrome.tabs.onCreated.addListener(tab => {
+            const createdAt = Date.now();
+            return handle(async () => {
+                if (!this.track(tab, undefined, { createdAt })) await this.routeTab(tab);
+            });
+        });
         chrome.tabs.onUpdated.addListener((id, change, tab) => {
             if (change.url || change.pinned !== undefined) return handle(async () => {
+                // Chrome can emit an unpin update after detaching a closing
+                // native pin (index -1). It is not a new Space member.
+                if (tab.index < 0) return false;
+                if (change.pinned !== undefined && this.liveDetails.get(id)?.pinned !== change.pinned) {
+                    this.nativeLayouts.delete(tab.windowId);
+                }
                 const restored = this.track(tab);
                 if (!restored && change.url && change.url === tab.url) await this.routeTab(tab);
             });
@@ -875,25 +1169,42 @@ export class SpaceStore {
             });
         });
         chrome.tabs.onRemoved.addListener((id, info) => handle(() => {
-            const previous = this.snapshotByTab.get(id) || this.previousSnapshotByTab?.get(id);
+            let previous = this.snapshotByTab.get(id) || this.previousSnapshotByTab?.get(id);
             const tab = this.liveDetails.get(id);
             const space = ownerOf(this.spaces, id);
             const section = sections.find(key => space?.[key].includes(id));
-            const url = (tab && restoreUrl(tab)) || previous?.url;
             const windowId = info?.windowId ?? tab?.windowId ?? previous?.windowId;
             const index = tab?.index ?? previous?.index;
+            const layout = this.nativeLayouts.get(windowId);
+            const windowSize = layout?.size;
+            // An ungrouped NTP records only current membership and position, not
+            // any durable metadata left over from a prior address on this tab.
+            const ungroupedNtp = tab && space && windowSize && layout.ungrouped && !this.groupSyncEnabled &&
+                !restoreUrl(tab) && groupedWindowUrl(tab);
+            if (ungroupedNtp) previous = undefined;
+            const url = ungroupedNtp || (tab && (windowSize && tab.groupId >= 0 ? groupedWindowUrl(tab) : restoreUrl(tab))) || previous?.url;
+            this.ungroupedRestoreCohorts.delete(windowId);
             if (info?.isWindowClosing) {
                 this.knownWindows.delete(windowId);
                 this.restoreWindows.delete(windowId);
+                this.invalidateGroupedRestoreForWindow(windowId);
+                // Capture once, even if Chrome removes a native pin first.
+                if (layout && !Object.hasOwn(layout, 'selectedSpaceId')) layout.selectedSpaceId = this.active[windowId] ?? null;
                 delete this.active[windowId];
-                if (url && !tab?.incognito && !tab?.pinned && Number.isInteger(windowId) && Number.isInteger(index) && (space || previous)) {
+                const staleGroupedPosition = tab?.groupId >= 0 && !windowSize;
+                if (url && !staleGroupedPosition && !tab?.incognito && !tab?.pinned &&
+                    Number.isInteger(windowId) && Number.isInteger(index) && index >= 0 && (space || previous)) {
                     this.restoreQueue.unshift({
                         ...previous, tabId: id, spaceId: space?.id ?? previous.spaceId,
                         section: section ?? previous.section, order: previous?.order ?? space[section].indexOf(id),
-                        url, windowId, index, source: 'closed', expiresAt: Date.now() + restoreLifetime
+                        url, windowId, index, source: 'closed', expiresAt: Date.now() + restoreLifetime,
+                        ...(windowSize && { windowSize, groupId: tab?.groupId ?? -1, selectedSpaceId: layout.selectedSpaceId })
                     });
                 }
+            } else {
+                this.nativeLayouts.delete(windowId);
             }
+            this.deferredGroupedRoutes.delete(id);
             this.restoredDestinations.delete(id);
             this.snapshotByTab.delete(id);
             this.previousSnapshotByTab?.delete(id);
@@ -906,6 +1217,8 @@ export class SpaceStore {
             }
         }));
         chrome.tabs.onReplaced.addListener((added, removed) => handle(async () => {
+            this.ungroupedRestoreCohorts.delete(this.liveDetails.get(removed)?.windowId);
+            this.deferredGroupedRoutes.delete(removed);
             const destination = this.restoredDestinations.get(removed);
             if (destination) this.keepRestoredDestination(added, destination);
             this.restoredDestinations.delete(removed);
@@ -933,36 +1246,73 @@ export class SpaceStore {
                 if (replacement && !this.track(replacement)) await this.routeTab(replacement, replacement);
             }
         }));
-        chrome.tabs.onActivated.addListener(info => handle(() => {
+        chrome.tabs.onActivated.addListener(info => handle(async () => {
             const space = ownerOf(this.spaces, info.tabId);
-            if (space) {
-                space.lastTab = info.tabId;
-                this.active[info.windowId] = space.id;
-                this.lastActiveSpaceId = space.id;
-            }
+            if (!space) return false;
+            const tab = await getLiveTab(info.tabId);
+            // A queued activation can be superseded by Chrome before it runs.
+            if (!tab?.active || tab.windowId !== info.windowId) return false;
+            space.lastTab = info.tabId;
+            this.active[info.windowId] = space.id;
+            this.lastActivatedTabId = info.tabId;
+            this.lastActiveSpaceId = space.id;
         }));
         chrome.storage.onChanged.addListener((changes, area) => {
             if (area === 'local' && (changes.pinnedTabStatesById || changes.tabNameOverridesById)) handle(() => {});
-            if (area === 'local' && changes.syncTabGroups) handle(() => {});
+            if (area === 'local' && changes.syncTabGroups) handle(() => {
+                this.groupSyncEnabled = Boolean(changes.syncTabGroups.newValue);
+                if (this.groupSyncEnabled) this.ungroupedRestoreCohorts.clear();
+                else this.retainedNativeOrders.clear();
+            });
             if (area === 'local' && changes.defaultSpaceName) handle(() => { this.defaultSpaceName = changes.defaultSpaceName.newValue || 'Home'; });
         });
-        // Capture native tab positions for restart recovery. Group changes only
-        // request a projection, which shares the scheduled snapshot when possible.
-        chrome.tabs.onMoved.addListener(() => handle(() => {}));
-        chrome.tabs.onAttached?.addListener((id, info) => handle(() => this.knownWindows.add(info.newWindowId)));
+        // A move changes sibling indices too. The next complete tab query can
+        // vouch for the layout again; until then it cannot prove a group restore.
+        chrome.tabs.onMoved.addListener((id, info) => handle(() => {
+            const windowId = info?.windowId ?? this.liveDetails.get(id)?.windowId;
+            this.nativeLayouts.delete(windowId);
+            this.ungroupedRestoreCohorts.delete(windowId);
+        }));
+        chrome.tabs.onDetached?.addListener((_id, info) => handle(() => {
+            this.nativeLayouts.delete(info.oldWindowId);
+            this.ungroupedRestoreCohorts.delete(info.oldWindowId);
+        }));
+        chrome.tabs.onAttached?.addListener((id, info) => handle(() => {
+            this.nativeLayouts.delete(info.newWindowId);
+            this.ungroupedRestoreCohorts.delete(info.newWindowId);
+            this.knownWindows.add(info.newWindowId);
+        }));
         let syncTimer;
         const scheduleSync = () => {
             if (syncTimer) return;
             syncTimer = setTimeout(() => {
                 syncTimer = null;
                 this.run(() => {
-                    if (!this.persistencePending) return syncSpaceGroups(this.spaces, this.active);
+                    if (!this.persistencePending) return syncSpaceGroups(this.spaces, this.active, { retainedOrders: this.retainedNativeOrders });
                 }).catch(error => this.reportFailure(error));
             }, 200);
         };
-        chrome.tabs.onUpdated.addListener((id, change) => { if (change.groupId !== undefined) scheduleSync(); });
+        chrome.tabs.onUpdated.addListener((id, change, tab) => {
+            // Chrome strips group membership after detaching closing tabs
+            // (index -1), before onRemoved reports the whole-window close.
+            // Keep the last attached group as the close evidence.
+            if (change.groupId === undefined || tab.index < 0) return;
+            // Grouping already-contiguous tabs need not move them. Capture the
+            // new group independently, without making older indices fresh.
+            this.run(() => {
+                const previous = this.liveDetails.get(id);
+                if (previous) this.liveDetails.set(id, { ...previous, groupId: change.groupId });
+                if (change.groupId >= 0) {
+                    const layout = this.nativeLayouts.get(tab.windowId);
+                    if (layout) layout.ungrouped = false;
+                    this.ungroupedRestoreCohorts.delete(tab.windowId);
+                }
+            }).catch(error => this.reportFailure(error));
+            scheduleSync();
+        });
         chrome.tabGroups.onRemoved.addListener(scheduleSync);
         chrome.tabGroups.onUpdated.addListener(scheduleSync);
-        this.run(() => {}).catch(error => this.reportFailure(error));
+        // Keep eager initialization on ordinary worker wakes with a live session.
+        this.enqueue(() => this.initialize({ workerWakeOnly: true })).catch(error => this.reportFailure(error));
     }
 }
