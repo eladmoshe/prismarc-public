@@ -97,6 +97,6 @@ PrismArc is an independent fork of [Arcify](https://github.com/nisargkolhe/arcif
 
 For a source review, use a link to a specific commit in the [public snapshot repository](https://github.com/eladmoshe/prismarc-public). Run `npm run lint` and `npm run test:unit` after installing dependencies. See the [manifest](manifest.json) for Chrome permissions.
 
-`npm run build:local` also produces `arcify-extension.zip`. The optional Google Calendar preview is available in the local build. `npm run build:chrome-web-store` builds the Calendar-free package in `dist-store/` and creates `prismarc-chrome-web-store.zip`.
+`npm run build:local` also produces `prismarc-extension.zip`. The optional Google Calendar preview is available in the local build. `npm run build:chrome-web-store` builds the Calendar-free package in `dist-store/` and creates `prismarc-chrome-web-store.zip`.
 
 </details>

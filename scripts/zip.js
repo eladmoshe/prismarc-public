@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 async function createZip() {
   const isStore = process.argv.includes('--chrome-web-store');
   const distDirectory = isStore ? storeBuildDirectory : 'dist';
-  const zipFilename = isStore ? storeArchive : 'arcify-extension.zip';
+  const zipFilename = isStore ? storeArchive : 'prismarc-extension.zip';
   const distPath = path.resolve(__dirname, '..', distDirectory);
   const zipPath = path.resolve(__dirname, '..', zipFilename);
   
