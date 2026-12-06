@@ -1777,10 +1777,16 @@ function isInvalidDrop(draggingElement, container, targetContainer) {
 let folderOpenTimer = null;
 let currentHoveredFolder = null;
 const dragOpenedFolders = new Set();
+let folderOpenMotion = null;
 
 function setFolderCollapsed(folderElement, collapsed, persist = true) {
+    const content = folderElement.querySelector(':scope > .folder-content');
     folderElement.classList.toggle('collapsed', collapsed);
-    folderElement.querySelector(':scope > .folder-content').classList.toggle('collapsed', collapsed);
+    content.classList.toggle('collapsed', collapsed);
+    if (collapsed && folderOpenMotion && content.contains(folderOpenMotion.effect.target)) {
+        folderOpenMotion.cancel();
+        folderOpenMotion = null;
+    }
     const toggle = folderElement.querySelector('.folder-toggle');
     toggle.classList.toggle('collapsed', collapsed);
     toggle.setAttribute('aria-expanded', String(!collapsed));
@@ -1789,6 +1795,22 @@ function setFolderCollapsed(folderElement, collapsed, persist = true) {
         saveFolderCollapsed(folderElement.dataset.bookmarkId, collapsed)
             .catch(error => Logger.error('Could not save folder state', error));
     }
+    return content;
+}
+
+function toggleFolderDisclosure(folderElement) {
+    const collapsed = !folderElement.classList.contains('collapsed');
+    const content = setFolderCollapsed(folderElement, collapsed);
+    if (collapsed || !window.matchMedia('(prefers-reduced-motion: no-preference)').matches) return;
+
+    // Only direct disclosure clicks animate. Keep geometry and DOM attributes
+    // unchanged by motion, and avoid stacking fades on nested content.
+    folderOpenMotion?.cancel();
+    const motion = content.animate([{ opacity: 0.76 }, { opacity: 1 }], { duration: 130, easing: 'ease-out' });
+    folderOpenMotion = motion;
+    motion.onfinish = () => {
+        if (folderOpenMotion === motion) folderOpenMotion = null;
+    };
 }
 
 function openFolder(folderElement) {
@@ -2961,7 +2983,7 @@ function setupFolderNameEditor(folderElement, folder, initialSession = null) {
     }
 
     header.addEventListener('click', event => {
-        if (event.target !== input) setFolderCollapsed(folderElement, !folderElement.classList.contains('collapsed'));
+        if (event.target !== input) toggleFolderDisclosure(folderElement);
     });
     header.addEventListener('dblclick', event => {
         if (event.target !== toggle && event.target !== input) startEdit();

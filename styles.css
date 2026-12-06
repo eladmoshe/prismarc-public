@@ -1013,6 +1013,10 @@ body:is(.tab-pointer-dragging, :has(.dragging, .dragging-switcher)) .favorite-re
     transform: rotate(-90deg);
 }
 
+@media (prefers-reduced-motion: reduce) {
+    .folder-toggle { transition: none; }
+}
+
 .folder-content {
     padding: 0px 12px;
     display: flex;
