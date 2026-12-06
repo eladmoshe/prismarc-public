@@ -1,6 +1,6 @@
 # PrismArc privacy policy
 
-Effective December 4, 2026.
+Effective December 6, 2026.
 
 PrismArc organizes your tabs and bookmarks in Chrome. The extension runs on your device. Its maintainer does not receive your browsing history, page images, calendar events, or usage analytics.
 
@@ -14,7 +14,9 @@ Air Traffic stores your URL patterns and destination Spaces on this device. It c
 
 **Page images.** On macOS, using the Recent Tabs shortcut can capture the visible web page, including sensitive content displayed on it. Settings lets you turn off page previews and exclude domains and their subdomains. **Capture previews while browsing** requests optional all-sites access for foreground captures. Private windows are excluded. PrismArc keeps up to five small thumbnails. Shortcut-only previews expire after ten minutes in memory. If you enable browsing previews, encrypted thumbnails stay on this device for the browser session. Only the picker requests their images. The encryption key stays in Chrome’s session memory and is lost when the browser restarts. Navigation, closing a tab, or disabling previews clears the affected images. PrismArc never uploads them.
 
-**Google Calendar.** If you choose to connect a Google account, Google handles sign-in and consent. PrismArc receives a short-lived access token that it keeps in browser-session storage. It requests today's primary calendar events from Google, uses your response status to omit declined events, and displays titles and times. Event data stays in extension memory. Disconnect clears local access and asks Google to revoke the available token. You can also remove the app from your [Google Account connections](https://myaccount.google.com/connections).
+**Google Calendar (local build only).** A Calendar Favorite does not contact Google until you choose to connect. Google handles sign-in and grants read access to events on calendars you own, not just today’s events. The grant cannot change events or respond to invitations. PrismArc uses that grant only to request today’s events on the chosen account’s primary calendar when you open or refresh the preview. Google sees the account and request timing; no PrismArc server receives the request. The preview requests event times and, unless you turn on **Hide event titles**, titles. It does not request attendees, descriptions, locations, or meeting links. Even with titles hidden, someone looking at your screen can see when you have events.
+
+Calendar events stay in sidebar memory; the short-lived token stays in browser-session storage. The title preference stays on this device. Disconnect clears local access and asks Google to revoke the available token. You can also remove the grant under [Google Account connections](https://myaccount.google.com/connections).
 
 **Retention and control.** The clipboard shortcut writes the selected tab's URL to your system clipboard on request. Profile-local extension data lasts until you remove it or uninstall the extension. Native bookmarks, Chrome history, and the system clipboard have their own controls. Debug logging is optional and can show browsing details locally when enabled.
 

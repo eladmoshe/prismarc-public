@@ -10,12 +10,12 @@ export function getLocalCalendarDay(now = new Date()) {
     return { start, end, date, key: start.toISOString() };
 }
 
-function toPreviewEvent(event, day) {
-    if (!event || event.status === 'cancelled' ||
-        event.attendees?.some(attendee => attendee?.self && attendee.responseStatus === 'declined')) return null;
-    const title = typeof event.summary === 'string' && event.summary.trim()
-        ? event.summary.trim().slice(0, 300)
-        : 'Untitled event';
+function toPreviewEvent(event, day, hideTitles) {
+    if (!event || event.status === 'cancelled') return null;
+    let title = 'Busy';
+    if (!hideTitles) {
+        title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
+    }
     if (event.start?.date && event.end?.date) {
         return event.start.date <= day.date && event.end.date > day.date ? { title, allDay: true } : null;
     }
@@ -90,15 +90,14 @@ async function readCalendarPage(response) {
     return page;
 }
 
-export async function listCalendarEvents(token, day, signal) {
+export async function listCalendarEvents(token, day, signal, { hideTitles = false } = {}) {
     const url = new URL(CALENDAR_EVENTS_ENDPOINT);
     url.search = new URLSearchParams({
         timeMin: day.start.toISOString(),
         timeMax: day.end.toISOString(),
         singleEvents: 'true',
         orderBy: 'startTime',
-        fields: 'nextPageToken,items(summary,start(date,dateTime),end(date,dateTime),status,attendees(self,responseStatus))',
-        maxAttendees: '1',
+        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,'}start(date,dateTime),end(date,dateTime),status)`,
         maxResults: '250'
     });
 
@@ -106,6 +105,7 @@ export async function listCalendarEvents(token, day, signal) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
     let pageToken;
     for (let page = 0; page < 5; page++) {
+        deadline.throwIfAborted();
         if (pageToken) url.searchParams.set('pageToken', pageToken);
         const response = await fetch(url, {
             headers: { Authorization: `Bearer ${token}` },
@@ -115,13 +115,15 @@ export async function listCalendarEvents(token, day, signal) {
             referrerPolicy: 'no-referrer',
             signal: deadline
         });
+        deadline.throwIfAborted();
         if (response.status === 401) throw new CalendarAccessError('expired');
         if (response.status === 403) throw new CalendarAccessError('forbidden');
         if (!response.ok) throw new CalendarAccessError('unavailable');
 
         const result = await readCalendarPage(response);
+        deadline.throwIfAborted();
         for (const item of result.items ?? []) {
-            const event = toPreviewEvent(item, day);
+            const event = toPreviewEvent(item, day, hideTitles);
             if (event) events.push(event);
         }
         if (pageToken && result.nextPageToken === pageToken) throw new CalendarAccessError('unavailable');

@@ -1,6 +1,6 @@
 import { watchAppearance } from './space-client.js';
 import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendarSession, saveCalendarClient } from './calendar-auth.js';
-import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, isCalendarClientId } from './calendar-config.js';
+import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_HIDE_TITLES_KEY, CALENDAR_SESSION_KEY, getCalendarHideTitles, isCalendarClientId } from './calendar-config.js';
 
 watchAppearance();
 
@@ -61,10 +61,39 @@ const action = byId('calendarSettingsAction');
 const back = byId('calendarSettingsBack');
 const change = byId('calendarSettingsChange');
 const status = byId('calendarSettingsStatus');
+const hideTitles = byId('calendarHideTitles');
+const privacyStatus = byId('calendarSettingsPrivacyStatus');
 
 let state;
 let busy = false;
 let updating = 0;
+let privacyRevision = 0;
+
+async function loadTitlePreference() {
+    const revision = ++privacyRevision;
+    try {
+        const checked = await getCalendarHideTitles();
+        if (revision !== privacyRevision) return;
+        hideTitles.checked = checked;
+        hideTitles.disabled = false;
+    } catch {
+        if (revision !== privacyRevision) return;
+        hideTitles.disabled = true;
+        privacyStatus.textContent = 'Could not read the event title setting. Reload Calendar settings to try again.';
+    }
+}
+
+hideTitles.addEventListener('change', async () => {
+    const revision = ++privacyRevision;
+    privacyStatus.textContent = '';
+    try {
+        await chrome.storage.local.set({ [CALENDAR_HIDE_TITLES_KEY]: hideTitles.checked });
+    } catch {
+        if (revision !== privacyRevision) return;
+        privacyStatus.textContent = 'Could not save the event title setting. Try again.';
+        loadTitlePreference();
+    }
+});
 
 function show(nextState, focus = false) {
     state = nextState;
@@ -177,10 +206,12 @@ form.addEventListener('submit', async event => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[CALENDAR_HIDE_TITLES_KEY]) loadTitlePreference();
     if (!busy && ['ready', 'connected', 'expired'].includes(state) &&
         ((area === 'local' && changes[CALENDAR_CLIENT_KEY]) || (area === 'session' && changes[CALENDAR_SESSION_KEY]))) {
         load();
     }
 });
 
+loadTitlePreference();
 load();

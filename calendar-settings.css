@@ -43,7 +43,21 @@
     inset-inline-start: -10000px;
     top: 0;
 }
-#calendarSettingsStatus:not(:empty) { margin-top: 10px; }
+#calendarSettingsStatus:not(:empty),
+#calendarSettingsPrivacyStatus:not(:empty) { margin-top: 10px; }
+
+.calendar-settings-privacy {
+    border-top: 1px solid var(--options-border-color);
+    margin-top: 1.5rem;
+    padding-top: 1rem;
+}
+.calendar-settings-privacy label {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: fit-content;
+}
+.calendar-settings-privacy .options-description { margin-top: 0.5rem; }
 
 :root[data-appearance="dark"] .calendar-settings-page {
     --options-bg-color: #171e22;

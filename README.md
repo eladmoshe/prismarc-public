@@ -26,6 +26,10 @@
 - **Pin beside a folder.** If the top level of your Space pins contains only folders, drag a tab onto **Pin outside folder** above the first folder. To put it inside a folder instead, drop it on that folder.
 - **Clear out old tabs.** Use **Clean** to preview which temporary tabs will close and undo a cleanup if needed. Turn on **Auto-archive** to close idle tabs and restore them later from **Archived Tabs**.
 
+### Preview today’s Google Calendar (local build)
+
+Pin Google Calendar in Favorites, then hover over its tile or focus it with the keyboard. Choose **Sign in with Google** to preview the selected account’s primary calendar. The widget can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. For screen sharing, turn on **Hide event titles** in Calendar settings: the preview shows busy times without requesting names. The Chrome Web Store package does not include this integration.
+
 ### Reopen a Favorite
 
 To reopen the same saved Favorite after closing its tab, click its original tile in the sidebar. This opens the saved address without restoring the tab’s back and forward history.
