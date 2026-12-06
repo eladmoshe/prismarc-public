@@ -41,6 +41,13 @@
         <div class="spaces-list" id="spacesList">
             <!-- Spaces will be dynamically added here -->
         </div>
+        <details id="inlineOffer" hidden>
+            <summary>Allow webpage popups?</summary>
+            <p id="inlineOfferCopy">Show Quick Switcher and Recent Tabs over webpages? Chrome needs access to all sites.</p>
+            <button id="allowInline" type="button" class="sidebar-text-action sidebar-text-action-primary" aria-describedby="inlineOfferCopy">Allow popups</button>
+            <button id="declineInline" type="button" class="sidebar-text-action">Keep off</button>
+            <p id="inlineOfferError" role="alert" hidden></p>
+        </details>
         <section id="tabPreviewHint" class="tab-preview-hint" aria-label="Recent Tabs preview setup" hidden>
             <button id="tabPreviewHintToggle" class="tab-preview-hint-toggle" type="button" aria-expanded="false" aria-controls="tabPreviewHintDetails">
                 <svg class="sidebar-hint-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

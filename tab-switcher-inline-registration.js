@@ -1,4 +1,4 @@
-import { INLINE_SWITCHER } from './tab-switcher-inline-settings.js';
+import { initializeInlineDefault, INLINE_SWITCHER } from './tab-switcher-inline-settings.js';
 
 export const INLINE_SCRIPT = 'tab-switcher-inline';
 export const INLINE_SCRIPT_FILE = 'tab-switcher-inline.js';
@@ -58,7 +58,7 @@ export async function updateChildSearchFocus(chromeApi, tabId, nonce, action, do
 }
 
 export function registerInlineSwitcher(chromeApi, permissionChanged) {
-    let work = Promise.resolve();
+    let work = initializeInlineDefault(chromeApi).catch(() => {});
     async function configure(rearm) {
         const tabs = () => chromeApi.tabs.query({}).then(tabs => tabs.filter(tab => !tab.incognito && inlinePage(tab.url)));
         if (rearm) {

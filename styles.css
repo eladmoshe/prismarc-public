@@ -101,6 +101,19 @@ h3 {
     scrollbar-width: thin;
 }
 
+#inlineOffer {
+    margin-block: -6px;
+    padding-inline: 8px;
+    font-size: 12px;
+    line-height: 1.4;
+}
+#inlineOffer > summary {
+    cursor: pointer;
+    padding-block: 4px;
+    font-weight: 600;
+}
+#inlineOfferCopy { margin-block: 4px 6px; }
+
 .tab-preview-hint {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 28px;

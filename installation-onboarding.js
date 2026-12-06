@@ -1,3 +1,4 @@
+import { setupInlineOffer } from './tab-switcher-inline-offer.js';
 import { readBookmarkSpaces } from './onboarding-bookmarks.js';
 import { KEYBOARD_SHORTCUTS_ERROR, openKeyboardShortcuts } from './chromeHelper.js';
 import { watchAppearance } from './space-client.js';
@@ -315,6 +316,7 @@ function refreshSettings() {
 }
 
 async function initialize() {
+    setupInlineOffer();
     refreshSettings();
     try {
         const tab = await chrome.tabs.getCurrent();

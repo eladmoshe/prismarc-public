@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { registerInlineSwitcher, updateChildSearchFocus } from '../../tab-switcher-inline-registration.js';
 import { TabSwitcherOverlay } from '../../tab-switcher-overlay.js';
-import { INLINE_ACCESS, INLINE_SWITCHER, setInlineSwitcher } from '../../tab-switcher-inline-settings.js';
+import { declineInlineDefault, initializeInlineDefault, INLINE_ACCESS, INLINE_SWITCHER, setInlineSwitcher } from '../../tab-switcher-inline-settings.js';
 import { setPreviewPreferences } from '../../tab-switcher-preview-settings.js';
 
 function fixture() {
@@ -546,6 +546,46 @@ test('an explicit refusal or lost site permission cannot trigger listener attach
         };
         assert.equal(await f.overlay.openSearch(f.source), false);
         assert.equal(injections, 0);
+    }
+});
+
+test('the popup default needs both grants and never overrides a saved choice', async () => {
+    for (const initial of [undefined, false, true]) {
+        for (const grant of ['none', 'scripting', 'hosts', 'both']) {
+            let choice = initial;
+            const api = {
+                storage: { local: {
+                    get: async () => ({ [INLINE_SWITCHER]: choice }),
+                    set: async update => { choice = update[INLINE_SWITCHER]; },
+                } },
+                permissions: { contains: async access => {
+                    assert.deepEqual(access, INLINE_ACCESS);
+                    return grant === 'both';
+                } },
+            };
+            const locks = { request: (_, run) => run() };
+            await initializeInlineDefault(api, locks);
+            assert.equal(choice, initial === undefined && grant === 'both' ? true : initial);
+            await declineInlineDefault(api, locks);
+            assert.equal(choice, initial ?? (grant === 'both'));
+            await initializeInlineDefault(api, locks);
+            assert.equal(choice, initial ?? (grant === 'both'));
+        }
+    }
+});
+
+test('the popup default rechecks a concurrent opt-out or withdrawn grant under the settings lock', async () => {
+    for (const interruptedBy of ['setting', 'permission']) {
+        let choice, granted = true;
+        const api = {
+            storage: { local: { get: async () => ({ [INLINE_SWITCHER]: choice }), set: () => assert.fail() } },
+            permissions: { contains: async () => granted },
+        };
+        await initializeInlineDefault(api, { request: (_, run) => {
+            if (interruptedBy === 'setting') choice = false;
+            else granted = false;
+            return run();
+        } });
     }
 });
 

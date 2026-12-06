@@ -84,7 +84,7 @@ To give the webpage more room, drag the divider between the sidebar and the page
 
 PrismArc processes tab, bookmark, history, and thumbnail data on your device. The maintainer receives no browsing data or usage analytics. Chrome can sync native bookmarks and history according to your profile settings.
 
-The optional webpage overlay and automatic capture of page previews request additional site access. Manage both and exclude sites from previews in **Settings → Recent Tabs & Quick Switcher**.
+PrismArc uses webpage popups by default when Chrome has already granted scripting and access to all sites. Otherwise, choose **Allow popups** in the setup guide or sidebar to approve access, or **Keep off** to use the Chrome-hosted pickers. Your existing choice is preserved. Automatic capture of page previews is separate. Manage both and exclude sites from previews in **Settings → Recent Tabs & Quick Switcher**.
 
 [Local build privacy policy](PRIVACY.md) · [Chrome Web Store build privacy policy](PRIVACY-CHROME-WEB-STORE.md)
 

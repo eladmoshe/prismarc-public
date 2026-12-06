@@ -7,6 +7,7 @@ import { TabPointerDrag, addDragListener, dispatchPointerDrag } from './tab-poin
 import { bookmarkPageForTab, editSpacePin, getSpacePinNameDefaults, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
     isFolderInBookmarkRoot, removeSpacePin, restoreSpacePinBatch, SPACE_PIN_NAME_DEFAULTS, withSpacePinMoves } from './space-bookmarks.js';
 import { initSidebarTour } from './sidebar-tour.js';
+import { setupInlineOffer } from './tab-switcher-inline-offer.js';
 import { setupSidebarPreviewHint } from './sidebar-preview-hint.js';
 import { setupSpaceSwipe } from './sidebar-space-swipe.js';
 import { CalendarPreview } from './calendar-preview.js';
@@ -1035,6 +1036,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         Logger.error(Logger.context('Sidebar initialization failed.'), error);
         return;
     }
+    if (currentWindow?.type === 'normal' && !currentWindow.incognito) setupInlineOffer();
     setupSidebarPreviewHint(currentWindow).catch(() => {});
     document.addEventListener('click', event => {
         if (event.target.closest('.tab, #tab-context-menu')) return;
