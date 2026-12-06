@@ -653,35 +653,79 @@ export class SpaceStore {
         }
         return attached;
     }
+    async removeOneSavedPin(space, bookmarkId, tabId, windowId) {
+        if (!space) return;
+        let removedId;
+        const removed = await Utils.withPinnedTabStates(async () => {
+            const bindings = await storageCall(() => Utils.getPinnedTabStates());
+            if (tabId !== undefined) {
+                if (!space.spaceBookmarks.includes(tabId)) return;
+                bookmarkId ??= bindings[tabId]?.bookmarkId;
+                if (bindings[tabId]?.bookmarkId !== bookmarkId) return;
+            }
+            if (typeof bookmarkId !== 'string') return;
+            const tabs = await chrome.tabs.query({ pinned: false });
+            const live = new Map(tabs.filter(tab => !tab.pinned).map(tab => [tab.id, tab]));
+            if (tabId !== undefined && (!live.has(tabId) || live.get(tabId).windowId !== windowId)) return;
+            const relatedTabs = space.spaceBookmarks.flatMap((id, index) =>
+                live.has(id) && bindings[id]?.bookmarkId === bookmarkId ? [{ id, index, spaceId: space.id }] : []);
+            const bookmark = await removeSpacePin(space, { bookmarkId });
+            if (!bookmark) return;
+            removedId = bookmarkId;
+            return { ...bookmark, spaceId: space.id, relatedTabs };
+        });
+        if (!removed) return;
+        this.removedBookmarkIds.add(removedId);
+        try {
+            await this.persist();
+        } catch (error) {
+            // Native deletion already committed. Keep its recovery payload,
+            // even if local state or the follow-up session write failed.
+            this.reportFailure(error);
+            this.schedulePersistence();
+        }
+        return { bookmarkId: removedId, removed };
+    }
+
     removeSavedPin({ spaceId, bookmarkId, tabId, windowId }) {
         return this.run(async () => {
-            const space = this.spaces.find(item => item.id === spaceId);
-            if (!space || typeof bookmarkId !== 'string') return {};
-            const removed = await Utils.withPinnedTabStates(async () => {
-                const bindings = await storageCall(() => Utils.getPinnedTabStates());
-                const tabs = await chrome.tabs.query({ pinned: false });
-                const live = new Map(tabs.filter(tab => !tab.pinned).map(tab => [tab.id, tab]));
-                if (tabId !== undefined && (!space.spaceBookmarks.includes(tabId) ||
-                    bindings[tabId]?.bookmarkId !== bookmarkId || live.get(tabId)?.windowId !== windowId || !live.has(tabId))) return null;
-                const relatedTabs = space.spaceBookmarks.flatMap((id, index) =>
-                    live.has(id) && bindings[id]?.bookmarkId === bookmarkId ? [{ id, index, spaceId }] : []);
-                const bookmark = await removeSpacePin(space, { bookmarkId });
-                return bookmark && { ...bookmark, spaceId, relatedTabs };
-            });
-            if (!removed) return {};
-            this.removedBookmarkIds.add(bookmarkId);
-            try {
-                await this.persist();
-            } catch (error) {
-                // Native deletion already committed. Keep its recovery payload,
-                // even if local state or the follow-up session write failed.
-                this.reportFailure(error);
-                this.schedulePersistence();
-            }
-            return { removed, spaces: clone(this.spaces) };
+            if (typeof bookmarkId !== 'string') return {};
+            const result = await this.removeOneSavedPin(this.spaces.find(item => item.id === spaceId), bookmarkId, tabId, windowId);
+            return result ? { removed: result.removed, spaces: clone(this.spaces) } : {};
         }).catch(error => {
             this.reportFailure(error);
             throw error;
+        });
+    }
+
+    // One worker request owns the complete menu action, even if the sidebar
+    // goes away. Keep the old sequential demotion order and the pre-batch
+    // indices that Undo uses to put bookmarks and live bindings back.
+    removeSavedPins({ spaceId, pins, windowId }) {
+        return this.run(async () => {
+            const space = this.spaces.find(item => item.id === spaceId);
+            if (!space || !Number.isInteger(windowId) || !Array.isArray(pins)) return {};
+            const originalPositions = new Map(space.spaceBookmarks.map((id, index) => [id, index]));
+            const removedPins = [];
+            const indicesByParent = new Map();
+            for (const pin of pins) {
+                if (!Number.isInteger(pin?.tabId) || (pin.bookmarkId !== undefined && typeof pin.bookmarkId !== 'string')) continue;
+                try {
+                    const current = this.spaces.find(item => item.id === spaceId);
+                    const result = await this.removeOneSavedPin(current, pin.bookmarkId, pin.tabId, windowId);
+                    if (!result) continue;
+                    const { removed } = result;
+                    // Add previously removed siblings back when computing the Undo position.
+                    const previous = indicesByParent.get(removed.parentId) || [];
+                    for (const index of previous) if (index <= removed.index) removed.index++;
+                    indicesByParent.set(removed.parentId, [...previous, removed.index].sort((a, b) => a - b));
+                    for (const tab of removed.relatedTabs) tab.index = originalPositions.get(tab.id) ?? tab.index;
+                    removedPins.push(result);
+                } catch (error) {
+                    this.reportFailure(error);
+                }
+            }
+            return { removedPins, spaces: clone(this.spaces) };
         });
     }
 

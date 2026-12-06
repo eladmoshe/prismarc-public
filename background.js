@@ -104,6 +104,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (message.action === 'removeSavedPin') {
                 return respond(spaceStore.removeSavedPin(message), sendResponse, 'Could not remove the saved Space pin.', messageError);
             }
+            if (message.action === 'removeSavedPins') {
+                return respond(spaceStore.removeSavedPins(message), sendResponse, 'Could not unpin the selected tabs.', messageError);
+            }
             return respond(spaceStore.dispatch(message).then(spaces => ({ spaces })),
                 sendResponse, 'Could not complete the space operation.', messageError);
         case 'bookmarkOrder':

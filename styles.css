@@ -467,13 +467,13 @@ body:is(.tab-pointer-dragging, :has(.dragging, .dragging-switcher)) .favorite-re
     visibility: hidden;
 }
 
-:is(.pinned-favicon, .favorite-drop-slot, .favorite-drag-ghost) .sidebar-favicon {
+:is(.pinned-favicon, .favorite-drop-slot, .favorite-drag-ghost, .sidebar-removal-tile-face) .sidebar-favicon {
     width: 20px;
     height: 20px;
     margin-inline-end: 0;
 }
 
-:is(.pinned-favicon, .favorite-drop-slot, .favorite-drag-ghost) .sidebar-favicon::before { inset: -6px; }
+:is(.pinned-favicon, .favorite-drop-slot, .favorite-drag-ghost, .sidebar-removal-tile-face) .sidebar-favicon::before { inset: -6px; }
 
 .context-menu {
     display: block;
@@ -1396,6 +1396,33 @@ body:has(> .sidebar-container[data-space-theme="prismarc"]) .undo-toast {
     /* font-weight: 600; */
 }
 
+/* Paint-only exit copies are above the reflowed items but below menus/toasts. */
+.sidebar-removal-viewport {
+    position: fixed;
+    z-index: 3;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+.sidebar-removal-visual {
+    position: absolute;
+    box-sizing: border-box;
+    margin: 0;
+    pointer-events: none;
+}
+
+.sidebar-removal-tile-face {
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    display: grid;
+    place-items: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .sidebar-removal-viewport { display: none; }
+}
+
 .tab.tab-closing {
     overflow: hidden;
     min-height: 0;
@@ -1561,7 +1588,7 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
 .tab-audio-indicator svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .tab > .tab-audio-indicator { margin-inline-start: 4px; }
 .tab:has(> .tab-audio-indicator) > :is(.tab-close, .tab-remove) { margin-inline-start: 4px; }
-.favorite-tile > .tab-audio-indicator {
+:is(.favorite-tile, .sidebar-removal-tile) > .tab-audio-indicator {
     position: absolute;
     inset-inline-end: 0;
     bottom: 0;

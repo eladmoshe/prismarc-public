@@ -368,7 +368,7 @@ function enableTabMenuKeyboard(menu, session) {
     });
 }
 
-export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly, tabElement, closeTab, spaces, moveTabToSpace, setActiveSpace, allBookmarkSpaceFolders, createSpaceFromInactive, onReplaceBookmarkUrlWithCurrent = null, moveFavoriteToSpace = null, bulkActions = null, createFolder = null, addToFavorites = null) {
+export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly, tabElement, closeTab, spaces, moveTabToSpace, setActiveSpace, allBookmarkSpaceFolders, createSpaceFromInactive, onReplaceBookmarkUrlWithCurrent = null, moveFavoriteToSpace = null, bulkActions = null, createFolder = null, addToFavorites = null, unpinTabs = null) {
     const contextMenu = document.createElement('div');
     contextMenu.id = 'tab-context-menu';
     contextMenu.className = 'context-menu'; // Reuse general context menu styling
@@ -415,7 +415,8 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
         pinInSpaceOption.setAttribute('role', 'menuitem');
         pinInSpaceOption.addEventListener('click', async () => {
             session.close();
-            if (bulkActions) await bulkActions.setSpacePinned(bulkActions.tabIds, !isPinned);
+            if (isPinned && unpinTabs) await unpinTabs();
+            else if (bulkActions) await bulkActions.pin(bulkActions.tabIds);
             else chrome.runtime.sendMessage({ command: 'toggleSpacePin', tabId: tab.id });
             finishBulkAction();
         });

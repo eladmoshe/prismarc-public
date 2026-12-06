@@ -55,6 +55,31 @@ test('a destination removed during native lookup leaves the source membership un
     assert.equal(processingTabMoves.size, 0);
 });
 
+test('native unpin moves only the Space row and leaves the Favorite button for grid reconciliation', async () => {
+    const spaces = [{ id: 'home', temporaryTabs: [], spaceBookmarks: [] }];
+    const processingTabMoves = new Set();
+    const effects = [];
+    const button = { remove: () => effects.push('remove-favorite-button') };
+    const oldRow = { remove: () => effects.push('remove-old-row') };
+    const newRow = {};
+    const container = { children: [], appendChild: row => effects.push(row) };
+    const move = vm.runInNewContext(`(${functionSource})`, {
+        spaces, processingTabMoves, currentWindow: { id: 1 },
+        chrome: { tabs: { get: async () => ({ id: 9, windowId: 1, pinned: false }) } },
+        document: { querySelector: selector => ({
+            '[data-tab-id="9"]': button, // The grid precedes the Space rows in the document.
+            '.tab[data-tab-id="9"]': oldRow,
+            '[data-space-id="home"]': { querySelector: () => container },
+        })[selector] },
+        createTabElement: async () => newRow,
+        saveSpaces: () => effects.push('save-membership'),
+    });
+    await move(9, 'home');
+    assert.deepEqual(effects, ['remove-old-row', newRow, 'save-membership']);
+    assert.deepEqual(spaces[0].temporaryTabs, [9]);
+    assert.equal(processingTabMoves.size, 0);
+});
+
 for (const bound of [true, false]) {
     test(`native pinning ${bound ? 'a bound Space pin refreshes its saved row' : 'a temporary row does not dirty bookmarks'}`, async () => {
         const spaces = [{ id: 'home', spaceBookmarks: bound ? [9] : [], temporaryTabs: bound ? [] : [9] }];

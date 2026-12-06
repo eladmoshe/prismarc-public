@@ -62,7 +62,7 @@ function sharedBookmarkFixture() {
     chrome.bookmarks.remove = async id => {
         const node = bookmarks.find(item => item.id === id);
         assert.ok(node);
-        bookmarks = bookmarks.filter(item => item.id !== id);
+        bookmarks = bookmarks.filter(item => item.id !== id).map((item, index) => ({ ...item, index }));
         chrome.bookmarks.onRemoved.emit(id, { node, parentId: node.parentId });
     };
     let nextBookmark = 0;
@@ -125,18 +125,40 @@ test('bulk Undo restores independent shared pin siblings and their original tab 
     local.pinnedTabStatesById[4] = { bookmarkId: other.id, pinnedUrl: other.url };
     const store = new SpaceStore();
     store.install();
-    const indexes = new Map(local.spaces[0].spaceBookmarks.map((id, index) => [id, index]));
-    const remove = async (pin, tabId) => {
-        const { removed } = await store.removeSavedPin({ spaceId: 'a', bookmarkId: pin.id, tabId, windowId: 2 });
-        return { ...removed, index: pin.index, relatedTabs: removed.relatedTabs.map(tab => ({ ...tab, index: indexes.get(tab.id) })) };
-    };
-    const first = await remove(other, 4);
-    const second = await remove(bookmark, 3);
-    await undoPins(store, [first, second]);
+    const { removedPins, spaces } = await store.removeSavedPins({ spaceId: 'a', windowId: 2, pins: [
+        { tabId: 4, bookmarkId: other.id }, { tabId: 3, bookmarkId: bookmark.id }, { tabId: 2 }
+    ] });
+    assert.deepEqual(removedPins.map(({ bookmarkId, removed }) => [bookmarkId, removed.index]), [[other.id, 0], [bookmark.id, 1]]);
+    assert.deepEqual(removedPins.map(({ removed }) => removed.relatedTabs.map(({ id, index }) => [id, index])),
+        [[[1, 0], [4, 2]], [[2, 1], [3, 3]]]);
+    assert.deepEqual(spaces[0].temporaryTabs, [1, 4, 2, 3]);
+    await undoPins(store, removedPins.map(({ removed }) => removed));
     assert.deepEqual(local.spaces[0].spaceBookmarks, [1, 2, 4, 3]);
     assert.deepEqual((await chrome.bookmarks.getChildren('a')).map(pin => pin.title), [other.title, bookmark.title]);
     assert.deepEqual(Object.fromEntries(Object.entries(local.pinnedTabStatesById).map(([id, state]) => [id, state.bookmarkId])),
         { 1: 'restored-1', 2: 'restored-2', 3: 'restored-2', 4: 'restored-1' });
+});
+
+test('bulk Unpin rejects stale/wrong-window identities and keeps going after a failed native removal', async () => {
+    const { bookmark, other } = sharedBookmarkFixture();
+    const store = new SpaceStore();
+    const remove = chrome.bookmarks.remove;
+    const attempted = [];
+    chrome.bookmarks.remove = id => {
+        attempted.push(id);
+        return id === other.id ? Promise.reject(new Error('Synthetic denial')) : remove(id);
+    };
+    const { removedPins, spaces } = await store.removeSavedPins({ spaceId: 'a', windowId: 1, pins: [
+        { tabId: 1, bookmarkId: bookmark.id }, // Rebound identity.
+        { tabId: 3, bookmarkId: bookmark.id }, // Selected tab belongs to another window.
+        { tabId: 1, bookmarkId: other.id }, // Chrome denies deletion.
+        { tabId: 2 }, // An unprojected live binding can still explicitly Unpin.
+    ] });
+    assert.deepEqual(attempted, [other.id, bookmark.id]);
+    assert.deepEqual(removedPins.map(({ bookmarkId }) => bookmarkId), [bookmark.id]);
+    assert.deepEqual(spaces[0].spaceBookmarks, [1]);
+    assert.deepEqual(spaces[0].temporaryTabs, [2, 3]);
+    assert.deepEqual((await chrome.bookmarks.getChildren('a')).map(pin => pin.id), [other.id]);
 });
 
 for (const area of ['local', 'session']) {

@@ -1,5 +1,6 @@
 import { isTrustedExtensionMessage } from './message-security.js';
 import { withTabCloseMotion, withRemovedTabMotion } from './tab-close-motion.js';
+import { SidebarRemovalMotion } from './sidebar-removal-motion.js';
 import { updateTabAudioIndicator, updateWindowTabAudio, isAudioOnlyTabChange, TabAudioEvents } from './tab-audio.js';
 import { TabDragPreview } from './tab-drag-preview.js';
 import { TabPointerDrag, addDragListener, dispatchPointerDrag } from './tab-pointer-drag.js';
@@ -81,6 +82,18 @@ const spaceTemplate = document.getElementById('spaceTemplate');
 const pinnedFavicons = document.getElementById('pinnedFavicons');
 const favoriteHint = pinnedFavicons.querySelector('.pinned-placeholder-container');
 const favoriteDropPreview = new FavoriteDropPreview(pinnedFavicons);
+const removalMotion = new SidebarRemovalMotion(document.getElementById('sidebar-container'));
+const confirmedExits = new WeakMap();
+const removingFavoriteTiles = new WeakSet();
+
+function playSidebarRemoval(element, kind, clip, epoch) {
+    if (epoch === undefined || isDraggingTab || draggedSpaceSwitcherButton) return;
+    try {
+        removalMotion.play(element, kind, clip, epoch);
+    } catch (error) {
+        Logger.warn('Could not display sidebar removal motion:', error);
+    }
+}
 
 // Global state
 let spaces = [];
@@ -569,15 +582,22 @@ function createFavoriteTile(spaceId, favoriteId) {
     img.draggable = false;
     button.appendChild(wrapSidebarFavicon(img));
 
-    let removing = false;
     const removeFavorite = async () => {
-        if (removing || !favoriteTileIsCurrent(button, spaceId)) return;
-        removing = true;
+        if (removingFavoriteTiles.has(tile) || !favoriteTileIsCurrent(button, spaceId)) return;
+        removingFavoriteTiles.add(tile);
+        const epoch = removalMotion.epoch;
         try {
-            await runFavoriteAction('remove', spaceId, { favoriteId });
+            const tabs = await requestFavorite('remove', spaceId, { favoriteId });
+            if (favoriteTileIsCurrent(button, spaceId) && !tabs.some(tab => tab.favoriteId === favoriteId)) {
+                confirmedExits.set(tile, epoch);
+            }
+        } catch (error) {
+            Logger.warn('Could not remove Favorite:', error);
+            alert(error.message);
         } finally {
-            removing = false;
+            removingFavoriteTiles.delete(tile);
         }
+        await updatePinnedFavicons();
     };
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -587,7 +607,8 @@ function createFavoriteTile(spaceId, favoriteId) {
     remove.setAttribute('aria-describedby', 'favoriteRemoveInstructions');
     remove.style.setProperty('--favorite-remove-hold-duration', `${FAVORITE_REMOVE_HOLD_MS}ms`);
     const openMenu = event => openFavoriteContextMenu(event, button, spaceId, favoriteId, removeFavorite);
-    const canHold = () => !removing && !isDraggingTab && !draggedSpaceSwitcherButton && favoriteTileIsCurrent(button, spaceId);
+    const canHold = () => !removingFavoriteTiles.has(tile) && !isDraggingTab && !draggedSpaceSwitcherButton &&
+        favoriteTileIsCurrent(button, spaceId);
     remove.addEventListener('click', event => {
         event.preventDefault();
         event.stopPropagation();
@@ -638,6 +659,7 @@ function createFavoriteTile(spaceId, favoriteId) {
         }
         event.dataTransfer.setData('text/plain', favoriteId);
         event.dataTransfer.effectAllowed = 'move';
+        removalMotion.clear();
         isDraggingTab = true;
         button.classList.add('dragging');
         tabDragPreview.start([button]);
@@ -702,6 +724,7 @@ async function setupFavoriteHintDismissal() {
 
 function showFavoriteLoadError(spaceId) {
     const reloadFocus = pinnedFavicons.contains(document.activeElement);
+    removalMotion.clear();
     cancelFavoriteRemoveHold();
     clearFavoriteDropIndicators();
     pinnedFavicons.querySelectorAll('.favorite-tile').forEach(tile => tile.remove());
@@ -738,6 +761,7 @@ async function updatePinnedFavicons() {
     const spaceId = visibleFavoritesSpaceId();
     if (!spaceId || !currentWindow) return;
     if (pinnedFavicons.dataset.favoriteSpaceId !== spaceId) {
+        removalMotion.clear();
         cancelFavoriteRemoveHold();
         clearFavoriteDropIndicators();
         pinnedFavicons.inert = true;
@@ -755,18 +779,30 @@ async function updatePinnedFavicons() {
         return;
     }
     if (favoriteDropCommitting || revision !== favoriteRead || spaceId !== visibleFavoritesSpaceId()) return;
+    const existing = new Map([...pinnedFavicons.querySelectorAll('.pinned-favicon')].map(button =>
+        [`${button.dataset.favoriteSpaceId}/${button.dataset.favoriteId}`, button.closest('.favorite-tile')]));
+    const nextKeys = pinnedTabs.map(tab => `${spaceId}/${tab.favoriteId}`);
+    const retained = new Set(nextKeys);
+    // Native pin/storage events may read the committed list before the remove
+    // reply reaches this panel. Let the local action settle before projecting
+    // that one departure; the reply always requests a fresh read.
+    if (pinnedFavicons.dataset.favoriteSpaceId === spaceId && [...existing].some(([key, tile]) =>
+        !retained.has(key) && removingFavoriteTiles.has(tile))) return;
+
     pinnedFavicons.dataset.favoriteSpaceId = spaceId;
     pinnedFavicons.inert = false;
     pinnedFavicons.style.visibility = '';
-    pinnedFavicons.classList.toggle('empty', pinnedTabs.length === 0);
     const errorNotice = pinnedFavicons.querySelector('.favorite-load-error');
     const errorFocus = errorNotice?.contains(document.activeElement);
     errorNotice?.remove();
     const focusedFavorite = pinnedFavicons.contains(document.activeElement) ? document.activeElement : null;
 
-    const existing = new Map([...pinnedFavicons.querySelectorAll('.pinned-favicon')].map(button =>
-        [`${button.dataset.favoriteSpaceId}/${button.dataset.favoriteId}`, button.closest('.favorite-tile')]));
-    const nextKeys = pinnedTabs.map(tab => `${spaceId}/${tab.favoriteId}`);
+    // Snapshot at the old grid positions, before the first sibling moves.
+    for (const [key, tile] of existing) {
+        if (!retained.has(key)) playSidebarRemoval(tile, 'tile', pinnedFavicons, confirmedExits.get(tile));
+        confirmedExits.delete(tile);
+    }
+    pinnedFavicons.classList.toggle('empty', pinnedTabs.length === 0);
     if (existing.size !== nextKeys.length || [...existing.keys()].some((key, index) => key !== nextKeys[index])) {
         cancelFavoriteRemoveHold();
         clearFavoriteDropIndicators();
@@ -1036,7 +1072,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (info.windowId === currentWindow?.id) updatePinnedFavicons();
     });
     // Setup Quick Pin listener
-    setupQuickPinListener(moveTabToSpace, moveTabToPinned, moveTabToTemp, activeSpaceId, setActiveSpace, activatePinnedTabByURL);
+    setupQuickPinListener(moveTabToSpace, moveTabToPinned,
+        (space, tab) => unpinSelectedTabs(space.id, [{ tabId: tab.id }]),
+        activeSpaceId, setActiveSpace, activatePinnedTabByURL);
 
     spaceSwitcher.addEventListener('mouseup', async (event) => {
         if (event.button !== MOUSE_BUTTON.BACK && event.button !== MOUSE_BUTTON.FORWARD) {
@@ -1135,6 +1173,7 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
     updateDeleteSpaceButtons();
     if (!spaces.some(s => s.id === activeSpaceId)) {
         spaceSwipe?.cancel();
+        removalMotion.clear();
         activeSpaceId = spaces[0]?.id;
     } else if (!previousActiveOwner || previousActiveOwner.id === activeSpaceId) {
         // Follow the foreground tab when its ownership first arrives or changes.
@@ -1143,6 +1182,7 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
             spaceSwipe?.cancel();
             closeCleanPreview();
             previousSpaceId = activeSpaceId;
+            removalMotion.clear();
             activeSpaceId = activeOwner.id;
             clearTabSelection();
         }
@@ -1443,6 +1483,7 @@ function createSpaceElement(space) {
     archiveButton.addEventListener('click', (e) => {
         closeCleanPreview();
         e.stopPropagation(); // Prevent closing immediately if clicking outside logic exists
+        removalMotion.clear();
         const open = popup.classList.toggle('visible');
         spaceContent.classList.toggle('hidden', open);
         if (open) showArchivedTabsPopup(popup).catch(Logger.error);
@@ -1632,6 +1673,7 @@ async function updateSpaceSwitcher() {
 
         // --- Drag Event Listeners for Buttons ---
         addDragListener(button, 'dragstart', (e) => {
+            removalMotion.clear();
             draggedSpaceSwitcherButton = button;
             // Use a specific class to avoid conflicts with tab dragging
             setTimeout(() => button.classList.add('dragging-switcher'), 0);
@@ -1701,6 +1743,7 @@ function setupTabDragHandlers(tabElement) {
             event.preventDefault();
             return;
         }
+        removalMotion.clear();
         isDraggingTab = true;
         event.dataTransfer.setData('text/plain', tabElement.dataset.tabId || tabElement.dataset.url || '');
         event.dataTransfer.effectAllowed = 'move';
@@ -1746,6 +1789,7 @@ function setupFolderDragHandlers(folderElement) {
             event.preventDefault();
             return;
         }
+        removalMotion.clear();
         isDraggingTab = true;
         event.dataTransfer.setData('text/plain', folderElement.dataset.bookmarkId || '');
         event.dataTransfer.effectAllowed = 'move';
@@ -1799,6 +1843,7 @@ function setFolderCollapsed(folderElement, collapsed, persist = true) {
 }
 
 function toggleFolderDisclosure(folderElement) {
+    removalMotion.clear();
     const collapsed = !folderElement.classList.contains('collapsed');
     const content = setFolderCollapsed(folderElement, collapsed);
     if (collapsed || !window.matchMedia('(prefers-reduced-motion: no-preference)').matches) return;
@@ -1858,7 +1903,10 @@ async function setActiveSpace(spaceId, updateTab = true, { source, persistSelect
     if (!space || (tabDropCommitting && source !== 'drop')) return;
     if (source !== 'swipe') spaceSwipe?.cancel();
     const spaceChanged = activeSpaceId !== spaceId;
-    if (spaceChanged && isDraggingTab) tabPointerDrag.cancel();
+    if (spaceChanged) {
+        removalMotion.clear();
+        if (isDraggingTab) tabPointerDrag.cancel();
+    }
     if (activeSpaceId && activeSpaceId !== spaceId) {
         previousSpaceId = activeSpaceId;
         const activeEditor = document.activeElement?.closest?.(`[data-space-id="${activeSpaceId}"]`);
@@ -1943,7 +1991,7 @@ async function createSpaceFromInactiveAndMove(spaceName, tabToMove) {
         }
 
         // Remove the tab's DOM element from the old space's UI
-        const tabElementToRemove = document.querySelector(`[data-tab-id="${tabToMove.id}"]`);
+        const tabElementToRemove = document.querySelector(`.tab[data-tab-id="${tabToMove.id}"]`);
         if (tabElementToRemove) {
             tabElementToRemove.remove();
         }
@@ -2027,6 +2075,7 @@ async function moveTabToTemp(space, tab, { temporaryDisplayOrder = null, inverte
 function offerFavoritesUndo(removedFavorites) {
     if (removedFavorites.length) {
         showUndoToast(removedFavorites.length === 1 ? 'Favorite removed.' : `${removedFavorites.length} favorites removed.`, async () => {
+            removalMotion.clear();
             await restoreSpacePinBatch(removedFavorites, bindings => spaceRequest('restoreFavoriteTabs', { bindings }));
             scheduleBookmarkRefresh();
         });
@@ -2040,40 +2089,57 @@ async function getSelectedTabInSpace(tabId, spaceId) {
     return ownerOf(liveSpaces, tabId)?.id === spaceId ? tab : null;
 }
 
-async function setTabsSpacePinned(tabIds, pinned, spaceId) {
+async function pinSelectedTabs(tabIds, spaceId) {
     clearTabSelection();
-    const removedFavorites = [];
-    const originalPositions = new Map((spaces.find(space => space.id === spaceId)?.spaceBookmarks || [])
-        .map((id, index) => [id, index]));
-    const originalBookmarkIndices = new Map();
-    if (!pinned) {
-        for (const tabId of tabIds) {
-            const space = ownerOf(spaces, tabId);
-            const binding = await Utils.getPinnedTabState(tabId);
-            const bookmark = space && await getSpaceBookmarkById(space, binding?.bookmarkId);
-            if (bookmark) originalBookmarkIndices.set(tabId, bookmark.index);
-        }
-    }
     for (const tabId of tabIds) {
         const space = ownerOf(spaces, tabId);
-        if (!space) continue;
-        const alreadyPinned = space.spaceBookmarks.includes(tabId);
-        if (alreadyPinned === pinned) continue;
+        if (!space || space.spaceBookmarks.includes(tabId)) continue;
         try {
             const tab = await getSelectedTabInSpace(tabId, spaceId);
-            if (!tab) continue;
-            if (pinned) await moveTabToPinned(space, tab, false);
-            else {
-                const removed = await moveTabToTemp(space, tab, { refresh: false, offerUndo: false });
-                if (removed) removedFavorites.push({ ...removed, index: originalBookmarkIndices.get(tabId) ?? removed.index,
-                    relatedTabs: preserveUndoTabOrder(removed, originalPositions) });
-            }
+            if (tab) await moveTabToPinned(space, tab, false);
         } catch (error) {
-            Logger.warn(`Could not ${pinned ? 'pin' : 'unpin'} selected tab ${tabId}`, error);
+            Logger.warn(`Could not pin selected tab ${tabId}`, error);
         }
     }
-    offerFavoritesUndo(removedFavorites);
     await refreshActiveSpaceUI();
+}
+
+async function unpinSelectedTabs(spaceId, pins) {
+    const epoch = removalMotion.epoch;
+    clearTabSelection();
+    const marked = [];
+    pendingMutationCount++;
+    try {
+        // Send the entire accepted action before any sidebar await. The worker
+        // verifies the Space, window, and current pin bindings before deleting.
+        const result = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'removeSavedPins',
+            spaceId, pins, windowId: currentWindow.id });
+        if (!result?.success) throw new Error(result?.error || 'The selected tabs could not be unpinned.');
+        if (result.removedPins?.length) {
+            offerFavoritesUndo(result.removedPins.map(({ removed }) => removed));
+            await adoptStoredSpaces(result.spaces, { render: false });
+            if (spaceId === activeSpaceId && epoch === removalMotion.epoch) {
+                const ids = new Set(result.removedPins.map(({ bookmarkId }) => bookmarkId));
+                const rows = getSpaceElement(spaceId)?.querySelectorAll('[data-tab-type="pinned"] .tab[data-bookmark-id]') || [];
+                for (const row of rows) {
+                    if (ids.has(row.dataset.bookmarkId)) {
+                        marked.push(row);
+                        confirmedExits.set(row, epoch);
+                    }
+                }
+            }
+        }
+    } catch (error) {
+        Logger.warn('Could not unpin selected tabs:', error);
+    } finally {
+        pendingMutationCount--;
+        refreshCoordinator.schedule();
+    }
+    try {
+        await refreshActiveSpaceUI();
+    } finally {
+        for (const row of marked) confirmedExits.delete(row);
+    }
 }
 
 async function moveTabsToSpace(tabIds, spaceId, sourceSpaceId, focusTabId, initialTab = null) {
@@ -3206,6 +3272,17 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, { force = 
 
     const pinned = [...pinnedContainer.children].filter(node => node.matches('.tab, .folder, .bookmark-association-error'));
     if (force || !samePinnedProjection(pinned, [...pinnedFragment.children])) {
+        const marked = [...pinnedContainer.querySelectorAll('.tab[data-bookmark-id]')].filter(row => confirmedExits.has(row));
+        if (marked.length) {
+            const retained = new Set([...pinnedFragment.querySelectorAll('.tab[data-bookmark-id]')].map(row => row.dataset.bookmarkId));
+            const clip = pinnedContainer.closest('.space-content');
+            for (const row of marked) {
+                if (activeSpaceId === space.id && !retained.has(row.dataset.bookmarkId)) {
+                    playSidebarRemoval(row, 'row', clip, confirmedExits.get(row));
+                }
+                confirmedExits.delete(row);
+            }
+        }
         pinned.forEach(node => {
             disposeEditorsInElement(node);
             node.remove();
@@ -3267,6 +3344,7 @@ async function refreshActiveSpaceUI({ force = false } = {}) {
 function setPinnedSectionCollapsed(spaceElement, collapsed, persist = true) {
     const pinnedSection = spaceElement.querySelector('.pinned-tabs');
     const heading = spaceElement.querySelector('.space-toggle-chevron');
+    if (persist && pinnedSection.hidden !== collapsed) removalMotion.clear();
     pinnedSection.hidden = collapsed;
     pinnedSection.classList.toggle('collapsed', collapsed);
     heading.classList.toggle('collapsed', collapsed);
@@ -3280,10 +3358,12 @@ async function closeTab(tabElement, tab, isPinned = false, isBookmarkOnly = fals
     if (isBookmarkOnly) {
         const space = spaces.find(s => s.id === tabElement.closest('.space')?.dataset.spaceId);
         if (!space) return;
+        const epoch = removalMotion.epoch;
         pendingMutationCount++;
         try {
             const { removed } = await requestPinRemoval(space.id, tabElement.dataset.bookmarkId);
             if (!removed) return;
+            if (space.id === activeSpaceId) playSidebarRemoval(tabElement, 'row', tabElement.closest('.space-content'), epoch);
             tabElement.remove();
             updatePinnedSectionPlaceholders();
             offerFavoritesUndo([removed]);
@@ -3797,7 +3877,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
                 tabIds.length > 1 ? {
                     tabIds,
                     pinnedCount: tabIds.filter(id => currentSpace.spaceBookmarks.includes(id)).length,
-                    setSpacePinned: (ids, pinned) => setTabsSpacePinned(ids, pinned, currentSpace.id),
+                    pin: ids => pinSelectedTabs(ids, currentSpace.id),
                     moveToSpace: (ids, spaceId) => moveTabsToSpace(ids, spaceId, currentSpace.id, tab.id),
                     createInactiveSpace: (name, ids) => createInactiveSpaceWithTabs(name, ids, currentSpace.id, tab.id),
                     archive: async ids => {
@@ -3814,7 +3894,8 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
                     if (!tabIds.length) return;
                     await requestFavorite('pin', currentSpace.id, { tabIds });
                     await updatePinnedFavicons();
-                } : null
+                } : null,
+                currentSpace ? () => unpinSelectedTabs(currentSpace.id, entries) : null
             );
         } catch (error) {
             session.close();
@@ -4115,6 +4196,7 @@ async function handleTabActivated(tabId) {
         if (spaceWithTab.id !== activeSpaceId) {
             spaceSwipe?.cancel();
             closeCleanPreview();
+            removalMotion.clear();
             activeSpaceId = spaceWithTab.id;
             await activateSpaceInDOM(spaceWithTab.id, spaces, updateSpaceSwitcher);
             await refreshActiveSpaceUI();
@@ -4262,8 +4344,8 @@ async function moveTabToSpace(tabId, spaceId, pinned = false, openerTabId = null
     }
 
     // 4. Update the UI (remove tab element from old section, create it in new section)
-    // Remove any existing DOM element for this tab
-    const oldTabElement = document.querySelector(`[data-tab-id="${tabId}"]`);
+    // The Favorites grid owns its tile and button, even during native unpin.
+    const oldTabElement = document.querySelector(`.tab[data-tab-id="${tabId}"]`);
     oldTabElement?.remove();
 
     // Add a fresh tab element if needed
@@ -4299,7 +4381,7 @@ async function moveTabToSpace(tabId, spaceId, pinned = false, openerTabId = null
 
                         // Filter to only include tabs in the temporary container (including the new one)
                         const tabsInContainer = ownedTabs.filter(t => {
-                            return container.querySelector(`[data-tab-id="${t.id}"]:not(.favorite-fallback)`);
+                            return container.querySelector(`.tab[data-tab-id="${t.id}"]:not(.favorite-fallback)`);
                         });
 
                         // Apply invert order if enabled
@@ -4310,7 +4392,7 @@ async function moveTabToSpace(tabId, spaceId, pinned = false, openerTabId = null
 
                         // Re-append all tabs in correct order (including the new one)
                         tabsInContainer.forEach(t => {
-                            const el = container.querySelector(`[data-tab-id="${t.id}"]`);
+                            const el = container.querySelector(`.tab[data-tab-id="${t.id}"]`);
                             if (el) {
                                 container.appendChild(el);
                             }

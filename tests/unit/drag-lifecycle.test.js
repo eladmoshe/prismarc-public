@@ -35,6 +35,7 @@ function fixture() {
         getOrderedTabElementsById: ids => tabs.filter(tab => ids.includes(Number(tab.dataset.tabId))),
         refreshCoordinator: { schedule: () => refreshes++ } };
     context.tabDragPreview = { start() {}, end() {} };
+    context.removalMotion = { clear() {} };
     context.tabPointerDrag = { prepare() {} };
     context.addDragListener = (element, type, listener) => element.addEventListener(type, listener);
     context.hideAllDropIndicators = () => {};
