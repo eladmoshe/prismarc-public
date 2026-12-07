@@ -25,6 +25,34 @@ export function getLocalCalendarDay(now = new Date()) {
     return { start, end, date, key: `${date}/${start.getTime()}/${end.getTime()}` };
 }
 
+// Only direct meeting destinations, never an arbitrary Calendar-supplied navigation.
+function zoomMeetingUrl(value) {
+    if (typeof value !== 'string' || value.length > 4096 || !/^https:\/\//i.test(value) || /[\s\\]/.test(value)) return null;
+    try {
+        const url = new URL(value);
+        if (url.username || url.password || url.port || !/(^|\.)zoom\.(us|com)$|(^|\.)zoomgov\.com$/.test(url.hostname)) return null;
+        if (/^\/(?:[jw]\/\d+|my\/[a-z0-9._-]+|wc\/(?:join\/\d+|\d+\/join))\/?$/i.test(url.pathname)) return url.href;
+    } catch { /* Ignore malformed invitation data. */ }
+    return null;
+}
+
+function eventZoomUrl(event) {
+    const entries = event.conferenceData?.entryPoints;
+    if (Array.isArray(entries)) {
+        for (const entry of entries) {
+            const url = entry?.entryPointType === 'video' && zoomMeetingUrl(entry.uri);
+            if (url) return url;
+        }
+    }
+    if (typeof event.location === 'string') {
+        for (const match of event.location.matchAll(/(?:^|[\s(<])(https:\/\/[^\s<>"')]+)/gi)) {
+            const url = zoomMeetingUrl(match[1].replace(/[.,;]+$/, ''));
+            if (url) return url;
+        }
+    }
+    return null;
+}
+
 function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     if (!event || event.status === 'cancelled') return null;
     // Google includes the participant representing this calendar with maxAttendees=1.
@@ -36,6 +64,8 @@ function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
         preview.title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
         const location = typeof event.location === 'string' && event.location.replace(/\s+/g, ' ').trim().slice(0, 300);
         if (location) preview.location = location;
+        const zoomUrl = eventZoomUrl(event);
+        if (zoomUrl) preview.zoomUrl = zoomUrl;
         const color = EVENT_COLORS.get(event.colorId);
         if (color) preview.color = color;
     }
@@ -123,7 +153,7 @@ export async function listCalendarEvents(token, day, signal, { hideTitles = fals
         timeMax: day.end.toISOString(),
         singleEvents: 'true',
         orderBy: 'startTime',
-        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`,
+        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,conferenceData(entryPoints(entryPointType,uri)),'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`,
         maxResults: '250'
     });
 

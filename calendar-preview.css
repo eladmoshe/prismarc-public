@@ -110,6 +110,18 @@
     cursor: pointer;
 }
 .calendar-preview button:hover { background: var(--calendar-hover); }
+.calendar-preview .calendar-preview-zoom {
+    position: fixed;
+    inset: auto 12px 12px auto;
+    margin: 0;
+    padding: 6px 14px;
+    border-color: var(--calendar-accent);
+    background: var(--calendar-accent-fill);
+    color: var(--calendar-accent-ink);
+    box-shadow: 0 2px 8px #131c3030;
+    font: 650 13px/1.25 system-ui, sans-serif;
+}
+.calendar-preview .calendar-preview-zoom:hover { background: var(--calendar-hover); }
 .calendar-preview button:disabled { opacity: .55; cursor: default; }
 .calendar-preview:focus-visible,
 .calendar-preview button:focus-visible,

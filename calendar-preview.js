@@ -10,6 +10,8 @@ const MIN_EVENT_BLOCK_HEIGHT = 4;
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
 const LEAVE_DELAY = 200;
+// Allow the pointer to cross the gap between an event and the viewport corner.
+const ZOOM_HANDOFF_DELAY = 1500;
 const SCOPE_NOTICE_DELAY = 140;
 const CARD_MOTION_MS = 150;
 const CARD_EXIT_DEADLINE_MS = CARD_MOTION_MS + 40;
@@ -287,7 +289,7 @@ export class CalendarPreview {
             const focusKeepsOpen = document.hasFocus() &&
                 (this.anchor?.matches(':focus-visible') || this.card.contains(document.activeElement));
             if (!this.anchor?.matches(':hover') && !this.card.matches(':hover') && !focusKeepsOpen) this.close({ animate: true });
-        }, LEAVE_DELAY);
+        }, this.zoomButton ? ZOOM_HANDOFF_DELAY : LEAVE_DELAY);
     }
 
     keydown(event) {
@@ -305,7 +307,8 @@ export class CalendarPreview {
             const active = document.activeElement;
             const hasFocus = this.card.contains(active);
             const returnTarget = this.anchor;
-            if (this.tooltipTarget && !this.tooltip.hidden) {
+            if (this.zoomButton || (this.tooltipTarget && !this.tooltip.hidden)) {
+                if (active === this.zoomButton) active.parentElement.focus({ preventScroll: true });
                 this.clearEventTooltip();
                 if (hasFocus || anchor === returnTarget) {
                     event.preventDefault();
@@ -534,7 +537,7 @@ export class CalendarPreview {
         for (const event of events.filter(item => item.allDay)) {
             const item = document.createElement('li');
             item.textContent = event.title;
-            this.bindEventTooltip(item, event.title, 'All day', hideTitles ? null : event.location);
+            this.bindEventTooltip(item, event.title, 'All day', hideTitles ? null : event.location, hideTitles ? null : event.zoomUrl);
             if (this.showEventColors && event.color) applyEventColor(item, event.color);
             allDay.push(item);
         }
@@ -559,7 +562,7 @@ export class CalendarPreview {
             block.style.height = `max(${MIN_EVENT_BLOCK_HEIGHT}px, calc(var(--calendar-hour) * ${event.height} - 5px))`;
             block.style.left = `calc(${laneWidth * event.column}% + ${laneInset})`;
             block.style.width = `calc(${laneWidth}% - ${laneInset})`;
-            this.bindEventTooltip(block, event.title, range.textContent, hideTitles ? null : event.location);
+            this.bindEventTooltip(block, event.title, range.textContent, hideTitles ? null : event.location, hideTitles ? null : event.zoomUrl);
             if (this.showEventColors && event.color) applyEventColor(block, event.color);
             return { block, end: event.end };
         });
@@ -568,8 +571,8 @@ export class CalendarPreview {
         if (eventHadFocus && !this.card.hidden) (this.schedule.hidden ? this.card : this.schedule).focus({ preventScroll: true });
     }
 
-    bindEventTooltip(item, title, time, location) {
-        this.eventDetails.set(item, { title, time, location });
+    bindEventTooltip(item, title, time, location, zoomUrl) {
+        this.eventDetails.set(item, { title, time, location, zoomUrl });
         item.tabIndex = 0;
         // Provide the same details to assistive technology without reading the floating copy twice.
         item.setAttribute('aria-label', `${title} · ${time}`);
@@ -587,6 +590,18 @@ export class CalendarPreview {
         item.addEventListener('pointerleave', () => {
             if (this.hoveredEvent === item) this.leaveEventTooltip();
         });
+        if (zoomUrl) {
+            item.addEventListener('pointerleave', () => {
+                if (this.zoomButton?.parentElement !== item) return;
+                clearTimeout(this.zoomTimer);
+                this.zoomTimer = setTimeout(() => {
+                    if (!item.matches(':hover, :focus-within')) this.hideZoomButton();
+                }, ZOOM_HANDOFF_DELAY);
+            });
+            item.addEventListener('focusout', event => {
+                if (this.zoomButton?.parentElement === item && !item.contains(event.relatedTarget) && !item.matches(':hover')) this.hideZoomButton();
+            });
+        }
         item.addEventListener('focus', () => this.showEventTooltip(item));
         item.addEventListener('keydown', event => {
             if (!TOOLTIP_SCROLL_KEYS.has(event.key) || event.defaultPrevented || event.altKey || event.ctrlKey ||
@@ -603,6 +618,42 @@ export class CalendarPreview {
         });
     }
 
+    showZoomButton(item, details) {
+        clearTimeout(this.zoomTimer);
+        if (this.zoomButton?.parentElement === item) return;
+        this.hideZoomButton();
+        if (!details.zoomUrl) return;
+        // The top layer avoids clipping by the scrollable event. Keeping the button
+        // inside the event in the DOM also makes Tab reach the matching action.
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.popover = 'manual';
+        button.className = 'calendar-preview-zoom';
+        button.textContent = 'Zoom';
+        button.setAttribute('aria-label', `Join ${details.title} on Zoom`);
+        button.addEventListener('click', async () => {
+            if (this.zoomButton !== button || !this.anchor || button.disabled) return;
+            button.disabled = true;
+            try {
+                await this.openTab(details.zoomUrl);
+                if (this.zoomButton === button) this.close();
+            } catch {
+                button.disabled = false;
+                button.textContent = 'Retry Zoom';
+            }
+        });
+        item.append(button);
+        this.zoomButton = button;
+        button.showPopover();
+    }
+
+    hideZoomButton() {
+        clearTimeout(this.zoomTimer);
+        const button = this.zoomButton;
+        this.zoomButton = null;
+        button?.remove();
+    }
+
     leaveEventTooltip() {
         clearTimeout(this.tooltipTimer);
         if (!this.tooltipTarget) {
@@ -616,6 +667,7 @@ export class CalendarPreview {
     }
 
     clearEventTooltip() {
+        this.hideZoomButton();
         this.hoveredEvent = null;
         this.showEventTooltip(null);
     }
@@ -624,6 +676,7 @@ export class CalendarPreview {
         clearTimeout(this.tooltipTimer);
         const details = this.eventDetails.get(item);
         const target = details ? item : null;
+        if (details) this.showZoomButton(item, details);
         if (this.tooltipTarget !== target) this.tooltipBody.scrollTop = 0;
         this.tooltipTarget = target;
         this.tooltipTitle.textContent = details?.title ?? '';
@@ -879,7 +932,7 @@ export class CalendarPreview {
         if (displayed?.length !== events.length || !events.every((event, index) => {
             const old = displayed[index];
             return old.title === event.title && old.allDay === event.allDay && old.color === event.color &&
-                old.start === event.start && old.end === event.end && old.location === event.location;
+                old.start === event.start && old.end === event.end && old.location === event.location && old.zoomUrl === event.zoomUrl;
         }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles);
         if (!events.length) {
             this.setLoadState(partial ? 'partial' : 'empty', message);

@@ -156,9 +156,31 @@ test('Calendar events query requests only today and keeps events regardless of u
     assert.equal(requests[1].url.searchParams.get('pageToken'), 'next synthetic page');
 });
 
+test('Only direct Zoom meetings survive projection, with video preferred over location', async t => {
+    const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
+    const meeting = 'https://fixture.zoom.us/j/123456789?pwd=fixture&from=calendar';
+    const personal = 'https://zoom.us/my/fixture';
+    const location = `Room 2 (${personal})`;
+    const video = uri => ({ entryPointType: 'video', uri });
+    const rows = [
+        { location, conferenceData: { entryPoints: [null, video(meeting)] } },
+        { location, conferenceData: { entryPoints: [{ entryPointType: 'phone', uri: meeting }] } },
+        ...['https://zoom.us.example.test/j/123', 'https://example.test@zoom.us/j/123',
+            'https://zoom.us@fixture.test/j/123', 'http://zoom.us/j/123', 'https://zoom.us:8000/j/123',
+            'https://zoom.us/redirect', 'https://example.test/?next=https://zoom.us/j/123',
+            'javascript:alert(1)'].map(location => ({ location }))
+    ];
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: rows.map(row => ({ ...row,
+        start: { date: day.date }, end: { date: '2026-11-19' } })) }));
+    const read = async hideTitles => (await listCalendarEvents(token, day, new AbortController().signal, { hideTitles })).events;
+    const normal = await read(false);
+    assert.deepEqual(normal.map(row => row.zoomUrl), [meeting, personal, ...rows.slice(2).map(() => undefined)]);
+    assert.deepEqual(await read(true), rows.map(() => ({ title: 'Busy', allDay: true })));
+});
+
 function assertCalendarFields(url, { hideTitles, showDeclined = true }) {
     const fields = url.searchParams.get('fields');
-    assert.equal(fields, `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`);
+    assert.equal(fields, `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,conferenceData(entryPoints(entryPointType,uri)),'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`);
     assert.equal(url.searchParams.get('maxAttendees'), showDeclined ? null : '1');
 }
 
