@@ -5,6 +5,8 @@ import {
 import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
 import { getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
+const HALF_HOUR = HOUR / 2;
+const MIN_EVENT_BLOCK_HEIGHT = 4;
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
 const LEAVE_DELAY = 200;
@@ -15,8 +17,11 @@ const CARD_MOTION_EASING = 'cubic-bezier(0.22, 0.78, 0.26, 1)';
 const TOOLTIP_HOVER_DELAY = 180;
 const TOOLTIP_HANDOFF_DELAY = 65;
 const TOOLTIP_LEAVE_DELAY = 150;
-const TOOLTIP_GAP = 8;
+const TOOLTIP_GAP = 15;
+const TOOLTIP_POINT_INSET = 24;
 const TOOLTIP_MARGIN = 8;
+const TOOLTIP_SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown']);
+const TOOLTIP_SCROLL_STEP = 24;
 const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab. PrismArc remembers your choice on this device until you disconnect.';
 
 async function readCalendarScope() {
@@ -37,23 +42,21 @@ function canAnimate(element) {
 }
 
 function applyEventColor(element, color) {
+    element.style.setProperty('--calendar-event-color', color ?? '');
     if (!color) {
-        element.style.removeProperty('--calendar-event-fill');
-        element.style.removeProperty('--calendar-event-ink');
+        element.style.removeProperty('--calendar-event-light-tone');
+        element.style.removeProperty('--calendar-event-dark-tone');
         return;
     }
-
-    const toLinear = part => {
-        const channel = parseInt(part, 16) / 255;
-        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-    };
-    const luminance = 0.2126 * toLinear(color.slice(1, 3)) +
-        0.7152 * toLinear(color.slice(3, 5)) + 0.0722 * toLinear(color.slice(5, 7));
-    // Choose the higher WCAG contrast ratio, which keeps text above 4.5:1 on any palette fill.
-    const blackContrast = (luminance + 0.05) / 0.05;
-    const whiteContrast = 1.05 / (luminance + 0.05);
-    element.style.setProperty('--calendar-event-fill', color);
-    element.style.setProperty('--calendar-event-ink', blackContrast >= whiteContrast ? '#000' : '#fff');
+    // Preserve the exact accent. Limit the tint's brightness range so even a custom black
+    // or white keeps the secondary text legible at the strongest point in the hover gradient.
+    const rgb = [1, 3, 5].map(start => parseInt(color.slice(start, start + 2), 16));
+    const lightScale = Math.min(1, 140 / (255 - Math.min(...rgb)));
+    const darkScale = Math.min(1, 148 / Math.max(...rgb));
+    const light = rgb.map(channel => Math.round(255 - (255 - channel) * lightScale));
+    const dark = rgb.map(channel => Math.round(channel * darkScale));
+    element.style.setProperty('--calendar-event-light-tone', `rgb(${light.join(' ')})`);
+    element.style.setProperty('--calendar-event-dark-tone', `rgb(${dark.join(' ')})`);
 }
 
 export class CalendarPreview {
@@ -109,18 +112,18 @@ export class CalendarPreview {
                 <div class="calendar-preview-tooltip-body">
                     <strong class="calendar-preview-tooltip-title" dir="auto"></strong>
                     <div class="calendar-preview-tooltip-detail">
-                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
+                        <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"
                             stroke-linecap="round" stroke-linejoin="round">
-                            <circle cx="8" cy="8" r="5.5"/>
-                            <path d="M8 4.8v3.5l2.2 1.4"/>
+                            <circle cx="8" cy="8" r="7"/>
+                            <path d="M8 4.5v3.75l2.5 1.55"/>
                         </svg>
                         <span class="calendar-preview-tooltip-time"></span>
                     </div>
                     <div class="calendar-preview-tooltip-detail" hidden>
-                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
+                        <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"
                             stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M12.5 6.4c0 3.2-4.5 7-4.5 7s-4.5-3.8-4.5-7a4.5 4.5 0 1 1 9 0Z"/>
-                            <circle cx="8" cy="6.4" r="1.4"/>
+                            <path d="M13.5 6.35C13.5 9.4 8 15 8 15S2.5 9.4 2.5 6.35a5.5 5.5 0 1 1 11 0Z"/>
+                            <circle cx="8" cy="6.35" r="1.55"/>
                         </svg>
                         <span class="calendar-preview-tooltip-location" dir="auto"></span>
                     </div>
@@ -169,7 +172,9 @@ export class CalendarPreview {
             clearTimeout(this.tooltipTimer);
         });
         this.tooltip.addEventListener('pointerleave', () => this.leaveEventTooltip());
-        this.card.addEventListener('scroll', () => this.positionEventTooltip(), true);
+        this.card.addEventListener('scroll', event => {
+            if (!this.tooltip.contains(event.target)) this.queueEventTooltipPosition();
+        }, true);
 
         favorites.addEventListener('pointerover', event => this.hover(event));
         favorites.addEventListener('pointerout', event => {
@@ -482,12 +487,16 @@ export class CalendarPreview {
         this.date.dateTime = this.day.date;
         this.date.textContent = this.day.start.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
         const rows = [];
-        for (let time = +this.day.start; time < +this.day.end; time += HOUR) {
-            const hour = document.createElement('time');
-            hour.className = 'calendar-preview-hour';
-            hour.dateTime = new Date(time).toISOString();
-            hour.textContent = new Date(time).toLocaleTimeString(undefined, { hour: 'numeric' });
-            rows.push(hour);
+        const formatTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+        // Step through actual local-day instants so DST gaps and repeated times stay aligned with events.
+        for (let time = +this.day.start; time < +this.day.end; time += HALF_HOUR) {
+            const slot = document.createElement('time');
+            slot.className = 'calendar-preview-hour';
+            slot.dateTime = new Date(time).toISOString();
+            const label = document.createElement('span');
+            label.textContent = formatTime.format(time);
+            slot.append(label);
+            rows.push(slot);
         }
         this.hours.replaceChildren(...rows, this.events);
         this.renderEvents();
@@ -543,10 +552,13 @@ export class CalendarPreview {
             range.className = 'calendar-preview-event-time';
             range.textContent = time.formatRange(event.start, event.end);
             block.append(title, range);
-            block.style.top = `calc(var(--calendar-hour) * ${event.top} + 1px)`;
-            block.style.height = `max(0px, calc(var(--calendar-hour) * ${event.height} - 2px))`;
-            block.style.left = `${100 * event.column / event.columns}%`;
-            block.style.width = `max(0px, calc(${100 / event.columns}% - 3px))`;
+            const laneWidth = 100 / event.columns;
+            const laneInset = `min(5px, ${laneWidth * .14}%)`;
+            // Day-end clipping can leave less time than the visual spacing around a block.
+            block.style.top = `min(calc(var(--calendar-hour) * ${event.top} + 2px), calc(100% - ${MIN_EVENT_BLOCK_HEIGHT}px))`;
+            block.style.height = `max(${MIN_EVENT_BLOCK_HEIGHT}px, calc(var(--calendar-hour) * ${event.height} - 5px))`;
+            block.style.left = `calc(${laneWidth * event.column}% + ${laneInset})`;
+            block.style.width = `calc(${laneWidth}% - ${laneInset})`;
             this.bindEventTooltip(block, event.title, range.textContent, hideTitles ? null : event.location);
             if (this.showEventColors && event.color) applyEventColor(block, event.color);
             return { block, end: event.end };
@@ -576,6 +588,16 @@ export class CalendarPreview {
             if (this.hoveredEvent === item) this.leaveEventTooltip();
         });
         item.addEventListener('focus', () => this.showEventTooltip(item));
+        item.addEventListener('keydown', event => {
+            if (!TOOLTIP_SCROLL_KEYS.has(event.key) || event.defaultPrevented || event.altKey || event.ctrlKey ||
+                event.metaKey || event.shiftKey || document.activeElement !== item || this.tooltipTarget !== item || this.tooltip.hidden) return;
+            const body = this.tooltipBody;
+            if (body.scrollHeight <= body.clientHeight) return;
+            const step = event.key.startsWith('Page') ? Math.max(TOOLTIP_SCROLL_STEP, body.clientHeight - TOOLTIP_SCROLL_STEP) : TOOLTIP_SCROLL_STEP;
+            event.preventDefault();
+            event.stopPropagation();
+            body.scrollTop += event.key.endsWith('Down') ? step : -step;
+        });
         item.addEventListener('blur', () => {
             if (this.tooltipTarget === item && this.hoveredEvent !== item) this.showEventTooltip(this.hoveredEvent);
         });
@@ -601,14 +623,24 @@ export class CalendarPreview {
     showEventTooltip(item) {
         clearTimeout(this.tooltipTimer);
         const details = this.eventDetails.get(item);
-        this.tooltipTarget = details ? item : null;
+        const target = details ? item : null;
+        if (this.tooltipTarget !== target) this.tooltipBody.scrollTop = 0;
+        this.tooltipTarget = target;
         this.tooltipTitle.textContent = details?.title ?? '';
         this.tooltipTime.textContent = details?.time ?? '';
         this.tooltipLocation.textContent = details?.location ?? '';
         this.tooltipLocation.parentElement.hidden = !details?.location;
-        const color = this.tooltipTarget?.style.getPropertyValue('--calendar-event-fill');
+        const color = this.tooltipTarget?.style.getPropertyValue('--calendar-event-color');
         this.tooltip.style.setProperty('--calendar-tooltip-event-color', color || '');
         this.positionEventTooltip();
+    }
+
+    queueEventTooltipPosition() {
+        if (this.tooltipFrame || !this.tooltipTarget) return;
+        this.tooltipFrame = requestAnimationFrame(() => {
+            this.tooltipFrame = 0;
+            this.positionEventTooltip();
+        });
     }
 
     positionEventTooltip() {
@@ -617,11 +649,8 @@ export class CalendarPreview {
             this.tooltip.hidden = true;
             return;
         }
-        if (!this.tooltipFrame && (this.cardMotion?.playState === 'running' || this.heightMotion?.playState === 'running')) {
-            this.tooltipFrame = requestAnimationFrame(() => {
-                this.tooltipFrame = 0;
-                this.positionEventTooltip();
-            });
+        if (this.cardMotion?.playState === 'running' || this.heightMotion?.playState === 'running') {
+            this.queueEventTooltipPosition();
         }
         const bounds = item.getBoundingClientRect();
         const card = this.card.getBoundingClientRect();
@@ -643,7 +672,8 @@ export class CalendarPreview {
         const left = Math.max(card.left + 6, Math.min(center - width / 2, card.right - width - 6));
         this.tooltip.style.left = `${left}px`;
         this.tooltip.style.top = `${placeAbove ? top - TOOLTIP_GAP - this.tooltip.offsetHeight : bottom + TOOLTIP_GAP}px`;
-        this.tooltip.style.setProperty('--calendar-tooltip-tip-x', `${Math.max(13, Math.min(center - left, width - 13))}px`);
+        const point = Math.max(TOOLTIP_POINT_INSET, Math.min(center - left, width - TOOLTIP_POINT_INSET));
+        this.tooltip.style.setProperty('--calendar-tooltip-tip-x', `${point}px`);
         this.tooltip.classList.toggle('calendar-preview-tooltip-below', !placeAbove);
     }
 
@@ -859,7 +889,8 @@ export class CalendarPreview {
         this.setLoadState('connected', message || (partial ? 'More events may be available.' : ''));
         if (!this.schedulePositioned) {
             const hour = Math.floor((Date.now() - this.day.start) / HOUR);
-            this.schedule.scrollTop = scrollTop ?? Math.max(0, (hour - 1) * this.hours.firstElementChild.offsetHeight);
+            const hourHeight = 2 * this.hours.firstElementChild.offsetHeight;
+            this.schedule.scrollTop = scrollTop ?? Math.max(0, (hour - 1) * hourHeight);
             this.schedulePositioned = true;
         }
         if (resizing) {

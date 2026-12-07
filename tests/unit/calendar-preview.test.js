@@ -68,6 +68,36 @@ test('Calendar day uses local midnights through DST changes', () => {
     }
 });
 
+test('Calendar half-hour labels follow elapsed time across DST gaps and repeated times', t => {
+    const previousZone = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    t.after(() => {
+        if (previousZone === undefined) delete process.env.TZ;
+        else process.env.TZ = previousZone;
+        delete globalThis.document;
+    });
+    globalThis.document = { createElement: () => ({ append(label) { this.label = label; } }) };
+    const preview = {
+        date: {}, events: null,
+        hours: { replaceChildren(...children) { this.slots = children.slice(0, -1); } },
+        renderEvents() {}, updateNow() {}
+    };
+    for (const { date, count, transitionHours } of [
+        { date: new Date(2026, 2, 8, 12), count: 46, transitionHours: [1, 1, 3, 3] },
+        { date: new Date(2026, 10, 1, 12), count: 50, transitionHours: [1, 1, 1, 1] }
+    ]) {
+        const day = getLocalCalendarDay(date);
+        CalendarPreview.prototype.renderDay.call(preview, day);
+        const { slots } = preview.hours;
+        assert.equal(slots.length, count);
+        assert.deepEqual(slots.map(slot => Date.parse(slot.dateTime) - day.start),
+            Array.from({ length: count }, (_, index) => index * HOUR / 2));
+        assert.deepEqual(slots.slice(2, 6).map(slot => new Date(slot.dateTime).getHours()), transitionHours);
+        assert.notEqual(slots[2].label.textContent, slots[3].label.textContent);
+        if (count === 50) assert.equal(slots[2].label.textContent, slots[4].label.textContent);
+    }
+});
+
 test('Calendar blocks clip across midnight and use separate columns for overlaps', () => {
     const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
     const start = +day.start;
