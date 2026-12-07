@@ -214,8 +214,12 @@ export class CalendarPreview {
             if (this.isClosing()) this.hideCard();
             this.position();
         });
+        // A page click blurs the native side panel without hiding it. Google's
+        // consent window can do either; keep the preview during that handoff.
+        window.addEventListener('blur', () => {
+            if (!this.connecting) this.close({ animate: true });
+        });
         document.addEventListener('visibilitychange', () => {
-            // The browser-owned consent popup can hide the side panel temporarily.
             if (document.hidden && (!this.connecting || this.isClosing())) this.close();
         });
         chrome.storage.onChanged.addListener((changes, area) => {
@@ -274,8 +278,10 @@ export class CalendarPreview {
         clearTimeout(this.hoverTimer);
         clearTimeout(this.leaveTimer);
         this.leaveTimer = setTimeout(() => {
-            if (!this.anchor?.matches(':hover') && !this.card.matches(':hover') &&
-                !this.anchor?.matches(':focus-visible') && !this.card.contains(document.activeElement)) this.close({ animate: true });
+            if (this.connecting) return;
+            const focusKeepsOpen = document.hasFocus() &&
+                (this.anchor?.matches(':focus-visible') || this.card.contains(document.activeElement));
+            if (!this.anchor?.matches(':hover') && !this.card.matches(':hover') && !focusKeepsOpen) this.close({ animate: true });
         }, LEAVE_DELAY);
     }
 
