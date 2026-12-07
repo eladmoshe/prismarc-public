@@ -8,6 +8,15 @@ import { getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } fr
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
 const LEAVE_DELAY = 200;
+const SCOPE_NOTICE_DELAY = 140;
+const CARD_MOTION_MS = 150;
+const CARD_EXIT_DEADLINE_MS = CARD_MOTION_MS + 40;
+const CARD_MOTION_EASING = 'cubic-bezier(0.22, 0.78, 0.26, 1)';
+const TOOLTIP_HOVER_DELAY = 180;
+const TOOLTIP_HANDOFF_DELAY = 65;
+const TOOLTIP_LEAVE_DELAY = 150;
+const TOOLTIP_GAP = 8;
+const TOOLTIP_MARGIN = 8;
 const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab. PrismArc remembers your choice on this device until you disconnect.';
 
 async function readCalendarScope() {
@@ -21,6 +30,10 @@ async function readCalendarScope() {
 
 function calendarScopeKey(day, { clientId, session, preferences }) {
     return JSON.stringify([day.key, clientId, session.id, preferences.hideTitles, preferences.showDeclined]);
+}
+
+function canAnimate(element) {
+    return typeof element.animate === 'function' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 function applyEventColor(element, color) {
@@ -92,9 +105,26 @@ export class CalendarPreview {
                     <div class="calendar-preview-events" role="list" aria-label="Timed events"></div>
                 </div>
             </div>
-            <div class="calendar-preview-location" aria-hidden="true" hidden>
-                <strong></strong>
-                <div></div>
+            <div class="calendar-preview-tooltip" aria-hidden="true" hidden>
+                <div class="calendar-preview-tooltip-body">
+                    <strong class="calendar-preview-tooltip-title" dir="auto"></strong>
+                    <div class="calendar-preview-tooltip-detail">
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="8" cy="8" r="5.5"/>
+                            <path d="M8 4.8v3.5l2.2 1.4"/>
+                        </svg>
+                        <span class="calendar-preview-tooltip-time"></span>
+                    </div>
+                    <div class="calendar-preview-tooltip-detail" hidden>
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12.5 6.4c0 3.2-4.5 7-4.5 7s-4.5-3.8-4.5-7a4.5 4.5 0 1 1 9 0Z"/>
+                            <circle cx="8" cy="6.4" r="1.4"/>
+                        </svg>
+                        <span class="calendar-preview-tooltip-location" dir="auto"></span>
+                    </div>
+                </div>
             </div>
             <footer class="calendar-preview-footer" hidden>
                 <button type="button" class="calendar-preview-sign-in" aria-describedby="calendarPreviewDescription" hidden>Sign in with Google</button>
@@ -118,9 +148,12 @@ export class CalendarPreview {
         this.refresh = find('.calendar-preview-refresh');
         this.settings = find('.calendar-preview-settings');
         this.refreshStatus = find('.calendar-preview-refresh-status');
-        this.location = find('.calendar-preview-location');
-        this.locationTitle = this.location.firstElementChild;
-        this.locationText = this.location.lastElementChild;
+        this.tooltip = find('.calendar-preview-tooltip');
+        this.tooltipBody = find('.calendar-preview-tooltip-body');
+        this.tooltipTitle = find('.calendar-preview-tooltip-title');
+        this.tooltipTime = find('.calendar-preview-tooltip-time');
+        this.tooltipLocation = find('.calendar-preview-tooltip-location');
+        this.eventDetails = new WeakMap();
         this.timedBlocks = [];
         this.nowMarker = document.createElement('div');
         this.nowMarker.className = 'calendar-preview-now';
@@ -131,9 +164,12 @@ export class CalendarPreview {
         this.refresh.addEventListener('click', () => {
             if (!this.refresh.hasAttribute('data-fetching')) this.load();
         });
-        this.location.addEventListener('pointerenter', () => clearTimeout(this.locationTimer));
-        this.location.addEventListener('pointerleave', () => this.leaveLocation());
-        this.card.addEventListener('scroll', () => this.positionLocation(), true);
+        this.tooltip.addEventListener('pointerenter', () => {
+            this.hoveredEvent = this.tooltipTarget;
+            clearTimeout(this.tooltipTimer);
+        });
+        this.tooltip.addEventListener('pointerleave', () => this.leaveEventTooltip());
+        this.card.addEventListener('scroll', () => this.positionEventTooltip(), true);
 
         favorites.addEventListener('pointerover', event => this.hover(event));
         favorites.addEventListener('pointerout', event => {
@@ -147,7 +183,10 @@ export class CalendarPreview {
             this.open(anchor);
         });
         favorites.addEventListener('focusout', event => {
-            if (event.target === this.anchor) this.leave();
+            if (event.target === this.anchor) {
+                this.focusOnReveal = false;
+                this.leave();
+            }
         });
         favorites.addEventListener('scroll', () => this.position());
         favorites.addEventListener('click', event => {
@@ -161,7 +200,7 @@ export class CalendarPreview {
         this.card.addEventListener('click', event => event.stopPropagation());
         document.addEventListener('pointerdown', event => {
             clearTimeout(this.hoverTimer);
-            if (!this.card.contains(event.target)) this.close();
+            if (!this.card.contains(event.target)) this.close({ animate: true });
         }, true);
         document.addEventListener('keydown', event => this.keydown(event), true);
         for (const type of ['dragstart', 'arcify:dragstart']) {
@@ -170,10 +209,14 @@ export class CalendarPreview {
         document.addEventListener('contextmenu', event => {
             if (!this.card.contains(event.target)) this.close();
         }, true);
-        window.addEventListener('resize', () => this.position());
+        window.addEventListener('resize', () => {
+            this.heightMotion?.cancel();
+            if (this.isClosing()) this.hideCard();
+            this.position();
+        });
         document.addEventListener('visibilitychange', () => {
             // The browser-owned consent popup can hide the side panel temporarily.
-            if (document.hidden && !this.connecting) this.close();
+            if (document.hidden && (!this.connecting || this.isClosing())) this.close();
         });
         chrome.storage.onChanged.addListener((changes, area) => {
             const titles = area === 'local' && changes[CALENDAR_HIDE_TITLES_KEY];
@@ -207,9 +250,11 @@ export class CalendarPreview {
             this.renderEvents();
             if (!this.connecting) {
                 // Invalidate immediately, but only an open, sign-in or Refresh requests events.
-                this.setLoadState('checking');
+                this.setLoadState(changedState);
                 return this.load({ allowFetch: false, changedState });
             }
+        } else if (this.isClosing()) {
+            this.hideCard();
         }
     }
 
@@ -230,7 +275,7 @@ export class CalendarPreview {
         clearTimeout(this.leaveTimer);
         this.leaveTimer = setTimeout(() => {
             if (!this.anchor?.matches(':hover') && !this.card.matches(':hover') &&
-                !this.anchor?.matches(':focus-visible') && !this.card.contains(document.activeElement)) this.close();
+                !this.anchor?.matches(':focus-visible') && !this.card.contains(document.activeElement)) this.close({ animate: true });
         }, LEAVE_DELAY);
     }
 
@@ -240,25 +285,30 @@ export class CalendarPreview {
             event.preventDefault();
             event.stopPropagation();
             if (this.anchor !== anchor) this.open(anchor);
-            this.card.focus();
+            if (this.anchor !== anchor) return;
+            if (this.card.hidden) this.focusOnReveal = true;
+            else this.card.focus({ preventScroll: true });
         } else if (event.key === 'Escape') {
             clearTimeout(this.hoverTimer);
             if (!this.anchor) return;
             const active = document.activeElement;
             const hasFocus = this.card.contains(active);
             const returnTarget = this.anchor;
-            if (hasFocus && !this.location.hidden) {
-                this.clearLocation();
-                event.preventDefault();
-                event.stopPropagation();
-                return;
+            if (this.tooltipTarget && !this.tooltip.hidden) {
+                this.clearEventTooltip();
+                if (hasFocus || anchor === returnTarget) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    return;
+                }
+                if (this.card.matches(':hover')) return;
             }
             // Dismiss a hover preview without stealing Escape from the focused control.
             if (hasFocus || anchor === returnTarget) {
                 event.preventDefault();
                 event.stopPropagation();
             }
-            this.close();
+            this.close({ animate: true });
             if (hasFocus) {
                 // Returning focus must not count as opening the preview again.
                 this.returningFocus = true;
@@ -275,13 +325,16 @@ export class CalendarPreview {
         if (!anchor.isConnected || !anchor.matches(PREVIEW_SELECTOR)) return;
         this.close();
         this.anchor = anchor;
-        anchor.setAttribute('aria-expanded', 'true');
-        this.card.hidden = false;
         this.position();
         if (!this.anchor) return;
         this.renderDay();
-        this.setLoadState(this.connecting ? 'connecting' : 'checking');
-        this.load();
+        if (this.connecting) this.setLoadState('connecting');
+        else {
+            // Most local scope checks finish before the first frame. Keep the status available
+            // if they take longer, without exposing any cached events before verification.
+            this.scopeNoticeTimer = setTimeout(() => this.setLoadState('checking'), SCOPE_NOTICE_DELAY);
+            this.load();
+        }
         this.clock = setInterval(() => this.tick(), 15_000);
     }
 
@@ -300,18 +353,78 @@ export class CalendarPreview {
         }
     }
 
-    close() {
+    close({ animate = false } = {}) {
         clearTimeout(this.hoverTimer);
         clearTimeout(this.leaveTimer);
+        clearTimeout(this.scopeNoticeTimer);
         clearInterval(this.clock);
-        if (!this.anchor) return;
+        if (!this.anchor) {
+            if (!animate && this.isClosing()) this.hideCard();
+            return;
+        }
+        this.focusOnReveal = false;
+        if (this.cache && this.schedulePositioned && !this.schedule.hidden) this.cache.scrollTop = this.schedule.scrollTop;
+        const animateExit = animate && !this.card.hidden && !document.hidden && canAnimate(this.card) &&
+            Date.now() + CARD_EXIT_DEADLINE_MS < Math.min(this.day ? +this.day.end : Infinity, this.expiresAt ?? Infinity);
         this.cancelLoad();
         this.anchor.setAttribute('aria-expanded', 'false');
         this.anchor = null;
         this.expiresAt = null;
+        this.card.inert = true;
+        if (animateExit) {
+            this.clearEventTooltip();
+            const motion = this.animateCard(false);
+            const finish = () => {
+                if (this.cardMotion === motion && this.isClosing()) this.hideCard();
+            };
+            motion.onfinish = finish;
+            this.closeTimer = setTimeout(finish, CARD_EXIT_DEADLINE_MS);
+        } else this.hideCard();
+    }
+
+    isClosing() {
+        return !this.anchor && !this.card.hidden && this.card.inert;
+    }
+
+    hideCard() {
+        clearTimeout(this.closeTimer);
         this.card.hidden = true;
+        this.cardMotion?.cancel();
+        this.cardMotion = null;
+        this.heightMotion?.cancel();
         this.settingsError.hidden = true;
         this.renderEvents();
+    }
+
+    revealCard() {
+        if (!this.anchor || !this.card.hidden) return;
+        this.card.hidden = false;
+        this.card.inert = false;
+        this.position();
+        if (!this.anchor) return;
+        this.anchor.setAttribute('aria-expanded', 'true');
+        if (canAnimate(this.card)) this.animateCard(true);
+        const focus = this.focusOnReveal && document.activeElement === this.anchor;
+        this.focusOnReveal = false;
+        if (focus) this.card.focus({ preventScroll: true });
+    }
+
+    animateCard(opening) {
+        const margin = this.card.style.top === 'auto' ? 'marginBottom' : 'marginTop';
+        const faded = { opacity: 0, [margin]: '-3px' };
+        const visible = { opacity: 1, [margin]: '0px' };
+        let frames = [faded, visible];
+        if (!opening) {
+            const style = getComputedStyle(this.card);
+            const start = { opacity: Number(style.opacity), [margin]: style[margin] };
+            if (this.heightMotion?.playState === 'running') start.height = faded.height = style.height;
+            frames = [start, faded];
+        }
+        this.cardMotion?.cancel();
+        this.heightMotion?.cancel();
+        this.cardMotion = this.card.animate(frames,
+            { duration: CARD_MOTION_MS, easing: CARD_MOTION_EASING, fill: opening ? 'none' : 'forwards' });
+        return this.cardMotion;
     }
 
     cancelLoad() {
@@ -345,6 +458,7 @@ export class CalendarPreview {
             this.close();
             return;
         }
+        if (this.card.hidden) return;
         const width = this.card.offsetWidth;
         const left = Math.max(8, Math.min(window.innerWidth - width - 8, anchor.left + (anchor.width - width) / 2));
         const below = window.innerHeight - anchor.bottom - 13;
@@ -354,7 +468,7 @@ export class CalendarPreview {
         this.card.style.top = placeBelow ? `${anchor.bottom + 5}px` : 'auto';
         this.card.style.bottom = placeBelow ? 'auto' : `${window.innerHeight - anchor.top + 5}px`;
         this.card.style.maxHeight = `${Math.max(0, placeBelow ? below : above)}px`;
-        this.positionLocation();
+        this.positionEventTooltip();
     }
 
     renderDay(day = getLocalCalendarDay()) {
@@ -395,7 +509,8 @@ export class CalendarPreview {
     renderEvents(events = [], hideTitles = true) {
         const active = document.activeElement;
         const eventHadFocus = this.allDay.contains(active) || this.events.contains(active);
-        this.clearLocation();
+        this.clearEventTooltip();
+        this.eventDetails = new WeakMap();
         this.displayedEvents = events;
         this.showEventColors = events.length > 0 && !hideTitles;
         this.updateDefaultColor();
@@ -404,8 +519,7 @@ export class CalendarPreview {
         for (const event of events.filter(item => item.allDay)) {
             const item = document.createElement('li');
             item.textContent = event.title;
-            item.title = event.title;
-            if (!hideTitles && event.location) this.bindLocation(item, event.location);
+            this.bindEventTooltip(item, event.title, 'All day', hideTitles ? null : event.location);
             if (this.showEventColors && event.color) applyEventColor(item, event.color);
             allDay.push(item);
         }
@@ -423,13 +537,11 @@ export class CalendarPreview {
             range.className = 'calendar-preview-event-time';
             range.textContent = time.formatRange(event.start, event.end);
             block.append(title, range);
-            block.title = `${event.title} · ${range.textContent}`;
             block.style.top = `calc(var(--calendar-hour) * ${event.top} + 1px)`;
             block.style.height = `max(0px, calc(var(--calendar-hour) * ${event.height} - 2px))`;
             block.style.left = `${100 * event.column / event.columns}%`;
             block.style.width = `max(0px, calc(${100 / event.columns}% - 3px))`;
-            block.setAttribute('aria-label', block.title);
-            if (!hideTitles && event.location) this.bindLocation(block, event.location);
+            this.bindEventTooltip(block, event.title, range.textContent, hideTitles ? null : event.location);
             if (this.showEventColors && event.color) applyEventColor(block, event.color);
             return { block, end: event.end };
         });
@@ -438,68 +550,101 @@ export class CalendarPreview {
         if (eventHadFocus && !this.card.hidden) (this.schedule.hidden ? this.card : this.schedule).focus({ preventScroll: true });
     }
 
-    bindLocation(item, location) {
+    bindEventTooltip(item, title, time, location) {
+        this.eventDetails.set(item, { title, time, location });
         item.tabIndex = 0;
-        item.removeAttribute('title');
-        // Expose the description at focus time; the floating copy is visual only.
-        item.setAttribute('aria-description', `Location: ${location}`);
-        item.addEventListener('pointerenter', () => {
-            this.hoveredLocation = item;
-            this.showLocation(item);
+        // Provide the same details to assistive technology without reading the floating copy twice.
+        item.setAttribute('aria-label', `${title} · ${time}`);
+        if (location) item.setAttribute('aria-description', `Location: ${location}`);
+        item.addEventListener('pointerenter', event => {
+            if (event.pointerType === 'touch' || event.buttons) return;
+            this.hoveredEvent = item;
+            clearTimeout(this.tooltipTimer);
+            if (this.tooltipTarget === item) return;
+            const delay = this.tooltip.hidden ? TOOLTIP_HOVER_DELAY : TOOLTIP_HANDOFF_DELAY;
+            this.tooltipTimer = setTimeout(() => {
+                if (item.matches(':hover')) this.showEventTooltip(item);
+            }, delay);
         });
         item.addEventListener('pointerleave', () => {
-            if (this.hoveredLocation === item) this.leaveLocation();
+            if (this.hoveredEvent === item) this.leaveEventTooltip();
         });
-        item.addEventListener('focus', () => this.showLocation(item));
+        item.addEventListener('focus', () => this.showEventTooltip(item));
         item.addEventListener('blur', () => {
-            if (this.locationTarget === item && this.hoveredLocation !== item) this.showLocation(this.hoveredLocation);
+            if (this.tooltipTarget === item && this.hoveredEvent !== item) this.showEventTooltip(this.hoveredEvent);
         });
     }
 
-    leaveLocation() {
-        if (!this.locationTarget) return;
-        clearTimeout(this.locationTimer);
-        this.locationTimer = setTimeout(() => {
-            this.hoveredLocation = null;
-            const active = document.activeElement;
-            this.showLocation(this.card.contains(active) && active.hasAttribute('aria-description') ? active : null);
-        }, 150);
-    }
-
-    clearLocation() {
-        this.hoveredLocation = null;
-        this.showLocation(null);
-    }
-
-    showLocation(item) {
-        clearTimeout(this.locationTimer);
-        this.locationTarget = item;
-        this.locationTitle.textContent = item ? item.getAttribute('aria-label') ?? item.textContent : '';
-        this.locationText.textContent = item?.getAttribute('aria-description') ?? '';
-        this.positionLocation();
-    }
-
-    positionLocation() {
-        const item = this.locationTarget;
-        if (!item?.isConnected) {
-            this.location.hidden = true;
+    leaveEventTooltip() {
+        clearTimeout(this.tooltipTimer);
+        if (!this.tooltipTarget) {
+            this.hoveredEvent = null;
             return;
+        }
+        this.tooltipTimer = setTimeout(() => {
+            this.hoveredEvent = null;
+            this.showEventTooltip(document.activeElement);
+        }, TOOLTIP_LEAVE_DELAY);
+    }
+
+    clearEventTooltip() {
+        this.hoveredEvent = null;
+        this.showEventTooltip(null);
+    }
+
+    showEventTooltip(item) {
+        clearTimeout(this.tooltipTimer);
+        const details = this.eventDetails.get(item);
+        this.tooltipTarget = details ? item : null;
+        this.tooltipTitle.textContent = details?.title ?? '';
+        this.tooltipTime.textContent = details?.time ?? '';
+        this.tooltipLocation.textContent = details?.location ?? '';
+        this.tooltipLocation.parentElement.hidden = !details?.location;
+        const color = this.tooltipTarget?.style.getPropertyValue('--calendar-event-fill');
+        this.tooltip.style.setProperty('--calendar-tooltip-event-color', color || '');
+        this.positionEventTooltip();
+    }
+
+    positionEventTooltip() {
+        const item = this.tooltipTarget;
+        if (!item?.isConnected || this.card.hidden) {
+            this.tooltip.hidden = true;
+            return;
+        }
+        if (!this.tooltipFrame && (this.cardMotion?.playState === 'running' || this.heightMotion?.playState === 'running')) {
+            this.tooltipFrame = requestAnimationFrame(() => {
+                this.tooltipFrame = 0;
+                this.positionEventTooltip();
+            });
         }
         const bounds = item.getBoundingClientRect();
         const card = this.card.getBoundingClientRect();
         const clip = item.closest('.calendar-preview-schedule, .calendar-preview-all-day').getBoundingClientRect();
-        const top = Math.max(bounds.top, clip.top, card.top);
-        const bottom = Math.min(bounds.bottom, clip.bottom, card.bottom);
-        this.location.hidden = top >= bottom;
-        if (this.location.hidden) return;
-        const left = Math.max(card.left, Math.min(bounds.left, card.right - this.location.offsetWidth));
-        const height = this.location.offsetHeight;
-        const y = bottom + height <= card.bottom ? bottom : Math.max(card.top, top - height);
-        this.location.style.left = `${left}px`;
-        this.location.style.top = `${y}px`;
+        const top = Math.max(bounds.top, clip.top, card.top, 0);
+        const bottom = Math.min(bounds.bottom, clip.bottom, card.bottom, window.innerHeight);
+        const above = top - TOOLTIP_GAP - TOOLTIP_MARGIN;
+        const below = window.innerHeight - bottom - TOOLTIP_GAP - TOOLTIP_MARGIN;
+        this.tooltip.hidden = top >= bottom || Math.max(above, below) <= 2;
+        if (this.tooltip.hidden) return;
+
+        // Measure the whole card even when a previous placement made its body scrollable.
+        const borderHeight = this.tooltip.offsetHeight - this.tooltipBody.offsetHeight;
+        const height = this.tooltipBody.scrollHeight + borderHeight;
+        const placeAbove = above >= height || above >= below;
+        this.tooltipBody.style.maxHeight = `${(placeAbove ? above : below) - borderHeight}px`;
+        const center = bounds.left + bounds.width / 2;
+        const width = this.tooltip.offsetWidth;
+        const left = Math.max(card.left + 6, Math.min(center - width / 2, card.right - width - 6));
+        this.tooltip.style.left = `${left}px`;
+        this.tooltip.style.top = `${placeAbove ? top - TOOLTIP_GAP - this.tooltip.offsetHeight : bottom + TOOLTIP_GAP}px`;
+        this.tooltip.style.setProperty('--calendar-tooltip-tip-x', `${Math.max(13, Math.min(center - left, width - 13))}px`);
+        this.tooltip.classList.toggle('calendar-preview-tooltip-below', !placeAbove);
     }
 
     setLoadState(state, message = '') {
+        clearTimeout(this.scopeNoticeTimer);
+        if (this.loadState !== state) this.heightMotion?.cancel();
+        this.loadState = state;
         const active = document.activeElement;
         const [title, description] = ({
             checking: ['', 'Checking Google Calendar…'],
@@ -538,7 +683,9 @@ export class CalendarPreview {
         this.signIn.textContent = state === 'expired' ? 'Reconnect' : 'Sign in with Google';
         this.refresh.hidden = !canRefresh;
         this.footer.hidden = !canSignIn;
+        this.revealCard();
         if (active !== this.card && this.card.contains(active) && active.closest('[hidden]')) this.card.focus();
+        if (this.tooltipTarget) this.positionEventTooltip();
     }
 
     rollDay(today) {
@@ -668,6 +815,7 @@ export class CalendarPreview {
             this.cacheTimer = setTimeout(() => {
                 this.clearCache();
                 if (this.anchor) this.tick();
+                else if (this.isClosing()) this.hideCard();
             }, Math.max(0, Math.min(+day.end, current.session.expiresAt) - Date.now()));
             this.showResults(this.cache);
         } catch {
@@ -683,7 +831,13 @@ export class CalendarPreview {
         this.setLoadState('error', message);
     }
 
-    showResults({ events, partial, hideTitles }, message = '') {
+    showResults({ events, partial, hideTitles, scrollTop }, message = '') {
+        const resizing = this.heightMotion?.playState === 'running';
+        const expanding = resizing || this.loadState === 'loading' || this.loadState === 'checking';
+        const previousHeight = expanding && !this.card.hidden && canAnimate(this.card) ?
+            this.card.offsetHeight : 0;
+        const previousAllDayHeight = resizing ? this.allDayRow.offsetHeight : 0;
+        const previousStatusHeight = resizing ? this.status.offsetHeight : 0;
         // An unchanged refresh should not remove a focused event or dismiss its tooltip.
         const displayed = this.displayedEvents;
         if (displayed?.length !== events.length || !events.every((event, index) => {
@@ -699,8 +853,20 @@ export class CalendarPreview {
         this.setLoadState('connected', message || (partial ? 'More events may be available.' : ''));
         if (!this.schedulePositioned) {
             const hour = Math.floor((Date.now() - this.day.start) / HOUR);
-            this.schedule.scrollTop = Math.max(0, (hour - 1) * this.hours.firstElementChild.offsetHeight);
+            this.schedule.scrollTop = scrollTop ?? Math.max(0, (hour - 1) * this.hours.firstElementChild.offsetHeight);
             this.schedulePositioned = true;
+        }
+        if (resizing) {
+            if (previousAllDayHeight === this.allDayRow.offsetHeight && previousStatusHeight === this.status.offsetHeight) return;
+            this.heightMotion.cancel();
+        }
+        // Compute the initial scroll offset with the final layout, before shrinking the viewport
+        // for the animation. It remains in range as the timeline grows back to its full height.
+        const height = this.card.offsetHeight;
+        if (previousHeight && !this.card.hidden && height !== previousHeight) {
+            this.heightMotion = this.card.animate([
+                { height: `${previousHeight}px` }, { height: `${height}px` }
+            ], { duration: CARD_MOTION_MS, easing: CARD_MOTION_EASING });
         }
     }
 

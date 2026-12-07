@@ -10,6 +10,7 @@
     --calendar-button: #eef2f7;
     --calendar-hover: #e0e7f0;
     --calendar-now: #c52252;
+    --calendar-tooltip-surface: #fff;
     --calendar-hour: 52px;
     --calendar-gutter: 46px;
     --calendar-inset: 11px;
@@ -98,7 +99,8 @@
 .calendar-preview button:disabled { opacity: .55; cursor: default; }
 .calendar-preview:focus-visible,
 .calendar-preview button:focus-visible,
-.calendar-preview [aria-description]:focus-visible,
+.calendar-preview-event:focus-visible,
+.calendar-preview-all-day li:focus-visible,
 .calendar-preview-schedule:focus-visible {
     outline: 2px solid var(--calendar-accent);
     outline-offset: -2px;
@@ -123,8 +125,10 @@
 
 @media (prefers-reduced-motion: no-preference) {
     .calendar-preview-refresh[data-fetching] svg { animation: calendar-preview-refresh-spin .9s linear infinite; }
+    .calendar-preview-tooltip:not([hidden]) { animation: calendar-preview-tooltip-reveal 110ms ease-out; }
 }
 @keyframes calendar-preview-refresh-spin { to { transform: rotate(1turn); } }
+@keyframes calendar-preview-tooltip-reveal { from { opacity: 0; } }
 
 .calendar-preview-footer {
     display: flex;
@@ -187,6 +191,7 @@
     border-radius: 6px;
     background: var(--calendar-event-fill, var(--calendar-accent-fill));
     color: var(--calendar-event-ink, var(--calendar-accent-ink));
+    cursor: default;
 }
 
 .calendar-preview-event {
@@ -257,19 +262,68 @@
     white-space: nowrap;
 }
 
-.calendar-preview-location {
+.calendar-preview-tooltip {
     position: fixed;
     z-index: 2;
     width: max-content;
-    max-width: min(260px, calc(100vw - 24px));
-    padding: 5px 8px;
+    max-width: min(252px, calc(100vw - 30px));
     border: 1px solid var(--calendar-border);
-    border-radius: 6px;
-    background: var(--calendar-surface);
+    border-radius: 11px;
+    background: var(--calendar-tooltip-surface);
     color: var(--calendar-text);
-    box-shadow: 0 2px 8px #131c3045;
+    box-shadow: 0 6px 18px #0b142236, 0 1px 3px #0b142224;
+    cursor: text;
+    user-select: text;
+}
+
+.calendar-preview-tooltip::before {
+    position: absolute;
+    bottom: -5px;
+    left: var(--calendar-tooltip-tip-x);
+    width: 9px;
+    height: 9px;
+    transform: translateX(-50%) rotate(45deg);
+    border-right: 1px solid var(--calendar-border);
+    border-bottom: 1px solid var(--calendar-border);
+    background: var(--calendar-tooltip-surface);
+    content: '';
+}
+
+.calendar-preview-tooltip-below::before {
+    top: -5px;
+    bottom: auto;
+    transform: translateX(-50%) rotate(225deg);
+}
+
+.calendar-preview-tooltip-body {
+    position: relative;
+    display: grid;
+    gap: 5px;
+    padding: 9px 12px 10px 11px;
+    border-radius: inherit;
+    border-inline-start: 3px solid var(--calendar-tooltip-event-color, var(--calendar-event-fill, var(--calendar-accent)));
+    overflow: auto;
     overflow-wrap: anywhere;
-    unicode-bidi: plaintext;
+    scrollbar-width: thin;
+}
+
+.calendar-preview-tooltip-title {
+    font: 650 13px/1.3 system-ui, sans-serif;
+}
+
+.calendar-preview-tooltip-detail {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr);
+    align-items: start;
+    gap: 6px;
+    color: var(--calendar-muted);
+    line-height: 1.35;
+}
+
+.calendar-preview-tooltip-detail svg {
+    width: 14px;
+    height: 14px;
+    margin-top: 1px;
 }
 
 .calendar-preview-now {
@@ -305,6 +359,7 @@
     --calendar-button: #252933;
     --calendar-hover: #343a48;
     --calendar-now: #ff81a4;
+    --calendar-tooltip-surface: #262a33;
     color-scheme: dark;
 }
 
