@@ -28,7 +28,9 @@
 
 ### Preview today’s Google Calendar (local build)
 
-Pin Google Calendar in Favorites, then hover over its tile or focus it with the keyboard. Choose **Sign in with Google** to preview the selected account’s primary calendar. The timeline displays Google’s standard event colors, and you can match your primary calendar’s default color in Calendar settings. The widget can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. Turn on **Hide event titles** in Calendar settings to show busy times with a single theme color while sharing your screen. The Chrome Web Store package does not include this integration.
+Pin Google Calendar in Favorites, then hover over its tile or focus it with the keyboard. Choose **Sign in with Google** to preview the selected account’s primary calendar. The timeline uses Google’s standard event colors, lets you match your primary calendar’s default color, and lightly dims finished timed events. Hover over an event with a location or focus it with the keyboard to see where it takes place. Turn off **Show declined events** in Calendar settings to hide invitations you declined. **Hide event titles** shows busy times in a single theme color without titles or locations.
+
+On reopen, the sidebar shows any matching schedule already loaded that day while refreshing it from Google. It keeps events only in sidebar memory and does not poll. The preview can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
 
 ### Reopen a Favorite
 

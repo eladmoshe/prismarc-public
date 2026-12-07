@@ -22,14 +22,20 @@ export function getLocalCalendarDay(now = new Date()) {
     const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
     const date = [start.getFullYear(), start.getMonth() + 1, start.getDate()]
         .map(part => String(part).padStart(2, '0')).join('-');
-    return { start, end, date, key: start.toISOString() };
+    return { start, end, date, key: `${date}/${start.getTime()}/${end.getTime()}` };
 }
 
-function toPreviewEvent(event, day, hideTitles) {
+function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     if (!event || event.status === 'cancelled') return null;
+    // Google includes the participant representing this calendar with maxAttendees=1.
+    // Missing or unknown RSVP information is not evidence of a decline.
+    if (!showDeclined && Array.isArray(event.attendees) &&
+        event.attendees.some(attendee => attendee?.self === true && attendee.responseStatus === 'declined')) return null;
     const preview = { title: 'Busy' };
     if (!hideTitles) {
         preview.title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
+        const location = typeof event.location === 'string' && event.location.replace(/\s+/g, ' ').trim().slice(0, 300);
+        if (location) preview.location = location;
         const color = EVENT_COLORS.get(event.colorId);
         if (color) preview.color = color;
     }
@@ -107,16 +113,18 @@ async function readCalendarPage(response) {
     return page;
 }
 
-export async function listCalendarEvents(token, day, signal, { hideTitles = false } = {}) {
+export async function listCalendarEvents(token, day, signal, { hideTitles = false, showDeclined = true } = {}) {
     const url = new URL(CALENDAR_EVENTS_ENDPOINT);
     url.search = new URLSearchParams({
         timeMin: day.start.toISOString(),
         timeMax: day.end.toISOString(),
         singleEvents: 'true',
         orderBy: 'startTime',
-        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,'}start(date,dateTime),end(date,dateTime),status)`,
+        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`,
         maxResults: '250'
     });
+
+    if (!showDeclined) url.searchParams.set('maxAttendees', '1');
 
     const events = [];
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
@@ -140,7 +148,7 @@ export async function listCalendarEvents(token, day, signal, { hideTitles = fals
         const result = await readCalendarPage(response);
         deadline.throwIfAborted();
         for (const item of result.items ?? []) {
-            const event = toPreviewEvent(item, day, hideTitles);
+            const event = toPreviewEvent(item, day, { hideTitles, showDeclined });
             if (event) events.push(event);
         }
         if (pageToken && result.nextPageToken === pageToken) throw new CalendarAccessError('unavailable');

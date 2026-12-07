@@ -1,7 +1,7 @@
 import { watchAppearance } from './space-client.js';
 import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendarSession, saveCalendarClient } from './calendar-auth.js';
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
-    CALENDAR_SESSION_KEY, getCalendarDefaultColor, getCalendarHideTitles, isCalendarClientId } from './calendar-config.js';
+    CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId } from './calendar-config.js';
 
 watchAppearance();
 
@@ -66,13 +66,10 @@ const defaultColor = byId('calendarDefaultColor');
 const toggleDefaultColor = byId('calendarDefaultColorAction');
 const colorMode = byId('calendarDefaultColorMode');
 const colorStatus = byId('calendarDefaultColorStatus');
-const hideTitles = byId('calendarHideTitles');
-const privacyStatus = byId('calendarSettingsPrivacyStatus');
 
 let state;
 let busy = false;
 let updating = 0;
-let privacyRevision = 0;
 let colorRevision = 0;
 let savingColor = false;
 let usesThemeColor = true;
@@ -115,31 +112,42 @@ async function saveDefaultColor(color) {
 defaultColor.addEventListener('change', () => saveDefaultColor(defaultColor.value));
 toggleDefaultColor.addEventListener('click', () => saveDefaultColor(usesThemeColor ? defaultColor.value : null));
 
-async function loadTitlePreference() {
-    const revision = ++privacyRevision;
-    try {
-        const checked = await getCalendarHideTitles();
-        if (revision !== privacyRevision) return;
-        hideTitles.checked = checked;
-        hideTitles.disabled = false;
-    } catch {
-        if (revision !== privacyRevision) return;
-        hideTitles.disabled = true;
-        privacyStatus.textContent = 'Could not read the event title setting. Reload Calendar settings to try again.';
+function bindEventPreference({ key, input, feedback, name, preference }) {
+    let revision = 0;
+    async function read() {
+        const request = ++revision;
+        try {
+            const settings = await getCalendarEventPreferences();
+            if (request !== revision) return;
+            input.checked = settings[preference];
+            input.disabled = false;
+        } catch {
+            if (request !== revision) return;
+            input.disabled = true;
+            feedback.textContent = `Could not read the ${name} setting. Reload Calendar settings to try again.`;
+        }
     }
+    input.addEventListener('change', async () => {
+        const request = ++revision;
+        feedback.textContent = '';
+        try {
+            await chrome.storage.local.set({ [key]: input.checked });
+        } catch {
+            if (request !== revision) return;
+            feedback.textContent = `Could not save the ${name} setting. Try again.`;
+            read();
+        }
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && changes[key]) read();
+    });
+    read();
 }
 
-hideTitles.addEventListener('change', async () => {
-    const revision = ++privacyRevision;
-    privacyStatus.textContent = '';
-    try {
-        await chrome.storage.local.set({ [CALENDAR_HIDE_TITLES_KEY]: hideTitles.checked });
-    } catch {
-        if (revision !== privacyRevision) return;
-        privacyStatus.textContent = 'Could not save the event title setting. Try again.';
-        loadTitlePreference();
-    }
-});
+bindEventPreference({ key: CALENDAR_HIDE_TITLES_KEY, input: byId('calendarHideTitles'),
+    feedback: byId('calendarSettingsPrivacyStatus'), name: 'event title', preference: 'hideTitles' });
+bindEventPreference({ key: CALENDAR_SHOW_DECLINED_KEY, input: byId('calendarShowDeclined'),
+    feedback: byId('calendarShowDeclinedStatus'), name: 'declined event', preference: 'showDeclined' });
 
 function show(nextState, focus = false) {
     state = nextState;
@@ -252,7 +260,6 @@ form.addEventListener('submit', async event => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes[CALENDAR_HIDE_TITLES_KEY]) loadTitlePreference();
     if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY]) loadDefaultColorPreference();
     if (!busy && ['ready', 'connected', 'expired'].includes(state) &&
         ((area === 'local' && changes[CALENDAR_CLIENT_KEY]) || (area === 'session' && changes[CALENDAR_SESSION_KEY]))) {
@@ -261,5 +268,4 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 loadDefaultColorPreference();
-loadTitlePreference();
 load();

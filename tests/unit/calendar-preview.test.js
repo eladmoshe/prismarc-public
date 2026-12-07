@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse } from '../../calendar-auth.js';
-import { CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_READ_SCOPE, calendarFavoriteUrl,
-    getCalendarDefaultColor, getCalendarHideTitles } from '../../calendar-config.js';
+import { CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
+    CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
 import { HOUR, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
@@ -99,7 +99,7 @@ test('Calendar events query requests only today and keeps events regardless of u
                 { status: 'cancelled', summary: 'Cancelled', start: { date: day.date }, end: { date: '2026-11-19' } }
             ]
         });
-        return Response.json({ items: [{ summary: 'Timed', colorId: '4', description: 'private fixture unused',
+        return Response.json({ items: [{ summary: 'Timed', colorId: '4', location: '  Room <b>fixture</b>\n east  ', description: 'private fixture unused',
             htmlLink: 'https://example.com/', start: { dateTime: day.start.toISOString() },
             end: { dateTime: new Date(+day.start + HOUR).toISOString() } }] });
     });
@@ -107,7 +107,7 @@ test('Calendar events query requests only today and keeps events regardless of u
     assert.deepEqual(result, { events: [
         { title: 'Declined but still shown', color: '#3f51b5', allDay: true },
         { title: 'All day', allDay: true },
-        { title: 'Timed', color: '#e67c73', start: +day.start, end: +day.start + HOUR }
+        { title: 'Timed', color: '#e67c73', location: 'Room <b>fixture</b> east', start: +day.start, end: +day.start + HOUR }
     ], partial: false });
     assert.equal(requests.length, 2);
     for (const { url, options } of requests) {
@@ -126,19 +126,46 @@ test('Calendar events query requests only today and keeps events regardless of u
     assert.equal(requests[1].url.searchParams.get('pageToken'), 'next synthetic page');
 });
 
-function assertCalendarFields(url, { hideTitles }) {
+function assertCalendarFields(url, { hideTitles, showDeclined = true }) {
     const fields = url.searchParams.get('fields');
-    assert.match(fields, /\bnextPageToken\b/);
-    assert.match(fields, /\bstart\b/);
-    assert.match(fields, /\bend\b/);
-    assert.match(fields, /\bstatus\b/);
-    assert.doesNotMatch(fields, /attendees|responseStatus/i);
-    assert.equal(url.searchParams.has('maxAttendees'), false);
-    assert.equal(/\bsummary\b/.test(fields), !hideTitles);
-    assert.equal(/\bcolorId\b/.test(fields), !hideTitles);
+    assert.equal(fields, `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`);
+    assert.equal(url.searchParams.get('maxAttendees'), showDeclined ? null : '1');
 }
 
-test('Hide titles omits summaries and color IDs on every page and drops unsolicited titles and colors', async t => {
+for (const hideTitles of [false, true]) {
+    test(`Declined filter uses only self RSVP on every page (hide titles: ${hideTitles})`, async t => {
+        const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
+        const allDay = { start: { date: day.date }, end: { date: '2026-11-19' } };
+        const timed = { start: { dateTime: day.start.toISOString() }, end: { dateTime: new Date(+day.start + HOUR).toISOString() } };
+        let page = 0;
+        t.mock.method(globalThis, 'fetch', async url => {
+            assertCalendarFields(new URL(url), { hideTitles, showDeclined: false });
+            if (++page === 1) return Response.json({ nextPageToken: 'fixture-page', items: [
+                { ...allDay, summary: 'Own declined all-day', attendees: [{ self: true, responseStatus: 'declined' }] },
+                { ...allDay, summary: 'Missing RSVP', attendees: [{ self: true }], location: ' \n ' },
+                { ...timed, summary: 'Another attendee declined', attendees: [
+                    { self: false, responseStatus: 'declined', email: 'fixture@example.test', displayName: 'Fixture' },
+                    { self: true, responseStatus: 'accepted' }
+                ], location: '<img src=fixture>' }
+            ] });
+            return Response.json({ items: [
+                { ...timed, summary: 'Own declined timed', attendees: [{ self: true, responseStatus: 'declined' }] },
+                { ...timed, summary: 'Unverified decline', location: 'x'.repeat(400),
+                    attendees: [null, { self: 'true', responseStatus: 'declined' }, { responseStatus: 'declined' }] }
+            ] });
+        });
+        const timedPreview = { start: +day.start, end: +day.start + HOUR };
+        const events = hideTitles
+            ? [{ title: 'Busy', allDay: true }, { title: 'Busy', ...timedPreview }, { title: 'Busy', ...timedPreview }]
+            : [{ title: 'Missing RSVP', allDay: true }, { title: 'Another attendee declined', location: '<img src=fixture>', ...timedPreview },
+                { title: 'Unverified decline', location: 'x'.repeat(300), ...timedPreview }];
+        assert.deepEqual(await listCalendarEvents(token, day, new AbortController().signal, { hideTitles, showDeclined: false }),
+            { events, partial: false });
+        assert.equal(page, 2);
+    });
+}
+
+test('Hide titles omits and discards titles, colors and locations on every page', async t => {
     const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
     const pageTokens = [];
     t.mock.method(globalThis, 'fetch', async url => {
@@ -147,10 +174,10 @@ test('Hide titles omits summaries and color IDs on every page and drops unsolici
         pageTokens.push(query.searchParams.get('pageToken'));
         if (pageTokens.length === 1) return Response.json({
             nextPageToken: 'second fixture page',
-            items: [{ summary: 'Unexpected all-day summary', colorId: '9', start: { date: day.date }, end: { date: '2026-11-19' } }]
+            items: [{ summary: 'Unexpected all-day summary', colorId: '9', location: 'Unexpected room', start: { date: day.date }, end: { date: '2026-11-19' } }]
         });
         return Response.json({ items: [
-            { summary: 'Unexpected timed summary', colorId: '4', start: { dateTime: day.start.toISOString() },
+            { summary: 'Unexpected timed summary', colorId: '4', location: 'Unexpected room', start: { dateTime: day.start.toISOString() },
                 end: { dateTime: new Date(+day.start + HOUR).toISOString() } },
             { summary: 'Cancelled fixture', status: 'cancelled', start: { date: day.date }, end: { date: '2026-11-19' } }
         ] });
@@ -162,18 +189,18 @@ test('Hide titles omits summaries and color IDs on every page and drops unsolici
     assert.deepEqual(pageTokens, [null, 'second fixture page']);
 });
 
-test('Calendar title mode reads only the explicit local boolean', async t => {
+test('Calendar event preferences read local booleans and default to showing titles and declined events', async t => {
     let stored = {};
     const get = t.mock.fn(async () => stored);
     t.mock.method(globalThis, 'fetch', () => assert.fail('Reading a local setting must not contact Google'));
     globalThis.chrome = { storage: { local: { get } } };
     t.after(() => { delete globalThis.chrome; });
-    assert.equal(await getCalendarHideTitles(), false);
-    for (const value of [false, 'true', true]) {
-        stored = { googleCalendarHideTitles: value };
-        assert.equal(await getCalendarHideTitles(), value === true);
+    assert.deepEqual(await getCalendarEventPreferences(), { hideTitles: false, showDeclined: true });
+    for (const value of [false, 'false', null, true]) {
+        stored = { [CALENDAR_HIDE_TITLES_KEY]: value, [CALENDAR_SHOW_DECLINED_KEY]: value };
+        assert.deepEqual(await getCalendarEventPreferences(), { hideTitles: value === true, showDeclined: value !== false });
     }
-    assert.deepEqual(get.mock.calls.map(call => call.arguments), Array.from({ length: 4 }, () => ['googleCalendarHideTitles']));
+    for (const call of get.mock.calls) assert.deepEqual(call.arguments, [[CALENDAR_HIDE_TITLES_KEY, CALENDAR_SHOW_DECLINED_KEY]]);
 });
 
 test('Calendar default color reads and normalizes only six-digit hex from local settings', async t => {
@@ -234,13 +261,13 @@ test('Escape from a focused Favorite menu item belongs to the context menu, not 
     assert.equal(document.activeElement, menuItem);
 });
 
-function previewLoadFixture(t, { expiresAt = Date.now() + 600_000, readTitleMode = async () => false } = {}) {
+function previewLoadFixture(t, { expiresAt = Date.now() + 600_000, readPreferences = async () => ({}) } = {}) {
     const day = getLocalCalendarDay();
     let session = { id: 'fixture-session', clientId, token, expiresAt };
+    let client = clientId;
     globalThis.chrome = {
         storage: {
-            local: { get: async key => key === 'googleCalendarHideTitles'
-                ? { [key]: await readTitleMode() } : { [key]: clientId } },
+            local: { get: async key => Array.isArray(key) ? readPreferences() : { [key]: client } },
             session: {
                 get: async () => ({ googleCalendarSession: session }),
                 set: async ({ googleCalendarSession }) => { session = googleCalendarSession; }
@@ -252,20 +279,22 @@ function previewLoadFixture(t, { expiresAt = Date.now() + 600_000, readTitleMode
     Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_key, callback) => callback() } });
     // Exercise the real load path without constructing a DOM or running the preview's 15s clock.
     const preview = Object.assign(Object.create(CalendarPreview.prototype), {
-        anchor: {}, day, cache: null, setLoadState: t.mock.fn(), showResults: t.mock.fn(), renderEvents: t.mock.fn(),
+        anchor: { setAttribute() {} }, card: {}, settingsError: {}, day, cache: null, setLoadState: t.mock.fn(),
+        showResults: t.mock.fn(), renderEvents: t.mock.fn(), setFetching: t.mock.fn(),
         renderDay(today) { this.day = today; }
     });
     t.after(() => {
         delete globalThis.chrome;
         if (locks) Object.defineProperty(navigator, 'locks', locks);
         else delete navigator.locks;
+        preview.cancelLoad();
         preview.clearCache();
     });
-    return { preview, day, sessionId: session.id };
+    return { preview, day, changeSession(values) { session = { ...session, ...values }; }, setClient(value) { client = value; } };
 }
 
-function fixtureCalendarResponse(day) {
-    return Response.json({ items: [{ summary: 'Obsolete title', start: { date: day.date },
+function fixtureCalendarResponse(day, summary = 'Obsolete title') {
+    return Response.json({ items: [{ summary, start: { date: day.date },
         end: { date: getLocalCalendarDay(day.end).date } }] });
 }
 
@@ -279,7 +308,7 @@ async function waitForLoadGate(gate, loading) {
 test('Preview drops a titled result if the local mode changed before the storage notification', async t => {
     t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 10, 18, 12) });
     let hideTitles = false;
-    const { preview, day } = previewLoadFixture(t, { readTitleMode: async () => hideTitles });
+    const { preview, day } = previewLoadFixture(t, { readPreferences: async () => ({ [CALENDAR_HIDE_TITLES_KEY]: hideTitles }) });
     const { promise: started, resolve: markStarted } = Promise.withResolvers();
     const { promise: response, resolve: deliver } = Promise.withResolvers();
     t.mock.method(globalThis, 'fetch', url => {
@@ -306,14 +335,15 @@ for (const source of ['cache hit', 'late response']) {
             const cutoff = +start + 10;
             const gate = Promise.withResolvers();
             const release = Promise.withResolvers();
-            const { preview, day, sessionId } = previewLoadFixture(t, {
+            let prime = cached;
+            const { preview, day } = previewLoadFixture(t, {
                 expiresAt: rollsOver ? +start + 600_000 : cutoff,
-                async readTitleMode() {
-                    if (cached) {
+                async readPreferences() {
+                    if (cached && !prime) {
                         gate.resolve();
                         await release.promise;
                     }
-                    return false;
+                    return {};
                 }
             });
             const fetch = t.mock.method(globalThis, 'fetch', async () => {
@@ -323,13 +353,15 @@ for (const source of ['cache hit', 'late response']) {
                 }
                 return fixtureCalendarResponse(day);
             });
-            if (cached) preview.cache = {
-                day: day.key, sessionId, hideTitles: false, fetchedAt: +start,
-                events: [{ title: 'Cached fixture title', allDay: true }], partial: false
-            };
+            if (cached) {
+                await preview.load();
+                assert.ok(preview.cache);
+                preview.showResults.mock.resetCalls();
+                prime = false;
+            }
             const loading = preview.load();
             await waitForLoadGate(gate.promise, loading);
-            assert.equal(fetch.mock.callCount(), cached ? 0 : 1);
+            assert.equal(fetch.mock.callCount(), 1);
             assert.equal(preview.day, day);
             t.mock.timers.setTime(cutoff);
             assert.equal(getLocalCalendarDay().key !== day.key, rollsOver);
@@ -338,11 +370,174 @@ for (const source of ['cache hit', 'late response']) {
             assert.equal(preview.showResults.mock.callCount(), 0);
             assert.ok(preview.renderEvents.mock.calls.every(call => !call.arguments[0]?.length));
             assert.equal(preview.setLoadState.mock.calls.at(-1)?.arguments[0], rollsOver ? 'stale' : 'expired');
-            assert.equal(fetch.mock.callCount(), cached ? 0 : 1);
+            assert.equal(fetch.mock.callCount(), 1);
             assert.equal(preview.cache, null);
         });
     }
 }
+
+test('Reopening paints an older same-day cache, starts a fresh request, and ignores a closed request that finishes last', async t => {
+    const start = new Date(2026, 10, 18, 12);
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    const { preview, day } = previewLoadFixture(t);
+    const old = Promise.withResolvers();
+    const newest = Promise.withResolvers();
+    const oldStarted = Promise.withResolvers();
+    const newStarted = Promise.withResolvers();
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+        if (++calls === 1) return fixtureCalendarResponse(day, 'Cached schedule');
+        if (calls === 2) {
+            oldStarted.resolve(signal);
+            return old.promise;
+        }
+        newStarted.resolve();
+        return newest.promise;
+    });
+    await preview.load();
+    const cached = preview.cache;
+    const anchor = preview.anchor;
+    preview.close();
+    t.mock.timers.setTime(+start + 120_000);
+    preview.anchor = anchor;
+    const firstReopen = preview.load();
+    const oldSignal = await waitForLoadGate(oldStarted.promise, firstReopen);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0], cached);
+    assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [true, true]);
+
+    preview.close();
+    assert.equal(oldSignal.aborted, true);
+    assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
+    preview.anchor = anchor;
+    const secondReopen = preview.load();
+    await waitForLoadGate(newStarted.promise, secondReopen);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0], cached);
+    newest.resolve(fixtureCalendarResponse(day, 'New schedule'));
+    await secondReopen;
+    old.resolve(fixtureCalendarResponse(day));
+    await firstReopen;
+    assert.equal(calls, 3);
+    assert.equal(preview.cache.events[0].title, 'New schedule');
+    assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
+});
+
+for (const changed of ['session', 'client', 'titles', 'declined']) {
+    test(`A changed ${changed} scope cannot paint the previous cache, even before notification`, async t => {
+        const settings = {};
+        const { preview, day, changeSession, setClient } = previewLoadFixture(t, { readPreferences: async () => settings });
+        const started = Promise.withResolvers();
+        const response = Promise.withResolvers();
+        let calls = 0;
+        t.mock.method(globalThis, 'fetch', async () => {
+            if (++calls === 1) return fixtureCalendarResponse(day);
+            started.resolve();
+            return response.promise;
+        });
+        await preview.load();
+        preview.showResults.mock.resetCalls();
+        if (changed === 'session') changeSession({ id: 'other-fixture-session' });
+        if (changed === 'client') {
+            const newClient = clientId.replace('fixtureclient', 'secondfixture');
+            changeSession({ clientId: newClient });
+            setClient(newClient);
+        }
+        if (changed === 'titles') settings[CALENDAR_HIDE_TITLES_KEY] = true;
+        if (changed === 'declined') settings[CALENDAR_SHOW_DECLINED_KEY] = false;
+        const loading = preview.load();
+        await waitForLoadGate(started.promise, loading);
+        assert.equal(preview.showResults.mock.callCount(), 0);
+        assert.equal(preview.cache, null);
+        response.resolve(fixtureCalendarResponse(day, 'New schedule'));
+        await loading;
+        assert.equal(preview.cache.events[0].title, changed === 'titles' ? 'Busy' : 'New schedule');
+    });
+}
+
+test('Changing the declined setting aborts a cached refresh, clears the snapshot, and does not fetch', async t => {
+    const { preview, day } = previewLoadFixture(t);
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+        if (++calls === 1) return fixtureCalendarResponse(day);
+        started.resolve(signal);
+        return response.promise;
+    });
+    await preview.load();
+    const loading = preview.load();
+    const signal = await waitForLoadGate(started.promise, loading);
+    preview.showResults.mock.resetCalls();
+    await preview.invalidate('declined-changed');
+    assert.equal(signal.aborted, true);
+    assert.equal(preview.cache, null);
+    response.resolve(fixtureCalendarResponse(day));
+    await loading;
+    assert.equal(calls, 2);
+    assert.equal(preview.showResults.mock.callCount(), 0);
+    assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'declined-changed');
+});
+
+test('A transient refresh failure preserves only a verified cache; authorization errors and scope changes discard it', async t => {
+    const settings = {};
+    const { preview, day } = previewLoadFixture(t, { readPreferences: async () => settings });
+    let status = 200;
+    let changePreference = false;
+    const fetch = t.mock.method(globalThis, 'fetch', async () => {
+        if (changePreference) settings[CALENDAR_SHOW_DECLINED_KEY] = false;
+        return status === 200 ? fixtureCalendarResponse(day, 'Cached schedule') : new Response(null, { status });
+    });
+    await preview.load();
+    const cached = preview.cache;
+    status = 503;
+    await preview.load();
+    assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
+    assert.equal(preview.cache, cached);
+    assert.match(preview.showResults.mock.calls.at(-1).arguments[1], /could not refresh/i);
+    changePreference = true;
+    await preview.load();
+    assert.equal(preview.cache, null);
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'declined-changed');
+    changePreference = false;
+    await preview.load();
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'error');
+    for (const [code, state] of [[403, 'error'], [401, 'expired']]) {
+        status = 200;
+        await preview.load();
+        status = code;
+        await preview.load();
+        assert.equal(preview.cache, null);
+        assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], state);
+        assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
+    }
+    assert.equal(fetch.mock.callCount(), 8);
+});
+
+test('The open clock fades timed events at their actual end and invalidates at midnight without fetching', async t => {
+    const now = new Date(2026, 10, 18, 23, 45);
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const { preview, day } = previewLoadFixture(t, { expiresAt: +now + HOUR });
+    preview.nowMarker = { style: {} };
+    const finished = t.mock.fn();
+    const ongoing = t.mock.fn();
+    preview.timedBlocks = [
+        { block: { classList: { toggle: finished } }, end: +now },
+        { block: { classList: { toggle: ongoing } }, end: +now + 30_000 }
+    ];
+    const fetch = t.mock.method(globalThis, 'fetch', async () => fixtureCalendarResponse(day));
+    await preview.load();
+    preview.tick();
+    assert.deepEqual(finished.mock.calls.at(-1).arguments, ['calendar-preview-event-finished', true]);
+    assert.deepEqual(ongoing.mock.calls.at(-1).arguments, ['calendar-preview-event-finished', false]);
+    t.mock.timers.setTime(+now + 30_000);
+    preview.tick();
+    assert.deepEqual(ongoing.mock.calls.at(-1).arguments, ['calendar-preview-event-finished', true]);
+    t.mock.timers.setTime(+day.end);
+    preview.tick();
+    assert.equal(preview.cache, null);
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'stale');
+    assert.equal(fetch.mock.callCount(), 1);
+});
 
 test('Calendar query bounds pagination and rejects malformed and oversized responses', async t => {
     const day = getLocalCalendarDay();

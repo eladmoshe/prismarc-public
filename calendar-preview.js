@@ -1,6 +1,6 @@
 import {
     BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
-    CALENDAR_SESSION_KEY, getCalendarDefaultColor, getCalendarHideTitles
+    CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences
 } from './calendar-config.js';
 import { connectCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
 import { getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
@@ -8,8 +8,20 @@ import { getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } fr
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
 const LEAVE_DELAY = 200;
-const CACHE_DURATION = 60_000;
 const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab.';
+
+async function readCalendarScope() {
+    const clientId = await getCalendarClient();
+    const [session, preferences] = await Promise.all([
+        clientId ? getCalendarSession(clientId) : null,
+        getCalendarEventPreferences()
+    ]);
+    return { clientId, session, preferences };
+}
+
+function calendarScopeKey(day, { clientId, session, preferences }) {
+    return JSON.stringify([day.key, clientId, session.id, preferences.hideTitles, preferences.showDeclined]);
+}
 
 function applyEventColor(element, color) {
     if (!color) {
@@ -65,6 +77,7 @@ export class CalendarPreview {
                     </button>
                 </div>
             </header>
+            <p class="calendar-preview-refresh-status" role="status"></p>
             <div class="calendar-preview-status" role="status">
                 <h3 hidden></h3>
                 <p id="calendarPreviewDescription"></p>
@@ -78,6 +91,10 @@ export class CalendarPreview {
                 <div class="calendar-preview-hours">
                     <div class="calendar-preview-events" role="list" aria-label="Timed events"></div>
                 </div>
+            </div>
+            <div class="calendar-preview-location" aria-hidden="true" hidden>
+                <strong></strong>
+                <div></div>
             </div>
             <footer class="calendar-preview-footer" hidden>
                 <button type="button" class="calendar-preview-sign-in" aria-describedby="calendarPreviewDescription" hidden>Sign in with Google</button>
@@ -100,13 +117,23 @@ export class CalendarPreview {
         this.signIn = find('.calendar-preview-sign-in');
         this.refresh = find('.calendar-preview-refresh');
         this.settings = find('.calendar-preview-settings');
+        this.refreshStatus = find('.calendar-preview-refresh-status');
+        this.location = find('.calendar-preview-location');
+        this.locationTitle = this.location.firstElementChild;
+        this.locationText = this.location.lastElementChild;
+        this.timedBlocks = [];
         this.nowMarker = document.createElement('div');
         this.nowMarker.className = 'calendar-preview-now';
         this.nowMarker.setAttribute('aria-hidden', 'true');
 
         this.settings.addEventListener('click', () => this.openSettings());
         this.signIn.addEventListener('click', () => this.connect());
-        this.refresh.addEventListener('click', () => this.load({ force: true }));
+        this.refresh.addEventListener('click', () => {
+            if (!this.refresh.hasAttribute('data-fetching')) this.load();
+        });
+        this.location.addEventListener('pointerenter', () => clearTimeout(this.locationTimer));
+        this.location.addEventListener('pointerleave', () => this.leaveLocation());
+        this.card.addEventListener('scroll', () => this.positionLocation(), true);
 
         favorites.addEventListener('pointerover', event => this.hover(event));
         favorites.addEventListener('pointerout', event => {
@@ -150,24 +177,38 @@ export class CalendarPreview {
         });
         chrome.storage.onChanged.addListener((changes, area) => {
             const titles = area === 'local' && changes[CALENDAR_HIDE_TITLES_KEY];
+            const declined = area === 'local' && changes[CALENDAR_SHOW_DECLINED_KEY];
+            const session = area === 'session' && changes[CALENDAR_SESSION_KEY];
+            // The sign-in action already loads the exact session it just established.
+            const ownSignIn = session?.newValue?.token && session.newValue.id === this.justConnectedId;
+            if (ownSignIn) this.justConnectedId = null;
             const privacyChanged = titles && (titles.oldValue === true) !== (titles.newValue === true);
-            if (privacyChanged || (area === 'local' && changes[CALENDAR_CLIENT_KEY]) ||
-                (area === 'session' && changes[CALENDAR_SESSION_KEY])) {
-                this.clearCache();
-                this.loadAbort?.abort();
-                this.renderEvents();
-                if (this.anchor && !this.connecting) {
-                    this.setLoadState('checking');
-                    // A preference change clears the old projection but is not a request for more events.
-                    this.load({ allowFetch: !privacyChanged });
-                }
-            } else if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY] && this.showEventColors) {
-                this.updateDefaultColor();
+            const declinedChanged = declined && (declined.oldValue === false) !== (declined.newValue === false);
+            if (privacyChanged || declinedChanged || (area === 'local' && changes[CALENDAR_CLIENT_KEY]) ||
+                (session && !ownSignIn)) {
+                this.invalidate(privacyChanged ? 'privacy-changed' : declinedChanged ? 'declined-changed' : 'access-changed');
             }
+            if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY] && this.showEventColors) this.updateDefaultColor();
         });
         chrome.permissions.onRemoved.addListener(({ permissions }) => {
-            if (permissions?.includes('identity')) handleCalendarPermissionRemoval().catch(() => {});
+            if (!permissions?.includes('identity')) return;
+            this.invalidate('access-changed');
+            handleCalendarPermissionRemoval().catch(() => {});
         });
+    }
+
+    invalidate(changedState) {
+        this.cancelLoad();
+        this.clearCache();
+        this.expiresAt = null;
+        if (this.anchor) {
+            this.renderEvents();
+            if (!this.connecting) {
+                // Invalidate immediately, but only an open, sign-in or Refresh requests events.
+                this.setLoadState('checking');
+                return this.load({ allowFetch: false, changedState });
+            }
+        }
     }
 
     hover(event) {
@@ -204,6 +245,12 @@ export class CalendarPreview {
             const active = document.activeElement;
             const hasFocus = this.card.contains(active);
             const returnTarget = this.anchor;
+            if (hasFocus && !this.location.hidden) {
+                this.clearLocation();
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+            }
             // Dismiss a hover preview without stealing Escape from the focused control.
             if (hasFocus || anchor === returnTarget) {
                 event.preventDefault();
@@ -233,36 +280,50 @@ export class CalendarPreview {
         this.renderDay();
         this.setLoadState(this.connecting ? 'connecting' : 'checking');
         this.load();
-        this.clock = setInterval(() => {
-            const now = Date.now();
-            if (this.expiresAt && this.expiresAt <= now) this.showExpiredSession(this.sessionId);
-            const today = getLocalCalendarDay(new Date(now));
-            if (this.day.key !== today.key) {
-                this.rollDay(today);
-                if (this.expiresAt) {
-                    this.loadAbort?.abort();
-                    this.setLoadState('stale');
-                }
-            } else {
-                this.updateNow();
+        this.clock = setInterval(() => this.tick(), 15_000);
+    }
+
+    tick() {
+        const now = Date.now();
+        if (this.expiresAt && this.expiresAt <= now) this.showExpiredSession(this.sessionId);
+        const today = getLocalCalendarDay(new Date(now));
+        if (this.day.key !== today.key) {
+            this.rollDay(today);
+            if (this.expiresAt) {
+                this.cancelLoad();
+                this.setLoadState('stale');
             }
-        }, 15_000);
+        } else {
+            this.updateNow(now);
+        }
     }
 
     close() {
         clearTimeout(this.hoverTimer);
         clearTimeout(this.leaveTimer);
         clearInterval(this.clock);
-        this.loadAbort?.abort();
-        this.anchor?.setAttribute('aria-expanded', 'false');
+        if (!this.anchor) return;
+        this.cancelLoad();
+        this.anchor.setAttribute('aria-expanded', 'false');
         this.anchor = null;
         this.expiresAt = null;
         this.card.hidden = true;
         this.settingsError.hidden = true;
-        this.showEventColors = false;
-        this.updateDefaultColor();
-        this.events.replaceChildren();
-        this.allDay.replaceChildren();
+        this.renderEvents();
+    }
+
+    cancelLoad() {
+        if (!this.loadAbort) return;
+        this.loadAbort.abort();
+        this.loadAbort = null;
+        this.setFetching(false);
+    }
+
+    setFetching(fetching, cached = false) {
+        this.refresh.toggleAttribute('data-fetching', fetching);
+        this.refresh.setAttribute('aria-disabled', String(fetching));
+        this.schedule.setAttribute('aria-busy', String(fetching));
+        this.refreshStatus.textContent = fetching && cached ? 'Refreshing today’s events…' : '';
     }
 
     clearCache() {
@@ -291,6 +352,7 @@ export class CalendarPreview {
         this.card.style.top = placeBelow ? `${anchor.bottom + 5}px` : 'auto';
         this.card.style.bottom = placeBelow ? 'auto' : `${window.innerHeight - anchor.top + 5}px`;
         this.card.style.maxHeight = `${Math.max(0, placeBelow ? below : above)}px`;
+        this.positionLocation();
     }
 
     renderDay(day = getLocalCalendarDay()) {
@@ -311,10 +373,14 @@ export class CalendarPreview {
         this.schedulePositioned = false;
     }
 
-    updateNow() {
-        const now = Date.now();
+    updateNow(now = Date.now()) {
         this.nowMarker.title = `Now · ${new Date(now).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
         this.nowMarker.style.top = `calc(var(--calendar-hour) * ${(now - this.day.start) / HOUR})`;
+        this.updateFinishedEvents(now);
+    }
+
+    updateFinishedEvents(now = Date.now()) {
+        for (const { block, end } of this.timedBlocks) block.classList.toggle('calendar-preview-event-finished', end <= now);
     }
 
     async updateDefaultColor() {
@@ -325,6 +391,10 @@ export class CalendarPreview {
     }
 
     renderEvents(events = [], hideTitles = true) {
+        const active = document.activeElement;
+        const eventHadFocus = this.allDay.contains(active) || this.events.contains(active);
+        this.clearLocation();
+        this.displayedEvents = events;
         this.showEventColors = events.length > 0 && !hideTitles;
         this.updateDefaultColor();
 
@@ -333,13 +403,14 @@ export class CalendarPreview {
             const item = document.createElement('li');
             item.textContent = event.title;
             item.title = event.title;
+            if (!hideTitles && event.location) this.bindLocation(item, event.location);
             if (this.showEventColors && event.color) applyEventColor(item, event.color);
             allDay.push(item);
         }
         this.allDay.replaceChildren(...allDay);
 
         const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-        const timed = placeCalendarEvents(events, this.day).map(event => {
+        this.timedBlocks = placeCalendarEvents(events, this.day).map(event => {
             const block = document.createElement('div');
             block.className = 'calendar-preview-event';
             block.setAttribute('role', 'listitem');
@@ -356,10 +427,74 @@ export class CalendarPreview {
             block.style.left = `${100 * event.column / event.columns}%`;
             block.style.width = `max(0px, calc(${100 / event.columns}% - 3px))`;
             block.setAttribute('aria-label', block.title);
+            if (!hideTitles && event.location) this.bindLocation(block, event.location);
             if (this.showEventColors && event.color) applyEventColor(block, event.color);
-            return block;
+            return { block, end: event.end };
         });
-        this.events.replaceChildren(...timed, this.nowMarker);
+        this.events.replaceChildren(...this.timedBlocks.map(({ block }) => block), this.nowMarker);
+        this.updateFinishedEvents();
+        if (eventHadFocus && !this.card.hidden) (this.schedule.hidden ? this.card : this.schedule).focus({ preventScroll: true });
+    }
+
+    bindLocation(item, location) {
+        item.tabIndex = 0;
+        item.removeAttribute('title');
+        // Expose the description at focus time; the floating copy is visual only.
+        item.setAttribute('aria-description', `Location: ${location}`);
+        item.addEventListener('pointerenter', () => {
+            this.hoveredLocation = item;
+            this.showLocation(item);
+        });
+        item.addEventListener('pointerleave', () => {
+            if (this.hoveredLocation === item) this.leaveLocation();
+        });
+        item.addEventListener('focus', () => this.showLocation(item));
+        item.addEventListener('blur', () => {
+            if (this.locationTarget === item && this.hoveredLocation !== item) this.showLocation(this.hoveredLocation);
+        });
+    }
+
+    leaveLocation() {
+        if (!this.locationTarget) return;
+        clearTimeout(this.locationTimer);
+        this.locationTimer = setTimeout(() => {
+            this.hoveredLocation = null;
+            const active = document.activeElement;
+            this.showLocation(this.card.contains(active) && active.hasAttribute('aria-description') ? active : null);
+        }, 150);
+    }
+
+    clearLocation() {
+        this.hoveredLocation = null;
+        this.showLocation(null);
+    }
+
+    showLocation(item) {
+        clearTimeout(this.locationTimer);
+        this.locationTarget = item;
+        this.locationTitle.textContent = item ? item.getAttribute('aria-label') ?? item.textContent : '';
+        this.locationText.textContent = item?.getAttribute('aria-description') ?? '';
+        this.positionLocation();
+    }
+
+    positionLocation() {
+        const item = this.locationTarget;
+        if (!item?.isConnected) {
+            this.location.hidden = true;
+            return;
+        }
+        const bounds = item.getBoundingClientRect();
+        const card = this.card.getBoundingClientRect();
+        const clip = item.closest('.calendar-preview-schedule, .calendar-preview-all-day').getBoundingClientRect();
+        const top = Math.max(bounds.top, clip.top, card.top);
+        const bottom = Math.min(bounds.bottom, clip.bottom, card.bottom);
+        this.location.hidden = top >= bottom;
+        if (this.location.hidden) return;
+        const left = Math.max(card.left, Math.min(bounds.left, card.right - this.location.offsetWidth));
+        const height = this.location.offsetHeight;
+        const y = bottom + height <= card.bottom ? bottom : Math.max(card.top, top - height);
+        this.location.style.left = `${left}px`;
+        this.location.style.top = `${y}px`;
     }
 
     setLoadState(state, message = '') {
@@ -374,6 +509,8 @@ export class CalendarPreview {
             expired: ['Reconnect your calendar', 'Calendar access expired. Sign in again to see your events.'],
             empty: ['No events today', ''],
             partial: ['Some events may be unavailable', 'Refresh to try loading your calendar again.'],
+            'declined-changed': ['Declined event setting updated', 'Refresh to see today’s events with this setting.'],
+            'access-changed': ['', 'Calendar access changed. Refresh to see today’s events.'],
             'privacy-changed': ['Event title setting updated', 'Refresh to see today’s events with this setting.'],
             stale: ['', 'It’s a new day. Refresh to see events.'],
             error: ['Calendar is unavailable', 'Refresh to try again.']
@@ -390,12 +527,13 @@ export class CalendarPreview {
         this.statusTitle.hidden = !title;
         this.status.textContent = [message || description, canSignIn && CONSENT_NOTICE].filter(Boolean).join(' ');
         this.canChangeSetup = !BUNDLED_CALENDAR_CLIENT_ID && ['disconnected', 'sign-in-error'].includes(state);
-        this.settings.hidden = !hasResults && !canSignIn && !['setup', 'error', 'stale', 'privacy-changed'].includes(state);
+        const canRefresh = hasResults || ['loading', 'stale', 'error', 'privacy-changed', 'declined-changed', 'access-changed'].includes(state);
+        this.settings.hidden = !canRefresh && !canSignIn && state !== 'setup';
         this.schedule.hidden = !showTimeline;
         this.allDayRow.hidden = !showTimeline || !this.allDay.childElementCount;
         this.signIn.hidden = !canSignIn;
         this.signIn.textContent = state === 'expired' ? 'Reconnect' : 'Sign in with Google';
-        this.refresh.hidden = !hasResults && !['stale', 'error', 'privacy-changed'].includes(state);
+        this.refresh.hidden = !canRefresh;
         this.footer.hidden = !canSignIn;
         if (active !== this.card && this.card.contains(active) && active.closest('[hidden]')) this.card.focus();
     }
@@ -407,16 +545,26 @@ export class CalendarPreview {
 
     showExpiredSession(id) {
         this.expiresAt = null;
-        this.loadAbort?.abort();
+        this.cancelLoad();
         this.clearCache();
         this.renderEvents();
         this.setLoadState('expired');
         expireCalendarSession(id).catch(() => {});
     }
 
-    canUseEvents(day, session) {
+    canUseScope(day, { clientId, session }) {
+        this.clientId = clientId;
+        if (!session?.token) {
+            this.expiresAt = null;
+            this.clearCache();
+            this.renderEvents();
+            this.setLoadState(!clientId ? 'setup' : session ? 'expired' : 'disconnected');
+            return false;
+        }
         const now = Date.now();
-        if (!session.token || session.expiresAt <= now) {
+        this.expiresAt = session.expiresAt;
+        this.sessionId = session.id;
+        if (session.expiresAt <= now) {
             this.showExpiredSession(session.id);
             return false;
         }
@@ -427,80 +575,94 @@ export class CalendarPreview {
         return false;
     }
 
-    async load({ force = false, allowFetch = true } = {}) {
+    async load({ allowFetch = true, changedState = 'access-changed' } = {}) {
         if (!this.anchor || this.connecting) return;
-        this.loadAbort?.abort();
-        const abort = this.loadAbort = new AbortController();
-        if (force) {
-            const today = getLocalCalendarDay();
-            if (this.day.key !== today.key) this.rollDay(today);
-        }
+        this.cancelLoad();
+        const today = getLocalCalendarDay(new Date(Date.now()));
+        if (this.day.key !== today.key) this.rollDay(today);
         const day = this.day;
-        let session;
-        this.expiresAt = null;
+        const abort = this.loadAbort = new AbortController();
+        const isCurrent = () => this.loadAbort === abort;
         try {
-            const client = await getCalendarClient();
-            if (abort.signal.aborted) return;
-            this.clientId = client;
-            if (!client) {
-                this.setLoadState('setup');
-                return;
-            }
-            session = await getCalendarSession(client);
-            if (abort.signal.aborted) return;
-            if (!session?.token) {
-                this.setLoadState(session ? 'expired' : 'disconnected');
-                return;
-            }
-            this.expiresAt = session.expiresAt;
-            this.sessionId = session.id;
-            if (!this.canUseEvents(day, session)) return;
+            const scope = await readCalendarScope();
+            if (!isCurrent() || !this.canUseScope(day, scope)) return;
             if (!allowFetch) {
-                this.setLoadState('privacy-changed');
+                this.setLoadState(changedState);
                 return;
             }
-            const hideTitles = await getCalendarHideTitles();
-            if (abort.signal.aborted || !this.canUseEvents(day, session)) return;
-            if (!force && this.cache?.day === day.key && this.cache.sessionId === session.id &&
-                this.cache.hideTitles === hideTitles && Date.now() - this.cache.fetchedAt < CACHE_DURATION) {
-                this.showResults(this.cache);
+            const key = calendarScopeKey(day, scope);
+            const cached = this.cache?.key === key ? this.cache : null;
+            if (cached) this.showResults(cached);
+            else {
+                this.clearCache();
+                this.renderEvents();
+                this.setLoadState('loading');
+            }
+
+            this.setFetching(true, !!cached);
+            let result, failed, error;
+            try {
+                result = await listCalendarEvents(scope.session.token, day, abort.signal, scope.preferences);
+            } catch (cause) {
+                failed = true;
+                error = cause;
+            } finally {
+                if (isCurrent()) this.setFetching(false);
+            }
+            if (!isCurrent()) return;
+
+            // Recheck even on failure: a storage write may precede its notification.
+            const current = await readCalendarScope();
+            if (!isCurrent() || !this.canUseScope(day, current)) return;
+            if (calendarScopeKey(day, current) !== key || current.session.token !== scope.session.token) {
+                this.clearCache();
+                this.renderEvents();
+                this.setLoadState(current.preferences.hideTitles !== scope.preferences.hideTitles ? 'privacy-changed'
+                    : current.preferences.showDeclined !== scope.preferences.showDeclined ? 'declined-changed' : 'access-changed');
                 return;
             }
-            this.setLoadState('loading');
-            const result = await listCalendarEvents(session.token, day, abort.signal, { hideTitles });
-            if (abort.signal.aborted) return;
-            const currentSession = await getCalendarSession(client);
-            if (abort.signal.aborted) return;
-            const currentHideTitles = await getCalendarHideTitles();
-            if (abort.signal.aborted || currentHideTitles !== hideTitles || !currentSession ||
-                currentSession.id !== session.id || !this.canUseEvents(day, currentSession)) return;
+            if (failed) {
+                if (error?.code === 'expired') this.showExpiredSession(scope.session.id);
+                else if (error?.code === 'forbidden') this.showLoadError('Google denied access. Check your account and try again.');
+                else if (cached) this.showResults(cached, 'Could not refresh. Showing the last loaded schedule.');
+                else this.showLoadError();
+                return;
+            }
+
             this.clearCache();
-            this.cache = { ...result, day: day.key, sessionId: session.id, hideTitles, fetchedAt: Date.now() };
-            this.cacheTimer = setTimeout(() => this.clearCache(), CACHE_DURATION);
+            this.cache = { ...result, key, hideTitles: scope.preferences.hideTitles };
+            this.cacheTimer = setTimeout(() => {
+                this.clearCache();
+                if (this.anchor) this.tick();
+            }, Math.max(0, Math.min(+day.end, current.session.expiresAt) - Date.now()));
             this.showResults(this.cache);
-        } catch (error) {
-            if (abort.signal.aborted) return;
-            if (error.code === 'expired' && session) {
-                this.showExpiredSession(session.id);
-                return;
-            }
-            if (session?.token && !this.canUseEvents(day, session)) return;
-            this.clearCache();
-            this.renderEvents();
-            this.setLoadState('error', error.code === 'forbidden'
-                ? 'Google denied access. Check your account and try again.'
-                : '');
+        } catch {
+            if (isCurrent()) this.showLoadError();
+        } finally {
+            if (isCurrent()) this.loadAbort = null;
         }
     }
 
-    showResults({ events, partial, hideTitles }) {
-        this.renderEvents(events, hideTitles);
+    showLoadError(message) {
+        this.clearCache();
+        this.renderEvents();
+        this.setLoadState('error', message);
+    }
+
+    showResults({ events, partial, hideTitles }, message = '') {
+        // An unchanged refresh should not remove a focused event or dismiss its tooltip.
+        const displayed = this.displayedEvents;
+        if (displayed?.length !== events.length || !events.every((event, index) => {
+            const old = displayed[index];
+            return old.title === event.title && old.allDay === event.allDay && old.color === event.color &&
+                old.start === event.start && old.end === event.end && old.location === event.location;
+        }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles);
         if (!events.length) {
-            this.setLoadState(partial ? 'partial' : 'empty');
+            this.setLoadState(partial ? 'partial' : 'empty', message);
             return;
         }
 
-        this.setLoadState('connected', partial ? 'More events may be available.' : '');
+        this.setLoadState('connected', message || (partial ? 'More events may be available.' : ''));
         if (!this.schedulePositioned) {
             const hour = Math.floor((Date.now() - this.day.start) / HOUR);
             this.schedule.scrollTop = Math.max(0, (hour - 1) * this.hours.firstElementChild.offsetHeight);
@@ -514,7 +676,7 @@ export class CalendarPreview {
         this.connecting = true;
         this.setLoadState('connecting');
         try {
-            await connectCalendar(clientId);
+            this.justConnectedId = await connectCalendar(clientId);
         } catch {
             if (await getCalendarClient().catch(() => null) === clientId && this.anchor) {
                 this.setLoadState('sign-in-error');

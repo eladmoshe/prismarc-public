@@ -45,6 +45,14 @@
             </div>
             <p id="calendarDefaultColorMode" class="options-description" role="status"></p>
             <p id="calendarDefaultColorStatus" role="status"></p>
+            <label class="calendar-settings-checkbox">
+                <input id="calendarShowDeclined" type="checkbox" aria-describedby="calendarShowDeclinedDescription" checked disabled>
+                Show declined events
+            </label>
+            <p id="calendarShowDeclinedDescription" class="options-description">
+                Turn off to hide events you declined. Other attendees’ responses don’t affect your preview.
+            </p>
+            <p id="calendarShowDeclinedStatus" role="status"></p>
         </section>
         <section class="calendar-settings-preferences calendar-settings-privacy" aria-labelledby="calendarSettingsPrivacyHeading">
             <h2 id="calendarSettingsPrivacyHeading" class="options-section-title">Preview privacy</h2>
@@ -53,7 +61,7 @@
                 Hide event titles
             </label>
             <p id="calendarSettingsPrivacyDescription" class="options-description">
-                Show timed and all-day events as Busy in a neutral color without requesting their titles or colors. This setting stays in this browser.
+                Show timed and all-day events as Busy in a neutral color without requesting their titles, colors, or locations. This setting stays in this browser.
             </p>
             <p id="calendarSettingsPrivacyStatus" role="status"></p>
         </section>

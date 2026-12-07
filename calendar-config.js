@@ -5,14 +5,18 @@ export const CALENDAR_READ_SCOPE = 'https://www.googleapis.com/auth/calendar.eve
 export const CALENDAR_CLIENT_KEY = 'googleCalendarClientId';
 export const CALENDAR_DEFAULT_COLOR_KEY = 'googleCalendarDefaultColor';
 export const CALENDAR_HIDE_TITLES_KEY = 'googleCalendarHideTitles';
+export const CALENDAR_SHOW_DECLINED_KEY = 'googleCalendarShowDeclined';
 export const CALENDAR_SESSION_KEY = 'googleCalendarSession';
 export const BUNDLED_CALENDAR_CLIENT_ID = typeof __PRISMARC_CALENDAR_CLIENT_ID__ === 'string'
     ? __PRISMARC_CALENDAR_CLIENT_ID__
     : '';
 
-export async function getCalendarHideTitles() {
-    const settings = await chrome.storage.local.get(CALENDAR_HIDE_TITLES_KEY);
-    return settings[CALENDAR_HIDE_TITLES_KEY] === true;
+export async function getCalendarEventPreferences() {
+    const settings = await chrome.storage.local.get([CALENDAR_HIDE_TITLES_KEY, CALENDAR_SHOW_DECLINED_KEY]);
+    return {
+        hideTitles: settings[CALENDAR_HIDE_TITLES_KEY] === true,
+        showDeclined: settings[CALENDAR_SHOW_DECLINED_KEY] !== false
+    };
 }
 
 export async function getCalendarDefaultColor() {

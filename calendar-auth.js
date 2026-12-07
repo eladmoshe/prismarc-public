@@ -51,7 +51,7 @@ export async function getCalendarClient() {
 
 export async function getCalendarSession(clientId) {
     const { [CALENDAR_SESSION_KEY]: session } = await chrome.storage.session.get(CALENDAR_SESSION_KEY);
-    if (session?.clientId !== clientId || !Number.isFinite(session.expiresAt)) return null;
+    if (!session || session.clientId !== clientId || typeof session.id !== 'string' || !session.id || !Number.isFinite(session.expiresAt)) return null;
     if (!session.token || await chrome.permissions.contains(PERMISSION)) return session;
     const expired = await handleCalendarPermissionRemoval();
     return expired?.clientId === clientId ? expired : null;
@@ -88,6 +88,7 @@ export async function connectCalendar(clientId) {
             }
             await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: { id: state, clientId, ...session } });
         });
+        return state;
     });
 }
 
