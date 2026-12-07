@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse } from '../../calendar-auth.js';
-import { CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
+import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse } from '../../calendar-auth.js';
+import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
     CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
 import { HOUR, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
@@ -13,7 +13,7 @@ const token = 'synthetic-fixture-data';
 
 function fragment(params = {}) {
     return new URLSearchParams({
-        access_token: token, state, scope: CALENDAR_READ_SCOPE, expires_in: '3600', token_type: 'Bearer', ...params
+        access_token: token, state, scope: CALENDAR_AUTH_SCOPES, expires_in: '3600', token_type: 'Bearer', ...params
     });
 }
 
@@ -32,7 +32,7 @@ test('Google auth uses the exact callback, an unhinted account chooser and one o
     assert.equal(url.pathname, '/o/oauth2/v2/auth');
     assert.deepEqual(Object.fromEntries(url.searchParams), {
         client_id: clientId, redirect_uri: callback, response_type: 'token',
-        scope: CALENDAR_READ_SCOPE, state, prompt: 'select_account'
+        scope: CALENDAR_AUTH_SCOPES, state, prompt: 'select_account'
     });
 });
 
@@ -567,7 +567,7 @@ test('Disconnect clears local access and posts the token only to the revocation 
     Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_key, callback) => callback() } });
     t.after(() => { delete navigator.locks; });
     globalThis.chrome = {
-        storage: { session: {
+        storage: { local: { remove: async () => {} }, session: {
             get: async () => ({ ...stored }),
             set: async values => Object.assign(stored, values),
             remove: async key => { delete stored[key]; }
@@ -593,4 +593,72 @@ test('Disconnect clears local access and posts the token only to the revocation 
         assert.equal(stored.googleCalendarSession, undefined);
     }
     assert.equal(removed, 2);
+});
+
+
+test('Remember only the verified account, silently renew it, and reject mismatched or disconnected renewals', async t => {
+    function area(values = {}) {
+        return {
+            get: async key => ({ [key]: values[key] }),
+            set: async data => Object.assign(values, data),
+            remove: async key => { delete values[key]; }
+        };
+    }
+    const local = { [CALENDAR_CLIENT_KEY]: clientId };
+    const storage = { session: area(), local: area(local) };
+    let granted = false, subject = 'chosen-fixture';
+    const requests = [];
+    const permission = t.mock.fn(async () => (granted = true));
+    globalThis.chrome = { runtime: { id: new URL(callback).hostname.split('.')[0] }, storage,
+        permissions: { request: permission, contains: async () => granted, remove: async () => (granted = false) },
+        identity: { getRedirectURL: () => callback, launchWebAuthFlow: async ({ url, interactive }) => {
+            const params = new URL(url).searchParams;
+            requests.push([interactive, params.get('prompt'), params.get('login_hint')]);
+            return `${callback}#${fragment({ state: params.get('state') })}`;
+        } }
+    };
+    const locks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+        request: async (_key, ...args) => args.at(-1)({})
+    } });
+    t.after(() => {
+        if (locks) Object.defineProperty(navigator, 'locks', locks);
+        else delete navigator.locks;
+        delete globalThis.chrome;
+    });
+    let duringIdentityCheck;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(url, CALENDAR_ACCOUNT_ENDPOINT);
+        assert.equal(options.headers.Authorization, `Bearer ${token}`);
+        assert.equal(options.redirect, 'error');
+        assert.equal(options.credentials, 'omit');
+        await duringIdentityCheck?.();
+        return Response.json({ sub: subject });
+    });
+    const id = await connectCalendar(clientId);
+    assert.deepEqual(local, { [CALENDAR_CLIENT_KEY]: clientId, [CALENDAR_ACCOUNT_KEY]: { clientId, id, subject } });
+    storage.session = area(); // Chrome resets this on reload/restart, but retains the optional permission.
+    assert.equal((await getCalendarSession(clientId)).accountId, id);
+    const renew = () => restoreCalendar(clientId, id, new AbortController().signal);
+    await renew();
+    assert.equal((await getCalendarSession(clientId)).token, token);
+    assert.deepEqual(requests, [[true, 'select_account', null], [false, 'none', subject]]);
+    await renew(); // A second sidebar can reuse the already renewed session.
+    assert.equal(requests.length, 2);
+    await storage.session.set({ [CALENDAR_SESSION_KEY]: { ...(await getCalendarSession(clientId)), expiresAt: 0 } });
+    await renew();
+    assert.ok((await getCalendarSession(clientId)).expiresAt > Date.now());
+    storage.session = area();
+    subject = 'other-fixture';
+    await assert.rejects(renew(), /account did not match/);
+    assert.equal((await getCalendarSession(clientId)).token, undefined);
+    subject = 'chosen-fixture';
+    duringIdentityCheck = () => disconnectCalendar();
+    await renew();
+    assert.equal(await getCalendarSession(clientId), null);
+    assert.equal(local[CALENDAR_ACCOUNT_KEY], undefined);
+    const count = requests.length;
+    await renew();
+    assert.equal(requests.length, count);
+    assert.equal(permission.mock.callCount(), 1);
 });

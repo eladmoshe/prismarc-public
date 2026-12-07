@@ -2,13 +2,13 @@ import {
     BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
     CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences
 } from './calendar-config.js';
-import { connectCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
+import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
 import { getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
 const LEAVE_DELAY = 200;
-const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab.';
+const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab. PrismArc remembers your choice on this device until you disconnect.';
 
 async function readCalendarScope() {
     const clientId = await getCalendarClient();
@@ -182,10 +182,12 @@ export class CalendarPreview {
             // The sign-in action already loads the exact session it just established.
             const ownSignIn = session?.newValue?.token && session.newValue.id === this.justConnectedId;
             if (ownSignIn) this.justConnectedId = null;
+            const ownRestore = session?.newValue?.token && session.newValue.accountId && session.newValue.accountId === this.restoringAccount;
+            if (ownRestore) this.restoringAccount = null;
             const privacyChanged = titles && (titles.oldValue === true) !== (titles.newValue === true);
             const declinedChanged = declined && (declined.oldValue === false) !== (declined.newValue === false);
             if (privacyChanged || declinedChanged || (area === 'local' && changes[CALENDAR_CLIENT_KEY]) ||
-                (session && !ownSignIn)) {
+                (session && !ownSignIn && !ownRestore)) {
                 this.invalidate(privacyChanged ? 'privacy-changed' : declinedChanged ? 'declined-changed' : 'access-changed');
             }
             if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY] && this.showEventColors) this.updateDefaultColor();
@@ -506,6 +508,7 @@ export class CalendarPreview {
             connecting: ['', 'Waiting for Google sign-in…'],
             'sign-in-error': ['Sign-in did not complete', 'Try again to connect your calendar.'],
             loading: ['', 'Loading today’s events…'],
+            renewable: ['Refresh your calendar', 'Refresh to renew access to your saved calendar.'],
             expired: ['Reconnect your calendar', 'Calendar access expired. Sign in again to see your events.'],
             empty: ['No events today', ''],
             partial: ['Some events may be unavailable', 'Refresh to try loading your calendar again.'],
@@ -527,7 +530,7 @@ export class CalendarPreview {
         this.statusTitle.hidden = !title;
         this.status.textContent = [message || description, canSignIn && CONSENT_NOTICE].filter(Boolean).join(' ');
         this.canChangeSetup = !BUNDLED_CALENDAR_CLIENT_ID && ['disconnected', 'sign-in-error'].includes(state);
-        const canRefresh = hasResults || ['loading', 'stale', 'error', 'privacy-changed', 'declined-changed', 'access-changed'].includes(state);
+        const canRefresh = hasResults || ['loading', 'renewable', 'stale', 'error', 'privacy-changed', 'declined-changed', 'access-changed'].includes(state);
         this.settings.hidden = !canRefresh && !canSignIn && state !== 'setup';
         this.schedule.hidden = !showTimeline;
         this.allDayRow.hidden = !showTimeline || !this.allDay.childElementCount;
@@ -543,22 +546,23 @@ export class CalendarPreview {
         this.renderDay(today);
     }
 
-    showExpiredSession(id) {
+    showExpiredSession(id, canRenew = this.canRenew) {
         this.expiresAt = null;
         this.cancelLoad();
         this.clearCache();
         this.renderEvents();
-        this.setLoadState('expired');
-        expireCalendarSession(id).catch(() => {});
+        this.setLoadState(canRenew ? 'renewable' : 'expired');
+        expireCalendarSession(id, !canRenew).catch(() => {});
     }
 
     canUseScope(day, { clientId, session }) {
         this.clientId = clientId;
+        this.canRenew = Boolean(session?.accountId);
         if (!session?.token) {
             this.expiresAt = null;
             this.clearCache();
             this.renderEvents();
-            this.setLoadState(!clientId ? 'setup' : session ? 'expired' : 'disconnected');
+            this.setLoadState(!clientId ? 'setup' : this.canRenew && !session.needsReconnect ? 'renewable' : session ? 'expired' : 'disconnected');
             return false;
         }
         const now = Date.now();
@@ -575,7 +579,7 @@ export class CalendarPreview {
         return false;
     }
 
-    async load({ allowFetch = true, changedState = 'access-changed' } = {}) {
+    async load({ allowFetch = true, changedState = 'access-changed', rejectedId } = {}) {
         if (!this.anchor || this.connecting) return;
         this.cancelLoad();
         const today = getLocalCalendarDay(new Date(Date.now()));
@@ -584,7 +588,34 @@ export class CalendarPreview {
         const abort = this.loadAbort = new AbortController();
         const isCurrent = () => this.loadAbort === abort;
         try {
-            const scope = await readCalendarScope();
+            let scope = await readCalendarScope();
+            if (!isCurrent()) return;
+            const restore = allowFetch && scope.session?.accountId &&
+                (!scope.session.token || scope.session.expiresAt <= Date.now() || scope.session.id === rejectedId);
+            if (restore) {
+                this.clearCache();
+                this.renderEvents();
+                this.setLoadState('checking');
+                const accountId = scope.session.accountId;
+                this.restoringAccount = accountId;
+                try {
+                    await restoreCalendar(scope.clientId, accountId, abort.signal, rejectedId);
+                } catch {
+                    if (isCurrent()) {
+                        if (rejectedId) expireCalendarSession(rejectedId, true).catch(() => {});
+                        this.clientId = scope.clientId;
+                        this.expiresAt = null;
+                        this.setLoadState('expired', 'Google could not restore this account. Reopen the preview to retry, or reconnect.');
+                    }
+                    return;
+                }
+                if (!isCurrent()) return;
+                scope = await readCalendarScope();
+                if (isCurrent() && accountId !== scope.session?.accountId) {
+                    if (this.canUseScope(day, scope)) this.setLoadState('access-changed');
+                    return;
+                }
+            }
             if (!isCurrent() || !this.canUseScope(day, scope)) return;
             if (!allowFetch) {
                 this.setLoadState(changedState);
@@ -622,7 +653,10 @@ export class CalendarPreview {
                 return;
             }
             if (failed) {
-                if (error?.code === 'expired') this.showExpiredSession(scope.session.id);
+                if (error?.code === 'expired') {
+                    if (scope.session.accountId && !restore && !rejectedId) return this.load({ rejectedId: scope.session.id });
+                    this.showExpiredSession(scope.session.id, false);
+                }
                 else if (error?.code === 'forbidden') this.showLoadError('Google denied access. Check your account and try again.');
                 else if (cached) this.showResults(cached, 'Could not refresh. Showing the last loaded schedule.');
                 else this.showLoadError();

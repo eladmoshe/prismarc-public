@@ -83,7 +83,7 @@ async function verifyBuild() {
       assert(!/(^|\/)calendar-/.test(entry), `Calendar file in store build: ${entry}`);
       if (/\.(?:css|html|js|json)$/.test(entry)) {
         const contents = await readFile(file, 'utf8');
-        assert(!/googleapis\.com\/(?:calendar|revoke)|accounts\.google\.com\/o\/oauth2|chromiumapp\.org|launchWebAuthFlow|apps\.googleusercontent\.com|calendar-settings\.html|calendar-preview|calendarPreview|data-calendar-favorite/i.test(contents),
+        assert(!/googleapis\.com\/(?:calendar|revoke|v1\/userinfo)|accounts\.google\.com\/o\/oauth2|chromiumapp\.org|launchWebAuthFlow|apps\.googleusercontent\.com|calendar-settings\.html|calendar-preview|calendarPreview|data-calendar-favorite/i.test(contents),
           `Calendar capability in store build: ${entry}`);
       }
     }

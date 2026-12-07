@@ -1,7 +1,7 @@
 import { watchAppearance } from './space-client.js';
 import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendarSession, saveCalendarClient } from './calendar-auth.js';
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
-    CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId } from './calendar-config.js';
+    CALENDAR_ACCOUNT_KEY, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId } from './calendar-config.js';
 
 watchAppearance();
 
@@ -20,7 +20,7 @@ const states = {
     },
     cloud: {
         title: 'Set up Google Cloud',
-        description: 'Enable the Calendar API and add the Calendar Events Owned read-only scope. In Clients, create a Web application and add the copied address under Authorized redirect URIs. Then return here.',
+        description: 'Enable the Calendar API and add the OpenID and Calendar Events Owned read-only scopes. In Clients, create a Web application and add the copied address under Authorized redirect URIs. Then return here.',
         action: 'Open Google Cloud'
     },
     paste: {
@@ -172,7 +172,7 @@ async function load(focus = false) {
         const client = await getCalendarClient();
         const session = client ? await getCalendarSession(client) : null;
         if (request !== updating) return;
-        if (session) show(session.token && session.expiresAt > Date.now() ? 'connected' : 'expired', focus);
+        if (session) show(session.accountId || (session.token && session.expiresAt > Date.now()) ? 'connected' : 'expired', focus);
         else show(client ? 'ready' : 'copy', focus);
     } catch {
         if (request === updating) show('error', focus);
@@ -262,7 +262,7 @@ form.addEventListener('submit', async event => {
 chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY]) loadDefaultColorPreference();
     if (!busy && ['ready', 'connected', 'expired'].includes(state) &&
-        ((area === 'local' && changes[CALENDAR_CLIENT_KEY]) || (area === 'session' && changes[CALENDAR_SESSION_KEY]))) {
+        ((area === 'local' && (changes[CALENDAR_CLIENT_KEY] || changes[CALENDAR_ACCOUNT_KEY])) || (area === 'session' && changes[CALENDAR_SESSION_KEY]))) {
         load();
     }
 });

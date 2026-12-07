@@ -84,11 +84,10 @@ export class CalendarAccessError extends Error {
     }
 }
 
-async function readCalendarPage(response) {
+export async function readCalendarJson(response, limit) {
     if (!response.headers.get('content-type')?.toLowerCase().startsWith('application/json') || !response.body) {
         throw new CalendarAccessError('unavailable');
     }
-    const limit = 1024 * 1024;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let bytes = 0;
@@ -105,7 +104,11 @@ async function readCalendarPage(response) {
     } finally {
         reader.releaseLock();
     }
-    const page = JSON.parse(json + decoder.decode());
+    return JSON.parse(json + decoder.decode());
+}
+
+async function readCalendarPage(response) {
+    const page = await readCalendarJson(response, 1024 * 1024);
     if (!page || typeof page !== 'object' || !Array.isArray(page.items ?? []) ||
         (page.nextPageToken != null && (typeof page.nextPageToken !== 'string' || page.nextPageToken.length > 4096))) {
         throw new CalendarAccessError('unavailable');
