@@ -359,8 +359,7 @@
     color: var(--calendar-text);
     box-shadow: inset 0 0 0 1px var(--calendar-tooltip-bevel);
     filter: drop-shadow(0 7px 7px var(--calendar-tooltip-shadow));
-    cursor: text;
-    user-select: text;
+    pointer-events: none;
 }
 
 .calendar-preview-tooltip::before {

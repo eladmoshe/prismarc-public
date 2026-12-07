@@ -17,8 +17,6 @@ const CARD_MOTION_MS = 150;
 const CARD_EXIT_DEADLINE_MS = CARD_MOTION_MS + 40;
 const CARD_MOTION_EASING = 'cubic-bezier(0.22, 0.78, 0.26, 1)';
 const TOOLTIP_HOVER_DELAY = 180;
-const TOOLTIP_HANDOFF_DELAY = 65;
-const TOOLTIP_LEAVE_DELAY = 150;
 const TOOLTIP_GAP = 15;
 const TOOLTIP_POINT_INSET = 24;
 const TOOLTIP_MARGIN = 8;
@@ -169,11 +167,6 @@ export class CalendarPreview {
         this.refresh.addEventListener('click', () => {
             if (!this.refresh.hasAttribute('data-fetching')) this.load();
         });
-        this.tooltip.addEventListener('pointerenter', () => {
-            this.hoveredEvent = this.tooltipTarget;
-            clearTimeout(this.tooltipTimer);
-        });
-        this.tooltip.addEventListener('pointerleave', () => this.leaveEventTooltip());
         this.card.addEventListener('scroll', event => {
             if (!this.tooltip.contains(event.target)) this.queueEventTooltipPosition();
         }, true);
@@ -582,13 +575,17 @@ export class CalendarPreview {
             this.hoveredEvent = item;
             clearTimeout(this.tooltipTimer);
             if (this.tooltipTarget === item) return;
-            const delay = this.tooltip.hidden ? TOOLTIP_HOVER_DELAY : TOOLTIP_HANDOFF_DELAY;
             this.tooltipTimer = setTimeout(() => {
                 if (item.matches(':hover')) this.showEventTooltip(item);
-            }, delay);
+            }, TOOLTIP_HOVER_DELAY);
         });
-        item.addEventListener('pointerleave', () => {
-            if (this.hoveredEvent === item) this.leaveEventTooltip();
+        item.addEventListener('pointerleave', event => {
+            if (event.pointerType === 'touch') return;
+            if (this.hoveredEvent === item) {
+                this.hoveredEvent = null;
+                clearTimeout(this.tooltipTimer);
+            }
+            if (this.tooltipTarget === item) this.showEventTooltip(null);
         });
         if (zoomUrl) {
             item.addEventListener('pointerleave', () => {
@@ -614,7 +611,7 @@ export class CalendarPreview {
             body.scrollTop += event.key.endsWith('Down') ? step : -step;
         });
         item.addEventListener('blur', () => {
-            if (this.tooltipTarget === item && this.hoveredEvent !== item) this.showEventTooltip(this.hoveredEvent);
+            if (this.tooltipTarget === item && this.hoveredEvent !== item) this.showEventTooltip(null);
         });
     }
 
@@ -652,18 +649,6 @@ export class CalendarPreview {
         const button = this.zoomButton;
         this.zoomButton = null;
         button?.remove();
-    }
-
-    leaveEventTooltip() {
-        clearTimeout(this.tooltipTimer);
-        if (!this.tooltipTarget) {
-            this.hoveredEvent = null;
-            return;
-        }
-        this.tooltipTimer = setTimeout(() => {
-            this.hoveredEvent = null;
-            this.showEventTooltip(document.activeElement);
-        }, TOOLTIP_LEAVE_DELAY);
     }
 
     clearEventTooltip() {
