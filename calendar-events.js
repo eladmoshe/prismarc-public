@@ -2,6 +2,21 @@ import { CALENDAR_EVENTS_ENDPOINT } from './calendar-config.js';
 
 export const HOUR = 60 * 60 * 1000;
 
+// Google Calendar's Modern palette for the built-in event color IDs.
+const EVENT_COLORS = new Map([
+    ['1', '#7986cb'], // Lavender
+    ['2', '#33b679'], // Sage
+    ['3', '#8e24aa'], // Grape
+    ['4', '#e67c73'], // Flamingo
+    ['5', '#f6bf26'], // Banana
+    ['6', '#f4511e'], // Tangerine
+    ['7', '#039be5'], // Peacock
+    ['8', '#616161'], // Graphite
+    ['9', '#3f51b5'], // Blueberry
+    ['10', '#0b8043'], // Basil
+    ['11', '#d50000'] // Tomato
+]);
+
 export function getLocalCalendarDay(now = new Date()) {
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
@@ -12,18 +27,20 @@ export function getLocalCalendarDay(now = new Date()) {
 
 function toPreviewEvent(event, day, hideTitles) {
     if (!event || event.status === 'cancelled') return null;
-    let title = 'Busy';
+    const preview = { title: 'Busy' };
     if (!hideTitles) {
-        title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
+        preview.title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
+        const color = EVENT_COLORS.get(event.colorId);
+        if (color) preview.color = color;
     }
     if (event.start?.date && event.end?.date) {
-        return event.start.date <= day.date && event.end.date > day.date ? { title, allDay: true } : null;
+        return event.start.date <= day.date && event.end.date > day.date ? { ...preview, allDay: true } : null;
     }
     const start = Date.parse(event.start?.dateTime);
     const end = Date.parse(event.end?.dateTime);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end < start ||
         end < +day.start || (end === +day.start && end !== start) || start >= +day.end) return null;
-    return { title, start, end };
+    return { ...preview, start, end };
 }
 
 export function placeCalendarEvents(events, day) {
@@ -97,7 +114,7 @@ export async function listCalendarEvents(token, day, signal, { hideTitles = fals
         timeMax: day.end.toISOString(),
         singleEvents: 'true',
         orderBy: 'startTime',
-        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,'}start(date,dateTime),end(date,dateTime),status)`,
+        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,'}start(date,dateTime),end(date,dateTime),status)`,
         maxResults: '250'
     });
 

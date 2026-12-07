@@ -1,6 +1,7 @@
 import { watchAppearance } from './space-client.js';
 import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendarSession, saveCalendarClient } from './calendar-auth.js';
-import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_HIDE_TITLES_KEY, CALENDAR_SESSION_KEY, getCalendarHideTitles, isCalendarClientId } from './calendar-config.js';
+import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
+    CALENDAR_SESSION_KEY, getCalendarDefaultColor, getCalendarHideTitles, isCalendarClientId } from './calendar-config.js';
 
 watchAppearance();
 
@@ -61,6 +62,10 @@ const action = byId('calendarSettingsAction');
 const back = byId('calendarSettingsBack');
 const change = byId('calendarSettingsChange');
 const status = byId('calendarSettingsStatus');
+const defaultColor = byId('calendarDefaultColor');
+const toggleDefaultColor = byId('calendarDefaultColorAction');
+const colorMode = byId('calendarDefaultColorMode');
+const colorStatus = byId('calendarDefaultColorStatus');
 const hideTitles = byId('calendarHideTitles');
 const privacyStatus = byId('calendarSettingsPrivacyStatus');
 
@@ -68,6 +73,47 @@ let state;
 let busy = false;
 let updating = 0;
 let privacyRevision = 0;
+let colorRevision = 0;
+let savingColor = false;
+let usesThemeColor = true;
+
+async function loadDefaultColorPreference() {
+    if (savingColor) return;
+    const revision = ++colorRevision;
+    try {
+        const color = await getCalendarDefaultColor();
+        if (revision !== colorRevision) return;
+        usesThemeColor = color === null;
+        defaultColor.value = color ?? defaultColor.defaultValue;
+        defaultColor.disabled = toggleDefaultColor.disabled = false;
+        toggleDefaultColor.textContent = usesThemeColor ? 'Use this color' : 'Use theme color';
+        colorMode.textContent = usesThemeColor ? 'Using the theme color.' : '';
+    } catch {
+        if (revision !== colorRevision) return;
+        defaultColor.disabled = toggleDefaultColor.disabled = true;
+        colorStatus.textContent = 'Could not read the event color setting. Reload Calendar settings to try again.';
+    }
+}
+
+async function saveDefaultColor(color) {
+    if (savingColor) return;
+    savingColor = true;
+    colorRevision++;
+    colorStatus.textContent = '';
+    defaultColor.disabled = toggleDefaultColor.disabled = true;
+    try {
+        if (color === null) await chrome.storage.local.remove(CALENDAR_DEFAULT_COLOR_KEY);
+        else await chrome.storage.local.set({ [CALENDAR_DEFAULT_COLOR_KEY]: color });
+    } catch {
+        colorStatus.textContent = 'Could not save the event color setting. Try again.';
+    } finally {
+        savingColor = false;
+        await loadDefaultColorPreference();
+    }
+}
+
+defaultColor.addEventListener('change', () => saveDefaultColor(defaultColor.value));
+toggleDefaultColor.addEventListener('click', () => saveDefaultColor(usesThemeColor ? defaultColor.value : null));
 
 async function loadTitlePreference() {
     const revision = ++privacyRevision;
@@ -207,11 +253,13 @@ form.addEventListener('submit', async event => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes[CALENDAR_HIDE_TITLES_KEY]) loadTitlePreference();
+    if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY]) loadDefaultColorPreference();
     if (!busy && ['ready', 'connected', 'expired'].includes(state) &&
         ((area === 'local' && changes[CALENDAR_CLIENT_KEY]) || (area === 'session' && changes[CALENDAR_SESSION_KEY]))) {
         load();
     }
 });
 
+loadDefaultColorPreference();
 loadTitlePreference();
 load();

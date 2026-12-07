@@ -1,4 +1,7 @@
-import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_HIDE_TITLES_KEY, CALENDAR_SESSION_KEY, getCalendarHideTitles } from './calendar-config.js';
+import {
+    BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
+    CALENDAR_SESSION_KEY, getCalendarDefaultColor, getCalendarHideTitles
+} from './calendar-config.js';
 import { connectCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
 import { getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
@@ -7,6 +10,26 @@ const HOVER_DELAY = 380;
 const LEAVE_DELAY = 200;
 const CACHE_DURATION = 60_000;
 const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab.';
+
+function applyEventColor(element, color) {
+    if (!color) {
+        element.style.removeProperty('--calendar-event-fill');
+        element.style.removeProperty('--calendar-event-ink');
+        return;
+    }
+
+    const toLinear = part => {
+        const channel = parseInt(part, 16) / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    };
+    const luminance = 0.2126 * toLinear(color.slice(1, 3)) +
+        0.7152 * toLinear(color.slice(3, 5)) + 0.0722 * toLinear(color.slice(5, 7));
+    // Choose the higher WCAG contrast ratio, which keeps text above 4.5:1 on any palette fill.
+    const blackContrast = (luminance + 0.05) / 0.05;
+    const whiteContrast = 1.05 / (luminance + 0.05);
+    element.style.setProperty('--calendar-event-fill', color);
+    element.style.setProperty('--calendar-event-ink', blackContrast >= whiteContrast ? '#000' : '#fff');
+}
 
 export class CalendarPreview {
     constructor(favorites, openTab) {
@@ -21,21 +44,36 @@ export class CalendarPreview {
         this.card.hidden = true;
         this.card.innerHTML = `
             <header class="calendar-preview-header">
-                <div><h2>Google Calendar</h2><time class="calendar-preview-date" hidden></time></div>
-                <button type="button" class="calendar-preview-settings" title="Calendar settings" aria-label="Calendar settings" hidden>
-                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
-                        stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M10.1 3h3.8l.5 2.2 1.6.9 2.2-.7 1.9 3.3-1.7 1.6v1.9l1.7 1.5-1.9 3.3-2.2-.6-1.6.9-.5 2.2h-3.8l-.5-2.2-1.6-.9-2.2.6-1.9-3.3 1.7-1.5v-1.9L3.9 8.7l1.9-3.3 2.2.7 1.6-.9z" transform="translate(0 1)"/>
-                        <circle cx="12" cy="12.3" r="2.8"/>
-                    </svg>
-                </button>
+                <div>
+                    <h2>Google Calendar</h2>
+                    <time class="calendar-preview-date" hidden></time>
+                    <p class="calendar-preview-source" hidden>Primary Google Calendar</p>
+                </div>
+                <div class="calendar-preview-actions">
+                    <button type="button" class="calendar-preview-refresh" title="Refresh" aria-label="Refresh" hidden>
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M20.7 4v5.5h-5.5M3.3 20v-5.5h5.5M5 9.2a7.5 7.5 0 0 1 12.4-2.8l3.3 3.1M3.3 14.5l3.3 3.1A7.5 7.5 0 0 0 19 14.8"/>
+                        </svg>
+                    </button>
+                    <button type="button" class="calendar-preview-settings" title="Calendar settings" aria-label="Calendar settings" hidden>
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M10.1 3h3.8l.5 2.2 1.6.9 2.2-.7 1.9 3.3-1.7 1.6v1.9l1.7 1.5-1.9 3.3-2.2-.6-1.6.9-.5 2.2h-3.8l-.5-2.2-1.6-.9-2.2.6-1.9-3.3 1.7-1.5v-1.9L3.9 8.7l1.9-3.3 2.2.7 1.6-.9z" transform="translate(0 1)"/>
+                            <circle cx="12" cy="12.3" r="2.8"/>
+                        </svg>
+                    </button>
+                </div>
             </header>
             <div class="calendar-preview-status" role="status">
                 <h3 hidden></h3>
                 <p id="calendarPreviewDescription"></p>
                 <p class="calendar-preview-settings-error" hidden></p>
             </div>
-            <ul class="calendar-preview-all-day" aria-label="All-day events" hidden></ul>
+            <div class="calendar-preview-all-day-row" hidden>
+                <span class="calendar-preview-all-day-label" aria-hidden="true">All day</span>
+                <ul class="calendar-preview-all-day" aria-label="All-day events"></ul>
+            </div>
             <div class="calendar-preview-schedule" tabindex="0" role="region" aria-label="Today's schedule, local time" hidden>
                 <div class="calendar-preview-hours">
                     <div class="calendar-preview-events" role="list" aria-label="Timed events"></div>
@@ -43,19 +81,20 @@ export class CalendarPreview {
             </div>
             <footer class="calendar-preview-footer" hidden>
                 <button type="button" class="calendar-preview-sign-in" aria-describedby="calendarPreviewDescription" hidden>Sign in with Google</button>
-                <button type="button" class="calendar-preview-refresh" hidden>Refresh</button>
             </footer>`;
         favorites.after(this.card);
 
         const find = selector => this.card.querySelector(selector);
         this.headerTitle = find('h2');
         this.date = find('.calendar-preview-date');
+        this.source = find('.calendar-preview-source');
         this.statusTitle = find('.calendar-preview-status h3');
         this.status = find('#calendarPreviewDescription');
         this.settingsError = find('.calendar-preview-settings-error');
         this.schedule = find('.calendar-preview-schedule');
         this.hours = find('.calendar-preview-hours');
         this.events = find('.calendar-preview-events');
+        this.allDayRow = find('.calendar-preview-all-day-row');
         this.allDay = find('.calendar-preview-all-day');
         this.footer = find('.calendar-preview-footer');
         this.signIn = find('.calendar-preview-sign-in');
@@ -122,6 +161,8 @@ export class CalendarPreview {
                     // A preference change clears the old projection but is not a request for more events.
                     this.load({ allowFetch: !privacyChanged });
                 }
+            } else if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY] && this.showEventColors) {
+                this.updateDefaultColor();
             }
         });
         chrome.permissions.onRemoved.addListener(({ permissions }) => {
@@ -218,6 +259,8 @@ export class CalendarPreview {
         this.expiresAt = null;
         this.card.hidden = true;
         this.settingsError.hidden = true;
+        this.showEventColors = false;
+        this.updateDefaultColor();
         this.events.replaceChildren();
         this.allDay.replaceChildren();
     }
@@ -253,7 +296,7 @@ export class CalendarPreview {
     renderDay(day = getLocalCalendarDay()) {
         this.day = day;
         this.date.dateTime = this.day.date;
-        this.date.textContent = this.day.start.toLocaleDateString(undefined, { weekday: 'short', month: 'long', day: 'numeric' });
+        this.date.textContent = this.day.start.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
         const rows = [];
         for (let time = +this.day.start; time < +this.day.end; time += HOUR) {
             const hour = document.createElement('time');
@@ -274,11 +317,23 @@ export class CalendarPreview {
         this.nowMarker.style.top = `calc(var(--calendar-hour) * ${(now - this.day.start) / HOUR})`;
     }
 
-    renderEvents(events = []) {
+    async updateDefaultColor() {
+        // The local preference can change while the preview is open. Ignore reads from earlier renders.
+        const request = this.defaultColorRequest = {};
+        const color = this.showEventColors ? await getCalendarDefaultColor().catch(() => null) : null;
+        if (request === this.defaultColorRequest) applyEventColor(this.card, color);
+    }
+
+    renderEvents(events = [], hideTitles = true) {
+        this.showEventColors = events.length > 0 && !hideTitles;
+        this.updateDefaultColor();
+
         const allDay = [];
         for (const event of events.filter(item => item.allDay)) {
             const item = document.createElement('li');
             item.textContent = event.title;
+            item.title = event.title;
+            if (this.showEventColors && event.color) applyEventColor(item, event.color);
             allDay.push(item);
         }
         this.allDay.replaceChildren(...allDay);
@@ -288,13 +343,20 @@ export class CalendarPreview {
             const block = document.createElement('div');
             block.className = 'calendar-preview-event';
             block.setAttribute('role', 'listitem');
-            block.textContent = event.title;
-            block.title = `${event.title} · ${time.format(event.start)}–${time.format(event.end)}`;
-            block.style.top = `calc(var(--calendar-hour) * ${event.top})`;
-            block.style.height = `calc(var(--calendar-hour) * ${event.height})`;
+            const title = document.createElement('span');
+            title.className = 'calendar-preview-event-title';
+            title.textContent = event.title;
+            const range = document.createElement('span');
+            range.className = 'calendar-preview-event-time';
+            range.textContent = time.formatRange(event.start, event.end);
+            block.append(title, range);
+            block.title = `${event.title} · ${range.textContent}`;
+            block.style.top = `calc(var(--calendar-hour) * ${event.top} + 1px)`;
+            block.style.height = `max(0px, calc(var(--calendar-hour) * ${event.height} - 2px))`;
             block.style.left = `${100 * event.column / event.columns}%`;
-            block.style.width = `calc(${100 / event.columns}% - 4px)`;
+            block.style.width = `max(0px, calc(${100 / event.columns}% - 3px))`;
             block.setAttribute('aria-label', block.title);
+            if (this.showEventColors && event.color) applyEventColor(block, event.color);
             return block;
         });
         this.events.replaceChildren(...timed, this.nowMarker);
@@ -323,17 +385,18 @@ export class CalendarPreview {
         this.card.classList.toggle('calendar-preview-timeline', showTimeline);
         this.headerTitle.textContent = hasResults ? 'Today' : 'Google Calendar';
         this.date.hidden = !hasResults;
+        this.source.hidden = !hasResults;
         this.statusTitle.textContent = title || '';
         this.statusTitle.hidden = !title;
         this.status.textContent = [message || description, canSignIn && CONSENT_NOTICE].filter(Boolean).join(' ');
         this.canChangeSetup = !BUNDLED_CALENDAR_CLIENT_ID && ['disconnected', 'sign-in-error'].includes(state);
         this.settings.hidden = !hasResults && !canSignIn && !['setup', 'error', 'stale', 'privacy-changed'].includes(state);
         this.schedule.hidden = !showTimeline;
-        this.allDay.hidden = !showTimeline || !this.allDay.childElementCount;
+        this.allDayRow.hidden = !showTimeline || !this.allDay.childElementCount;
         this.signIn.hidden = !canSignIn;
         this.signIn.textContent = state === 'expired' ? 'Reconnect' : 'Sign in with Google';
         this.refresh.hidden = !hasResults && !['stale', 'error', 'privacy-changed'].includes(state);
-        this.footer.hidden = this.signIn.hidden && this.refresh.hidden;
+        this.footer.hidden = !canSignIn;
         if (active !== this.card && this.card.contains(active) && active.closest('[hidden]')) this.card.focus();
     }
 
@@ -430,14 +493,14 @@ export class CalendarPreview {
         }
     }
 
-    showResults({ events, partial }) {
-        this.renderEvents(events);
+    showResults({ events, partial, hideTitles }) {
+        this.renderEvents(events, hideTitles);
         if (!events.length) {
             this.setLoadState(partial ? 'partial' : 'empty');
             return;
         }
 
-        this.setLoadState('connected', partial ? 'More events may be available.' : 'Primary Google Calendar');
+        this.setLoadState('connected', partial ? 'More events may be available.' : '');
         if (!this.schedulePositioned) {
             const hour = Math.floor((Date.now() - this.day.start) / HOUR);
             this.schedule.scrollTop = Math.max(0, (hour - 1) * this.hours.firstElementChild.offsetHeight);

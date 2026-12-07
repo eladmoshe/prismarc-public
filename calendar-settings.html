@@ -32,14 +32,28 @@
             </form>
             <p id="calendarSettingsStatus" role="status"></p>
         </section>
-        <section class="calendar-settings-privacy" aria-labelledby="calendarSettingsPrivacyHeading">
+        <section class="calendar-settings-preferences" aria-labelledby="calendarSettingsAppearanceHeading">
+            <h2 id="calendarSettingsAppearanceHeading" class="options-section-title">Preview appearance</h2>
+            <label for="calendarDefaultColor">Default calendar color</label>
+            <p id="calendarDefaultColorDescription" class="options-description">
+                Match your primary calendar’s color for events without their own color. This setting stays in this browser.
+            </p>
+            <div class="calendar-settings-actions">
+                <input id="calendarDefaultColor" type="color" value="#039be5"
+                    aria-describedby="calendarDefaultColorDescription calendarDefaultColorMode" disabled>
+                <button id="calendarDefaultColorAction" type="button" disabled>Use this color</button>
+            </div>
+            <p id="calendarDefaultColorMode" class="options-description" role="status"></p>
+            <p id="calendarDefaultColorStatus" role="status"></p>
+        </section>
+        <section class="calendar-settings-preferences calendar-settings-privacy" aria-labelledby="calendarSettingsPrivacyHeading">
             <h2 id="calendarSettingsPrivacyHeading" class="options-section-title">Preview privacy</h2>
             <label>
                 <input id="calendarHideTitles" type="checkbox" aria-describedby="calendarSettingsPrivacyDescription" disabled>
                 Hide event titles
             </label>
             <p id="calendarSettingsPrivacyDescription" class="options-description">
-                Show timed and all-day events as Busy without requesting their titles. This setting stays in this browser.
+                Show timed and all-day events as Busy in a neutral color without requesting their titles or colors. This setting stays in this browser.
             </p>
             <p id="calendarSettingsPrivacyStatus" role="status"></p>
         </section>

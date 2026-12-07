@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse } from '../../calendar-auth.js';
-import { CALENDAR_EVENTS_ENDPOINT, CALENDAR_READ_SCOPE, calendarFavoriteUrl, getCalendarHideTitles } from '../../calendar-config.js';
+import { CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_READ_SCOPE, calendarFavoriteUrl,
+    getCalendarDefaultColor, getCalendarHideTitles } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
 import { HOUR, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
@@ -91,21 +92,22 @@ test('Calendar events query requests only today and keeps events regardless of u
         if (requests.length === 1) return Response.json({
             nextPageToken: 'next synthetic page',
             items: [
-                { summary: 'Declined but still shown', attendees: [{ self: true, responseStatus: 'declined' }], start: { date: day.date }, end: { date: '2026-11-19' } },
-                { summary: 'All day', start: { date: '2026-11-17' }, end: { date: '2026-11-19' } },
+                { summary: 'Declined but still shown', colorId: '9', attendees: [{ self: true, responseStatus: 'declined' }],
+                    start: { date: day.date }, end: { date: '2026-11-19' } },
+                { summary: 'All day', colorId: '__proto__', color: '#aabbcc', start: { date: '2026-11-17' }, end: { date: '2026-11-19' } },
                 { summary: 'Tomorrow', start: { date: '2026-11-19' }, end: { date: '2026-11-20' } },
                 { status: 'cancelled', summary: 'Cancelled', start: { date: day.date }, end: { date: '2026-11-19' } }
             ]
         });
-        return Response.json({ items: [{ summary: 'Timed', description: 'private fixture unused',
+        return Response.json({ items: [{ summary: 'Timed', colorId: '4', description: 'private fixture unused',
             htmlLink: 'https://example.com/', start: { dateTime: day.start.toISOString() },
             end: { dateTime: new Date(+day.start + HOUR).toISOString() } }] });
     });
     const result = await listCalendarEvents(token, day, new AbortController().signal);
     assert.deepEqual(result, { events: [
-        { title: 'Declined but still shown', allDay: true },
+        { title: 'Declined but still shown', color: '#3f51b5', allDay: true },
         { title: 'All day', allDay: true },
-        { title: 'Timed', start: +day.start, end: +day.start + HOUR }
+        { title: 'Timed', color: '#e67c73', start: +day.start, end: +day.start + HOUR }
     ], partial: false });
     assert.equal(requests.length, 2);
     for (const { url, options } of requests) {
@@ -133,9 +135,10 @@ function assertCalendarFields(url, { hideTitles }) {
     assert.doesNotMatch(fields, /attendees|responseStatus/i);
     assert.equal(url.searchParams.has('maxAttendees'), false);
     assert.equal(/\bsummary\b/.test(fields), !hideTitles);
+    assert.equal(/\bcolorId\b/.test(fields), !hideTitles);
 }
 
-test('Hide titles omits summaries on every page and drops unsolicited timed and all-day titles', async t => {
+test('Hide titles omits summaries and color IDs on every page and drops unsolicited titles and colors', async t => {
     const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
     const pageTokens = [];
     t.mock.method(globalThis, 'fetch', async url => {
@@ -144,10 +147,10 @@ test('Hide titles omits summaries on every page and drops unsolicited timed and 
         pageTokens.push(query.searchParams.get('pageToken'));
         if (pageTokens.length === 1) return Response.json({
             nextPageToken: 'second fixture page',
-            items: [{ summary: 'Unexpected all-day summary', start: { date: day.date }, end: { date: '2026-11-19' } }]
+            items: [{ summary: 'Unexpected all-day summary', colorId: '9', start: { date: day.date }, end: { date: '2026-11-19' } }]
         });
         return Response.json({ items: [
-            { summary: 'Unexpected timed summary', start: { dateTime: day.start.toISOString() },
+            { summary: 'Unexpected timed summary', colorId: '4', start: { dateTime: day.start.toISOString() },
                 end: { dateTime: new Date(+day.start + HOUR).toISOString() } },
             { summary: 'Cancelled fixture', status: 'cancelled', start: { date: day.date }, end: { date: '2026-11-19' } }
         ] });
@@ -173,14 +176,31 @@ test('Calendar title mode reads only the explicit local boolean', async t => {
     assert.deepEqual(get.mock.calls.map(call => call.arguments), Array.from({ length: 4 }, () => ['googleCalendarHideTitles']));
 });
 
+test('Calendar default color reads and normalizes only six-digit hex from local settings', async t => {
+    let stored = {};
+    const get = t.mock.fn(async () => stored);
+    t.mock.method(globalThis, 'fetch', () => assert.fail('Reading a local setting must not contact Google'));
+    globalThis.chrome = { storage: { local: { get } } };
+    t.after(() => { delete globalThis.chrome; });
+
+    assert.equal(await getCalendarDefaultColor(), null);
+    for (const value of [null, 0xabcdef, '#abc', '#abcdef00', '#aabbcc\n', ' #aabbcc', 'var(--example)', '#aabbcc;']) {
+        stored = { [CALENDAR_DEFAULT_COLOR_KEY]: value };
+        assert.equal(await getCalendarDefaultColor(), null);
+    }
+    stored = { [CALENDAR_DEFAULT_COLOR_KEY]: '#ABCDEF' };
+    assert.equal(await getCalendarDefaultColor(), '#abcdef');
+    for (const call of get.mock.calls) assert.deepEqual(call.arguments, ['googleCalendarDefaultColor']);
+});
+
 test('A failed Calendar settings open preserves consent for visible sign-in', async t => {
     globalThis.document = { activeElement: null };
     globalThis.chrome = { runtime: { getURL: path => `chrome-extension://fixture/${path}` } };
     t.after(() => { delete globalThis.document; delete globalThis.chrome; });
     const preview = Object.assign(Object.create(CalendarPreview.prototype), {
         anchor: {}, card: { contains: () => false, classList: { toggle() {} } },
-        headerTitle: {}, date: {}, statusTitle: {}, status: {}, settings: {}, settingsError: { hidden: true }, schedule: {},
-        allDay: {}, signIn: {}, refresh: {}, footer: {},
+        headerTitle: {}, date: {}, source: {}, statusTitle: {}, status: {}, settings: {}, settingsError: { hidden: true },
+        schedule: {}, allDay: {}, allDayRow: {}, signIn: {}, refresh: {}, footer: {},
         openTab: t.mock.fn(async () => { throw new Error('Fixture tab open failed'); }),
         close: t.mock.fn()
     });

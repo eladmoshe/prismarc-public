@@ -3,6 +3,7 @@ export const CALENDAR_EVENTS_ENDPOINT = 'https://www.googleapis.com/calendar/v3/
 export const CALENDAR_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke';
 export const CALENDAR_READ_SCOPE = 'https://www.googleapis.com/auth/calendar.events.owned.readonly';
 export const CALENDAR_CLIENT_KEY = 'googleCalendarClientId';
+export const CALENDAR_DEFAULT_COLOR_KEY = 'googleCalendarDefaultColor';
 export const CALENDAR_HIDE_TITLES_KEY = 'googleCalendarHideTitles';
 export const CALENDAR_SESSION_KEY = 'googleCalendarSession';
 export const BUNDLED_CALENDAR_CLIENT_ID = typeof __PRISMARC_CALENDAR_CLIENT_ID__ === 'string'
@@ -12,6 +13,12 @@ export const BUNDLED_CALENDAR_CLIENT_ID = typeof __PRISMARC_CALENDAR_CLIENT_ID__
 export async function getCalendarHideTitles() {
     const settings = await chrome.storage.local.get(CALENDAR_HIDE_TITLES_KEY);
     return settings[CALENDAR_HIDE_TITLES_KEY] === true;
+}
+
+export async function getCalendarDefaultColor() {
+    const settings = await chrome.storage.local.get(CALENDAR_DEFAULT_COLOR_KEY);
+    const color = settings[CALENDAR_DEFAULT_COLOR_KEY];
+    return typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : null;
 }
 
 export function calendarFavoriteUrl(value) {

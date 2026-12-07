@@ -13,7 +13,7 @@
     gap: 8px;
     margin-top: 1rem;
 }
-.calendar-settings-actions button {
+.calendar-settings-actions :is(button, input[type="color"]) {
     padding: 8px 12px;
     min-height: 36px;
     border: 1px solid var(--options-border-color);
@@ -23,8 +23,12 @@
     font: inherit;
     cursor: pointer;
 }
-.calendar-settings-actions button:hover { border-color: var(--options-muted-color); }
-.calendar-settings-actions button:disabled { opacity: .65; cursor: wait; }
+.calendar-settings-actions input[type="color"] {
+    width: 48px;
+    padding: 3px;
+}
+.calendar-settings-actions :is(button, input[type="color"]):hover { border-color: var(--options-muted-color); }
+.calendar-settings-actions :is(button, input[type="color"]):disabled { opacity: .65; cursor: wait; }
 .calendar-settings-actions button[type="submit"] {
     background: var(--calendar-settings-action);
     border-color: var(--calendar-settings-action);
@@ -44,9 +48,10 @@
     top: 0;
 }
 #calendarSettingsStatus:not(:empty),
+#calendarDefaultColorStatus:not(:empty),
 #calendarSettingsPrivacyStatus:not(:empty) { margin-top: 10px; }
 
-.calendar-settings-privacy {
+.calendar-settings-preferences {
     border-top: 1px solid var(--options-border-color);
     margin-top: 1.5rem;
     padding-top: 1rem;
@@ -57,7 +62,7 @@
     gap: 0.5rem;
     width: fit-content;
 }
-.calendar-settings-privacy .options-description { margin-top: 0.5rem; }
+.calendar-settings-preferences .options-description { margin-top: 0.5rem; }
 
 :root[data-appearance="dark"] .calendar-settings-page {
     --options-bg-color: #171e22;
