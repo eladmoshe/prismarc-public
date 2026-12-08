@@ -4,7 +4,7 @@ import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalenda
 import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
     CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
-import { HOUR, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
+import { HOUR, getCurrentWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
 const callback = calendarRedirectUrl('abcdefghijklmnopabcdefghijklmnop');
 const state = 'local-fixture-state';
@@ -138,7 +138,7 @@ test('Calendar events query requests only today and keeps events regardless of u
         { title: 'Declined but still shown', color: '#3f51b5', allDay: true },
         { title: 'All day', allDay: true },
         { title: 'Timed', color: '#e67c73', location: 'Room <b>fixture</b> east', start: +day.start, end: +day.start + HOUR }
-    ], partial: false });
+    ], workingLocations: [], partial: false });
     assert.equal(requests.length, 2);
     for (const { url, options } of requests) {
         assert.equal(url.origin + url.pathname, CALENDAR_EVENTS_ENDPOINT);
@@ -180,7 +180,10 @@ test('Only direct Zoom meetings survive projection, with video preferred over lo
 
 function assertCalendarFields(url, { hideTitles, showDeclined = true }) {
     const fields = url.searchParams.get('fields');
-    assert.equal(fields, `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,conferenceData(entryPoints(entryPointType,uri)),'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`);
+    const base = 'eventType,start(date,dateTime),end(date,dateTime),status';
+    const details = 'summary,colorId,location,conferenceData(entryPoints(entryPointType,uri)),' +
+        'workingLocationProperties(type,officeLocation(label),customLocation(label)),recurringEventId,created';
+    assert.equal(fields, `nextPageToken,items(${base}${hideTitles ? '' : `,${details}`}${showDeclined ? '' : ',attendees(self,responseStatus)'})`);
     assert.equal(url.searchParams.get('maxAttendees'), showDeclined ? null : '1');
 }
 
@@ -212,7 +215,7 @@ for (const hideTitles of [false, true]) {
             : [{ title: 'Missing RSVP', allDay: true }, { title: 'Another attendee declined', location: '<img src=fixture>', ...timedPreview },
                 { title: 'Unverified decline', location: 'x'.repeat(300), ...timedPreview }];
         assert.deepEqual(await listCalendarEvents(token, day, new AbortController().signal, { hideTitles, showDeclined: false }),
-            { events, partial: false });
+            { events, workingLocations: [], partial: false });
         assert.equal(page, 2);
     });
 }
@@ -236,9 +239,98 @@ test('Hide titles omits and discards titles, colors and locations on every page'
     });
     assert.deepEqual(await listCalendarEvents(token, day, new AbortController().signal, { hideTitles: true }), {
         events: [{ title: 'Busy', allDay: true }, { title: 'Busy', start: +day.start, end: +day.start + HOUR }],
-        partial: false
+        workingLocations: [], partial: false
     });
     assert.deepEqual(pageTokens, [null, 'second fixture page']);
+});
+
+test('Calendar separates working locations from events and keeps only their display and priority fields', async t => {
+    const previousZone = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    t.after(() => {
+        if (previousZone === undefined) delete process.env.TZ;
+        else process.env.TZ = previousZone;
+    });
+    const day = getLocalCalendarDay(new Date(2026, 10, 1, 12));
+    const allDay = { eventType: 'workingLocation', start: { date: day.date }, end: { date: '2026-11-02' } };
+    const timed = {
+        eventType: 'workingLocation', start: { dateTime: '2026-11-01T01:30:00-04:00' }, end: { dateTime: '2026-11-01T01:30:00-05:00' }
+    };
+    const office = { ...allDay, summary: 'Ignored office summary', recurringEventId: 'fixture-series',
+        created: '2026-10-01T00:00:00Z', workingLocationProperties: {
+            type: 'officeLocation', officeLocation: { label: '  North  Office \n ', buildingId: 'fixture-building', deskId: 'fixture-desk' }
+        } };
+    const home = { ...allDay, summary: 'Ignored home summary', workingLocationProperties: { type: 'homeOffice' } };
+    const custom = { ...timed, location: 'Ignored ordinary event location', recurringEventId: 'fixture-timed-series',
+        workingLocationProperties: { type: 'customLocation', customLocation: { label: '<b>' + 'x'.repeat(400) } } };
+    const ordinary = { summary: 'Regular meeting', start: allDay.start, end: allDay.end, workingLocationProperties: home.workingLocationProperties };
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [office, home, custom, ordinary,
+        { ...home, status: 'cancelled' }, { ...home, end: { date: '2026-11-03' } },
+        { ...home, start: { date: '2026-11-02' } }, { ...home, workingLocationProperties: { type: 'unknown' } },
+        { ...timed, end: timed.start, workingLocationProperties: home.workingLocationProperties }
+    ] }));
+    const read = hideTitles => listCalendarEvents(token, day, new AbortController().signal, { hideTitles });
+    const result = await read(false);
+    assert.deepEqual(result.events, [{ title: 'Regular meeting', allDay: true }]);
+    const allDayRange = { start: +day.start, end: +day.end, allDay: true };
+    const customRange = { start: Date.parse(timed.start.dateTime), end: Date.parse(timed.end.dateTime), allDay: false };
+    const customLabel = '<b>' + 'x'.repeat(297);
+    assert.deepEqual(result.workingLocations, [
+        { type: 'officeLocation', label: 'North Office', ...allDayRange, recurring: true, created: Date.parse(office.created) },
+        { type: 'homeOffice', label: 'Home', ...allDayRange, recurring: false, created: null },
+        { type: 'customLocation', label: customLabel, ...customRange, recurring: true, created: null }
+    ]);
+    const current = now => getCurrentWorkingLocation(result.workingLocations, now);
+    assert.deepEqual(current(+day.start), { type: 'homeOffice', label: 'Home' });
+    assert.deepEqual(current(customRange.start), { type: 'customLocation', label: customLabel });
+    assert.deepEqual(current(customRange.end), { type: 'homeOffice', label: 'Home' });
+    assert.deepEqual(current(+day.end - 1), { type: 'homeOffice', label: 'Home' });
+    assert.equal(current(+day.end), null);
+    assert.deepEqual(await read(true), { events: [{ title: 'Busy', allDay: true }], workingLocations: [], partial: false });
+});
+
+test('Working location precedence uses one-off status, later start, shorter duration, and newer creation in order', () => {
+    const earlier = 9 * HOUR;
+    const later = 10 * HOUR;
+    const end = 15 * HOUR;
+    const start = { type: 'officeLocation', label: 'Fixture office', start: earlier, end, allDay: false, recurring: false, created: 2000 };
+    const finish = { ...start, type: 'customLocation', label: 'Fixture location' };
+    const cases = [
+        ['one-off', { ...start, recurring: true, start: later }, { ...finish, created: null }],
+        ['later start', { ...start, end: end - HOUR }, { ...finish, start: later, created: null }],
+        ['shorter duration', start, { ...finish, end: end - HOUR, created: null }],
+        ['newer creation', start, { ...finish, created: 3000 }],
+        ['known creation', { ...start, created: null }, finish],
+        ['type breaks complete priority ties', start, { ...finish, label: 'Later label' }],
+        ['label breaks ties within one type', { ...start, created: null }, { ...start, created: null, label: 'Annex' }]
+    ];
+    for (const [name, other, preferred] of cases) {
+        const expected = { type: preferred.type, label: preferred.label };
+        assert.deepEqual(getCurrentWorkingLocation([other, preferred], later), expected, name);
+        assert.deepEqual(getCurrentWorkingLocation([preferred, other], later), expected, name);
+    }
+    assert.equal(getCurrentWorkingLocation([start, finish], earlier - 1), null);
+    assert.equal(getCurrentWorkingLocation([start, finish], end), null);
+});
+
+test('Working locations do not consume the ordinary event budget, including with Hide event titles', async t => {
+    const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
+    const dates = { start: { date: day.date }, end: { date: '2026-11-19' } };
+    const workingLocation = { ...dates, eventType: 'workingLocation', workingLocationProperties: { type: 'officeLocation' } };
+    let page = 0;
+    t.mock.method(globalThis, 'fetch', async () => ++page <= 4
+        ? Response.json({ items: Array.from({ length: 250 }, () => workingLocation), nextPageToken: `fixture-page-${page}` })
+        : Response.json({ items: [workingLocation, { ...dates, summary: 'Regular meeting' }] }));
+    const read = hideTitles => listCalendarEvents(token, day, new AbortController().signal, { hideTitles });
+    const visible = await read(false);
+    assert.equal(page, 5);
+    assert.equal(visible.workingLocations.length, 1000);
+    assert.deepEqual(getCurrentWorkingLocation(visible.workingLocations, +day.start), { type: 'officeLocation', label: 'Office' });
+    assert.deepEqual(visible.events, [{ title: 'Regular meeting', allDay: true }]);
+    assert.equal(visible.partial, true);
+    page = 0;
+    assert.deepEqual(await read(true), { events: [{ title: 'Busy', allDay: true }], workingLocations: [], partial: false });
+    assert.equal(page, 5);
 });
 
 test('Calendar event preferences read local booleans and default to showing titles and declined events', async t => {
@@ -604,7 +696,7 @@ test('Calendar query bounds pagination and rejects malformed and oversized respo
         return Response.json({ items: [], unused: 'X'.repeat(1024 ** 2) });
     });
     const run = () => listCalendarEvents(token, day, new AbortController().signal);
-    assert.deepEqual(await run(), { events: [], partial: true });
+    assert.deepEqual(await run(), { events: [], workingLocations: [], partial: true });
     assert.equal(calls, 5);
     for (mode of ['bad', 'token', 'oversized']) {
         await assert.rejects(run, { code: 'unavailable' });

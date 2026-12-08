@@ -325,6 +325,44 @@
     .calendar-preview-event-time { display: block; }
 }
 
+.calendar-preview-working-location {
+    display: grid;
+    grid-template-columns: 15px auto minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: 7px;
+    flex-shrink: 0;
+    margin: 0 var(--calendar-inset) 8px;
+    padding: 5px 8px;
+    border: 1px solid var(--calendar-line);
+    border-radius: 7px;
+    background: var(--calendar-button);
+    color: var(--calendar-muted);
+    font-size: 11px;
+}
+
+.calendar-preview-working-location svg {
+    align-self: start;
+    width: 15px;
+    height: 15px;
+    color: var(--calendar-accent);
+}
+
+.calendar-preview-working-location [data-location-icon] { display: none; }
+.calendar-preview-working-location[data-location-type="homeOffice"] [data-location-icon="homeOffice"],
+.calendar-preview-working-location[data-location-type="officeLocation"] [data-location-icon="officeLocation"],
+.calendar-preview-working-location[data-location-type="customLocation"] [data-location-icon="customLocation"] { display: initial; }
+
+.calendar-preview-working-location strong {
+    display: -webkit-box;
+    overflow: hidden;
+    color: var(--calendar-text);
+    font-size: 12px;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+}
+
 .calendar-preview-all-day-row {
     display: grid;
     grid-template-columns: var(--calendar-gutter) minmax(0, 1fr);

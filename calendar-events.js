@@ -1,6 +1,10 @@
 import { CALENDAR_EVENTS_ENDPOINT } from './calendar-config.js';
 
 export const HOUR = 60 * 60 * 1000;
+const MAX_PREVIEW_ITEMS = 1000;
+const WORKING_LOCATION_LABELS = new Map([
+    ['homeOffice', 'Home'], ['officeLocation', 'Office'], ['customLocation', 'Custom location']
+]);
 
 // Google Calendar's Modern palette for the built-in event color IDs.
 const EVENT_COLORS = new Map([
@@ -17,11 +21,15 @@ const EVENT_COLORS = new Map([
     ['11', '#d50000'] // Tomato
 ]);
 
+function localDateKey(date) {
+    return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+        .map(part => String(part).padStart(2, '0')).join('-');
+}
+
 export function getLocalCalendarDay(now = new Date()) {
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    const date = [start.getFullYear(), start.getMonth() + 1, start.getDate()]
-        .map(part => String(part).padStart(2, '0')).join('-');
+    const date = localDateKey(start);
     return { start, end, date, key: `${date}/${start.getTime()}/${end.getTime()}` };
 }
 
@@ -53,6 +61,52 @@ function eventZoomUrl(event) {
     return null;
 }
 
+function cleanLocationLabel(label) {
+    return typeof label === 'string' ? label.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+}
+
+function toWorkingLocation(event, day) {
+    if (event.status === 'cancelled') return null;
+    const properties = event.workingLocationProperties;
+    const type = properties?.type;
+    const fallback = WORKING_LOCATION_LABELS.get(type);
+    if (!fallback) return null;
+
+    // All-day working locations cover one calendar date, with an exclusive end.
+    const allDay = event.start?.date != null || event.end?.date != null;
+    if (allDay && (event.start?.date !== day.date || event.end?.date !== localDateKey(day.end))) return null;
+    const start = allDay ? +day.start : Date.parse(event.start?.dateTime);
+    const end = allDay ? +day.end : Date.parse(event.end?.dateTime);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end <= +day.start || start >= +day.end) return null;
+
+    const created = Date.parse(event.created);
+    const label = type === 'homeOffice' ? fallback : cleanLocationLabel(properties[type]?.label) || fallback;
+    return { type, label, start, end, allDay,
+        recurring: typeof event.recurringEventId === 'string' && event.recurringEventId.length > 0,
+        created: Number.isFinite(created) ? created : null };
+}
+
+function compareWorkingLocationPriority(left, right) {
+    return Number(left.allDay) - Number(right.allDay) ||
+        Number(left.recurring) - Number(right.recurring) ||
+        right.start - left.start ||
+        (left.end - left.start) - (right.end - right.start) ||
+        (right.created ?? -Infinity) - (left.created ?? -Infinity) ||
+        // Keep exact ties stable if Google's response order changes.
+        Number(left.type > right.type) - Number(left.type < right.type) ||
+        Number(left.label > right.label) - Number(left.label < right.label);
+}
+
+export function getCurrentWorkingLocation(workingLocations = [], now = Date.now()) {
+    let current = null;
+    for (const location of workingLocations) {
+        // Timed locations change at their actual start and end, independent of the visual event lanes.
+        if (location.start <= now && now < location.end &&
+            (!current || compareWorkingLocationPriority(location, current) < 0)) current = location;
+    }
+    return current && { type: current.type, label: current.label };
+}
+
 function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     if (!event || event.status === 'cancelled') return null;
     // Google includes the participant representing this calendar with maxAttendees=1.
@@ -62,7 +116,7 @@ function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     const preview = { title: 'Busy' };
     if (!hideTitles) {
         preview.title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
-        const location = typeof event.location === 'string' && event.location.replace(/\s+/g, ' ').trim().slice(0, 300);
+        const location = cleanLocationLabel(event.location);
         if (location) preview.location = location;
         const zoomUrl = eventZoomUrl(event);
         if (zoomUrl) preview.zoomUrl = zoomUrl;
@@ -148,18 +202,23 @@ async function readCalendarPage(response) {
 
 export async function listCalendarEvents(token, day, signal, { hideTitles = false, showDeclined = true } = {}) {
     const url = new URL(CALENDAR_EVENTS_ENDPOINT);
+    const fields = ['eventType', 'start(date,dateTime)', 'end(date,dateTime)', 'status'];
+    if (!hideTitles) fields.push('summary', 'colorId', 'location', 'conferenceData(entryPoints(entryPointType,uri))',
+        'workingLocationProperties(type,officeLocation(label),customLocation(label))', 'recurringEventId', 'created');
+    if (!showDeclined) fields.push('attendees(self,responseStatus)');
     url.search = new URLSearchParams({
         timeMin: day.start.toISOString(),
         timeMax: day.end.toISOString(),
         singleEvents: 'true',
         orderBy: 'startTime',
-        fields: `nextPageToken,items(${hideTitles ? '' : 'summary,colorId,location,conferenceData(entryPoints(entryPointType,uri)),'}start(date,dateTime),end(date,dateTime),status${showDeclined ? '' : ',attendees(self,responseStatus)'})`,
+        fields: `nextPageToken,items(${fields.join(',')})`,
         maxResults: '250'
     });
 
     if (!showDeclined) url.searchParams.set('maxAttendees', '1');
 
     const events = [];
+    const workingLocations = [];
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
     let pageToken;
     for (let page = 0; page < 5; page++) {
@@ -181,13 +240,22 @@ export async function listCalendarEvents(token, day, signal, { hideTitles = fals
         const result = await readCalendarPage(response);
         deadline.throwIfAborted();
         for (const item of result.items ?? []) {
+            if (item?.eventType === 'workingLocation') {
+                const location = !hideTitles && toWorkingLocation(item, day);
+                if (location) workingLocations.push(location);
+                continue;
+            }
             const event = toPreviewEvent(item, day, { hideTitles, showDeclined });
             if (event) events.push(event);
         }
         if (pageToken && result.nextPageToken === pageToken) throw new CalendarAccessError('unavailable');
         pageToken = result.nextPageToken;
-        if (!pageToken || events.length >= 1000) break;
+        if (!pageToken || events.length >= MAX_PREVIEW_ITEMS) break;
     }
 
-    return { events: events.slice(0, 1000), partial: !!pageToken || events.length > 1000 };
+    return {
+        events: events.slice(0, MAX_PREVIEW_ITEMS),
+        workingLocations: workingLocations.slice(0, MAX_PREVIEW_ITEMS),
+        partial: !!pageToken || events.length > MAX_PREVIEW_ITEMS || workingLocations.length > MAX_PREVIEW_ITEMS
+    };
 }

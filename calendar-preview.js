@@ -3,7 +3,7 @@ import {
     CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences
 } from './calendar-config.js';
 import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
-import { getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
+import { getCurrentWorkingLocation, getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
 const HALF_HOUR = HOUR / 2;
 const MIN_EVENT_BLOCK_HEIGHT = 4;
@@ -97,6 +97,19 @@ export class CalendarPreview {
                 <p id="calendarPreviewDescription"></p>
                 <p class="calendar-preview-settings-error" hidden></p>
             </div>
+            <div class="calendar-preview-working-location" hidden>
+                <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
+                    stroke-linecap="round" stroke-linejoin="round">
+                    <path data-location-icon="homeOffice" d="M2 7.3 8 2l6 5.3M3.5 6v7.5h9V6M6.5 13.5V9h3v4.5"/>
+                    <path data-location-icon="officeLocation" d="M4 14V2h8v12M2 14h12M6.5 5h3M6.5 8h3M6.5 11h3"/>
+                    <g data-location-icon="customLocation">
+                        <path d="M12.5 6.5c0 3.2-4.5 7.5-4.5 7.5S3.5 9.7 3.5 6.5a4.5 4.5 0 1 1 9 0Z"/>
+                        <circle cx="8" cy="6.5" r="1.4"/>
+                    </g>
+                </svg>
+                <span>Working location</span>
+                <strong dir="auto"></strong>
+            </div>
             <div class="calendar-preview-all-day-row" hidden>
                 <span class="calendar-preview-all-day-label" aria-hidden="true">All day</span>
                 <ul class="calendar-preview-all-day" aria-label="All-day events"></ul>
@@ -139,6 +152,8 @@ export class CalendarPreview {
         this.statusTitle = find('.calendar-preview-status h3');
         this.status = find('#calendarPreviewDescription');
         this.settingsError = find('.calendar-preview-settings-error');
+        this.workingLocationRow = find('.calendar-preview-working-location');
+        this.workingLocationValue = this.workingLocationRow.querySelector('strong');
         this.schedule = find('.calendar-preview-schedule');
         this.hours = find('.calendar-preview-hours');
         this.events = find('.calendar-preview-events');
@@ -501,6 +516,18 @@ export class CalendarPreview {
         this.nowMarker.title = `Now · ${new Date(now).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
         this.nowMarker.style.top = `calc(var(--calendar-hour) * ${(now - this.day.start) / HOUR})`;
         this.updateFinishedEvents(now);
+        this.updateWorkingLocation(now);
+    }
+
+    updateWorkingLocation(now = Date.now()) {
+        const location = getCurrentWorkingLocation(this.workingLocations, now);
+        if (location?.type === this.currentWorkingLocation?.type && location?.label === this.currentWorkingLocation?.label) return;
+        this.currentWorkingLocation = location;
+        this.workingLocationRow.hidden = !location;
+        this.workingLocationValue.textContent = location?.label ?? '';
+        if (location) this.workingLocationRow.dataset.locationType = location.type;
+        else delete this.workingLocationRow.dataset.locationType;
+        this.queueEventTooltipPosition();
     }
 
     updateFinishedEvents(now = Date.now()) {
@@ -518,6 +545,8 @@ export class CalendarPreview {
         const active = document.activeElement;
         const eventHadFocus = this.allDay.contains(active) || this.events.contains(active);
         this.clearEventTooltip();
+        this.workingLocations = [];
+        this.updateWorkingLocation();
         this.eventDetails = new WeakMap();
         this.displayedEvents = events;
         this.showEventColors = events.length > 0 && !hideTitles;
@@ -875,11 +904,12 @@ export class CalendarPreview {
         this.setLoadState('error', message);
     }
 
-    showResults({ events, partial, hideTitles, scrollTop }, message = '') {
+    showResults({ events, workingLocations = [], partial, hideTitles, scrollTop }, message = '') {
         const resizing = this.heightMotion?.playState === 'running';
         const expanding = resizing || this.loadState === 'loading' || this.loadState === 'checking';
         const previousHeight = expanding && !this.card.hidden && canAnimate(this.card) ?
             this.card.offsetHeight : 0;
+        const previousWorkingLocationHeight = resizing ? this.workingLocationRow.offsetHeight : 0;
         const previousAllDayHeight = resizing ? this.allDayRow.offsetHeight : 0;
         const previousStatusHeight = resizing ? this.status.offsetHeight : 0;
         // An unchanged refresh should not remove a focused event or dismiss its tooltip.
@@ -889,6 +919,8 @@ export class CalendarPreview {
             return old.title === event.title && old.allDay === event.allDay && old.color === event.color &&
                 old.start === event.start && old.end === event.end && old.location === event.location && old.zoomUrl === event.zoomUrl;
         }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles);
+        this.workingLocations = hideTitles ? [] : workingLocations;
+        this.updateWorkingLocation();
         if (!events.length) {
             this.setLoadState(partial ? 'partial' : 'empty', message);
             return;
@@ -902,7 +934,8 @@ export class CalendarPreview {
             this.schedulePositioned = true;
         }
         if (resizing) {
-            if (previousAllDayHeight === this.allDayRow.offsetHeight && previousStatusHeight === this.status.offsetHeight) return;
+            if (previousWorkingLocationHeight === this.workingLocationRow.offsetHeight &&
+                previousAllDayHeight === this.allDayRow.offsetHeight && previousStatusHeight === this.status.offsetHeight) return;
             this.heightMotion.cancel();
         }
         // Compute the initial scroll offset with the final layout, before shrinking the viewport
