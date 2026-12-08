@@ -5,6 +5,9 @@ export const storeIcon = 'assets/prismarc-store-icon.png';
 
 export function storeManifest(source) {
   const manifest = structuredClone(source);
+  manifest.name = 'PrismArc – Arc-style sidebar for Chrome';
+  manifest.short_name = source.name;
+  manifest.description = 'Organize vertical tabs into Spaces, pin your favorite pages, and search tabs, bookmarks, and history from one sidebar.';
   const revision = process.env.PRISMARC_STORE_BUILD_REVISION;
   if (revision !== undefined) {
     const baseParts = manifest.version.split('.');
