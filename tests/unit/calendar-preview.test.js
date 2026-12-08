@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse,
     calendarEmailMatchesDomain } from '../../calendar-auth.js';
 import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
-    CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences } from '../../calendar-config.js';
+    CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
+    saveCalendarEventPreference } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
 import { HOUR, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
@@ -524,37 +525,74 @@ test('Escape from a focused Favorite menu item belongs to the context menu, not 
     assert.equal(document.activeElement, menuItem);
 });
 
+function storageAreaFixture(values = {}) {
+    return {
+        async get(keys) {
+            const selected = Array.isArray(keys) ? keys : [keys];
+            return structuredClone(Object.fromEntries(selected.filter(key => Object.hasOwn(values, key)).map(key => [key, values[key]])));
+        },
+        async set(data) {
+            Object.assign(values, structuredClone(data));
+        },
+        async remove(keys) {
+            for (const key of Array.isArray(keys) ? keys : [keys]) delete values[key];
+        }
+    };
+}
+
 function previewLoadFixture(t, { expiresAt = Date.now() + 600_000, readPreferences = async () => ({}) } = {}) {
     const day = getLocalCalendarDay();
-    let session = { id: 'fixture-session', clientId, token, expiresAt };
-    let client = clientId;
+    const sessionValues = { [CALENDAR_SESSION_KEY]: { id: 'fixture-session', clientId, token, expiresAt } };
+    const localValues = { [CALENDAR_CLIENT_KEY]: clientId };
+    const local = storageAreaFixture(localValues);
     globalThis.chrome = {
         storage: {
-            local: { get: async key => Array.isArray(key) ? readPreferences() : { [key]: client } },
-            session: {
-                get: async () => ({ googleCalendarSession: session }),
-                set: async ({ googleCalendarSession }) => { session = googleCalendarSession; }
-            }
+            local: {
+                ...local,
+                get: async keys => Array.isArray(keys) ? { ...await local.get(keys), ...await readPreferences() } : local.get(keys)
+            },
+            session: storageAreaFixture(sessionValues)
         },
         permissions: { contains: async () => true }
     };
     const locks = Object.getOwnPropertyDescriptor(navigator, 'locks');
-    Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_key, callback) => callback() } });
-    // Exercise the real load path without constructing a DOM or running the preview's 15s clock.
-    const preview = Object.assign(Object.create(CalendarPreview.prototype), {
-        anchor: { setAttribute() {} }, card: { style: {} }, settingsError: {}, day, today: day, dayOffset: 0,
-        cache: null, setLoadState: t.mock.fn(),
-        showResults: t.mock.fn(), renderEvents: t.mock.fn(), setFetching: t.mock.fn(),
-        renderDay(day, offset = 0) { this.day = day; this.dayOffset = offset; }
-    });
+    const lockQueue = new Map();
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+        request(name, options, callback = options) {
+            const operation = (lockQueue.get(name) ?? Promise.resolve()).then(() => {
+                options.signal?.throwIfAborted();
+                return callback({ name });
+            });
+            lockQueue.set(name, operation.catch(() => {}));
+            return operation;
+        }
+    } });
+    const previews = [];
+    function createPreview() {
+        // Exercise the real load path without constructing a DOM or running the 15s clock.
+        const preview = Object.assign(Object.create(CalendarPreview.prototype), {
+            anchor: { setAttribute() {} }, card: { style: {} }, settingsError: {}, day, today: day, dayOffset: 0,
+            cache: null, setLoadState: t.mock.fn(),
+            showResults: t.mock.fn(), renderEvents: t.mock.fn(), setFetching: t.mock.fn(),
+            renderDay(day, offset = 0) { this.day = day; this.dayOffset = offset; }
+        });
+        previews.push(preview);
+        return preview;
+    }
     t.after(() => {
+        for (const preview of previews) {
+            preview.cancelLoad();
+            preview.clearCache();
+        }
         delete globalThis.chrome;
         if (locks) Object.defineProperty(navigator, 'locks', locks);
         else delete navigator.locks;
-        preview.cancelLoad();
-        preview.clearCache();
     });
-    return { preview, day, changeSession(values) { session = { ...session, ...values }; }, setClient(value) { client = value; } };
+    return {
+        preview: createPreview(), day, createPreview,
+        changeSession(values) { Object.assign(sessionValues[CALENDAR_SESSION_KEY], values); },
+        setClient(value) { localValues[CALENDAR_CLIENT_KEY] = value; }
+    };
 }
 
 function fixtureCalendarResponse(day, summary = 'Obsolete title') {
@@ -666,7 +704,7 @@ test('Reopening paints an older same-day cache, starts a fresh request, and igno
     preview.anchor = anchor;
     const firstReopen = preview.load();
     const oldSignal = await waitForLoadGate(oldStarted.promise, firstReopen);
-    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0], cached);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, cached.events[0].title);
     assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [true, true]);
 
     preview.close();
@@ -675,7 +713,7 @@ test('Reopening paints an older same-day cache, starts a fresh request, and igno
     preview.anchor = anchor;
     const secondReopen = preview.load();
     await waitForLoadGate(newStarted.promise, secondReopen);
-    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0], cached);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, cached.events[0].title);
     newest.resolve(fixtureCalendarResponse(day, 'New schedule'));
     await secondReopen;
     old.resolve(fixtureCalendarResponse(day));
@@ -716,6 +754,68 @@ for (const changed of ['session', 'client', 'titles', 'declined']) {
         assert.equal(preview.cache.events[0].title, changed === 'titles' ? 'Busy' : 'New schedule');
     });
 }
+
+test('An older Calendar request cannot restore the cache after title privacy changes and returns to its original value', { timeout: 5000 }, async t => {
+    const { preview, day, createPreview } = previewLoadFixture(t);
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    let requests = 0;
+    t.mock.method(globalThis, 'fetch', async url => {
+        if (++requests === 1) return fixtureCalendarResponse(day, 'Schedule before privacy change');
+        if (requests === 2) {
+            started.resolve(new URL(url));
+            return response.promise;
+        }
+        return fixtureCalendarResponse(day, 'Schedule after privacy change');
+    });
+    await preview.load();
+
+    const loading = preview.load();
+    const request = await waitForLoadGate(started.promise, loading);
+    assertCalendarFields(request, { hideTitles: false });
+    await saveCalendarEventPreference(CALENDAR_HIDE_TITLES_KEY, true);
+    await saveCalendarEventPreference(CALENDAR_HIDE_TITLES_KEY, false);
+    preview.showResults.mock.resetCalls();
+    response.resolve(fixtureCalendarResponse(day, 'Obsolete schedule'));
+    await loading;
+    assert.equal(preview.showResults.mock.callCount(), 0);
+    const { [CALENDAR_PREVIEW_CACHE_KEY]: stored } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
+    assert.equal(stored.snapshot, undefined);
+
+    const recreated = createPreview();
+    await recreated.load();
+    assert.equal(requests, 3);
+    assert.deepEqual(recreated.showResults.mock.calls.map(call => call.arguments[0].events[0].title), ['Schedule after privacy change']);
+});
+
+test('An earlier Calendar request finishing last cannot replace a later sidebar’s shared snapshot', { timeout: 5000 }, async t => {
+    const start = new Date(2026, 10, 18, 12);
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    const { preview, day, createPreview } = previewLoadFixture(t);
+    const earlierStarted = Promise.withResolvers();
+    const earlierResponse = Promise.withResolvers();
+    let requests = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+        if (++requests === 1) {
+            earlierStarted.resolve();
+            return earlierResponse.promise;
+        }
+        return fixtureCalendarResponse(day, 'Later schedule');
+    });
+    const earlier = preview.load();
+    await waitForLoadGate(earlierStarted.promise, earlier);
+    t.mock.timers.setTime(+start + 100);
+    const later = createPreview();
+    await later.load();
+    earlierResponse.resolve(fixtureCalendarResponse(day, 'Earlier schedule'));
+    await earlier;
+
+    const recreated = createPreview();
+    await recreated.load();
+    assert.equal(requests, 3);
+    assert.equal(recreated.showResults.mock.calls[0].arguments[0].events[0].title, 'Later schedule');
+    assert.deepEqual(recreated.setFetching.mock.calls[0].arguments, [true, true]);
+});
 
 test('Changing the declined setting aborts a cached refresh, clears the snapshot, and does not fetch', async t => {
     const { preview, day } = previewLoadFixture(t);
@@ -775,6 +875,42 @@ test('A transient refresh failure preserves only a verified cache; authorization
         assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
     }
     assert.equal(fetch.mock.callCount(), 8);
+});
+
+test('Calendar denial removes the shared snapshot if writing the denial marker fails', { timeout: 5000 }, async t => {
+    const { preview, day, createPreview } = previewLoadFixture(t);
+    let status = 200;
+    const fetch = t.mock.method(globalThis, 'fetch', async () => status === 200
+        ? fixtureCalendarResponse(day, 'Previously authorized schedule') : new Response(null, { status }));
+    await preview.load();
+    const session = chrome.storage.session;
+    const { [CALENDAR_PREVIEW_CACHE_KEY]: initial } = await session.get(CALENDAR_PREVIEW_CACHE_KEY);
+    assert.equal(initial.snapshot.events[0].title, 'Previously authorized schedule');
+
+    const save = session.set;
+    let denialWrites = 0;
+    t.mock.method(session, 'set', async data => {
+        if (data[CALENDAR_PREVIEW_CACHE_KEY]?.denied) {
+            if (++denialWrites === 1) throw new Error('Temporary session storage failure');
+            assert.deepEqual(await session.get(CALENDAR_PREVIEW_CACHE_KEY), {});
+        }
+        await save(data);
+    });
+    status = 403;
+    await preview.load();
+    assert.equal(preview.cache, null);
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'error');
+    assert.equal(denialWrites, 2);
+    const { [CALENDAR_PREVIEW_CACHE_KEY]: invalidated } = await session.get(CALENDAR_PREVIEW_CACHE_KEY);
+    assert.equal(invalidated.denied, true);
+    assert.equal(invalidated.snapshot, undefined);
+
+    status = 503;
+    const recreated = createPreview();
+    await recreated.load();
+    assert.equal(fetch.mock.callCount(), 3);
+    assert.equal(recreated.showResults.mock.callCount(), 0);
+    assert.equal(recreated.setLoadState.mock.calls.at(-1).arguments[0], 'error');
 });
 
 test('Local midnight cancels an off-day request and discards the older Today cache without fetching', async t => {
@@ -863,11 +999,7 @@ test('Disconnect clears local access and posts the token only to the revocation 
     Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_key, callback) => callback() } });
     t.after(() => { delete navigator.locks; });
     globalThis.chrome = {
-        storage: { local: { remove: async () => {} }, session: {
-            get: async () => ({ ...stored }),
-            set: async values => Object.assign(stored, values),
-            remove: async key => { delete stored[key]; }
-        } },
+        storage: { local: storageAreaFixture(), session: storageAreaFixture(stored) },
         permissions: { remove: async () => { removed++; } }
     };
     t.after(() => { delete globalThis.chrome; });
@@ -893,15 +1025,8 @@ test('Disconnect clears local access and posts the token only to the revocation 
 
 
 test('Remember only the verified account, silently renew it, and reject mismatched or disconnected renewals', async t => {
-    function area(values = {}) {
-        return {
-            get: async key => ({ [key]: values[key] }),
-            set: async data => Object.assign(values, data),
-            remove: async key => { delete values[key]; }
-        };
-    }
     const local = { [CALENDAR_CLIENT_KEY]: clientId };
-    const storage = { session: area(), local: area(local) };
+    const storage = { session: storageAreaFixture(), local: storageAreaFixture(local) };
     let granted = false, subject = 'chosen-fixture';
     const requests = [];
     const permission = t.mock.fn(async () => (granted = true));
@@ -933,7 +1058,7 @@ test('Remember only the verified account, silently renew it, and reject mismatch
     });
     const id = await connectCalendar(clientId);
     assert.deepEqual(local, { [CALENDAR_CLIENT_KEY]: clientId, [CALENDAR_ACCOUNT_KEY]: { clientId, id, subject } });
-    storage.session = area(); // Chrome resets this on reload/restart, but retains the optional permission.
+    storage.session = storageAreaFixture(); // Chrome resets this on reload/restart, but retains the optional permission.
     assert.equal((await getCalendarSession(clientId)).accountId, id);
     const renew = () => restoreCalendar(clientId, id, new AbortController().signal);
     await renew();
@@ -944,7 +1069,7 @@ test('Remember only the verified account, silently renew it, and reject mismatch
     await storage.session.set({ [CALENDAR_SESSION_KEY]: { ...(await getCalendarSession(clientId)), expiresAt: 0 } });
     await renew();
     assert.ok((await getCalendarSession(clientId)).expiresAt > Date.now());
-    storage.session = area();
+    storage.session = storageAreaFixture();
     subject = 'other-fixture';
     await assert.rejects(renew(), /account did not match/);
     assert.equal((await getCalendarSession(clientId)).token, undefined);

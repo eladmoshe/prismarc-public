@@ -1,8 +1,10 @@
 import {
-    BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
-    CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences
+    BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
+    CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY,
+    CALENDAR_SHOW_DECLINED_KEY, CALENDAR_STATE_LOCK, getCalendarDefaultColor, newCalendarCacheRevision
 } from './calendar-config.js';
-import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
+import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, handleCalendarPermissionRemoval,
+    readCalendarPreviewScope } from './calendar-auth.js';
 import { CALENDAR_DAY_LIMIT, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
 const HALF_HOUR = HOUR / 2;
@@ -23,17 +25,14 @@ const TOOLTIP_SCROLL_STEP = 24;
 const MISSING_ROOM_LABEL = 'No room assigned';
 const CONSENT_NOTICE = 'Google’s read-only permission covers events on calendars you own. PrismArc reads the chosen account’s primary calendar one day at a time, within three days of today. The account you choose may differ from the pinned tab’s account. PrismArc remembers your choice on this device until you disconnect.';
 
-async function readCalendarScope() {
-    const clientId = await getCalendarClient();
-    const [session, preferences] = await Promise.all([
-        clientId ? getCalendarSession(clientId) : null,
-        getCalendarEventPreferences()
-    ]);
-    return { clientId, session, preferences: { ...preferences, missingRoomEligible: session?.missingRoomEligible === true } };
+function calendarScopeKey(day, { clientId, session, preferences }) {
+    return JSON.stringify([day.key, clientId, session.id, session.accountId ?? null, session.expiresAt,
+        preferences.missingRoomEligible, preferences.hideTitles, preferences.showDeclined]);
 }
 
-function calendarScopeKey(day, { clientId, session, preferences }) {
-    return JSON.stringify([day.key, clientId, session.id, preferences.missingRoomEligible, preferences.hideTitles, preferences.showDeclined]);
+function matchingSnapshot(snapshot, key, now = Date.now()) {
+    return snapshot?.key === key && snapshot.validUntil > now && Number.isFinite(snapshot.startedAt) &&
+        Array.isArray(snapshot.events) && Array.isArray(snapshot.workingLocations) ? snapshot : null;
 }
 
 function canAnimate(element) {
@@ -264,7 +263,15 @@ export class CalendarPreview {
         chrome.storage.onChanged.addListener((changes, area) => {
             const titles = area === 'local' && changes[CALENDAR_HIDE_TITLES_KEY];
             const declined = area === 'local' && changes[CALENDAR_SHOW_DECLINED_KEY];
+            const account = area === 'local' && changes[CALENDAR_ACCOUNT_KEY];
             const session = area === 'session' && changes[CALENDAR_SESSION_KEY];
+            const sharedCache = area === 'session' && changes[CALENDAR_PREVIEW_CACHE_KEY];
+            const denied = sharedCache?.newValue?.denied && sharedCache.newValue.revision !== sharedCache.oldValue?.revision;
+            const removed = !sharedCache?.newValue && sharedCache?.oldValue?.snapshot;
+            const ownDenial = denied && sharedCache.newValue.revision === this.deniedCacheRevision;
+            const ownRemoval = removed && removed.startedAt === this.deniedRemovedSnapshot;
+            if (ownDenial) this.deniedCacheRevision = null;
+            if (ownRemoval) this.deniedRemovedSnapshot = null;
             // The sign-in action already loads the exact session it just established.
             const ownSignIn = session?.newValue?.token && session.newValue.id === this.justConnectedId;
             if (ownSignIn) this.justConnectedId = null;
@@ -272,8 +279,10 @@ export class CalendarPreview {
             if (ownRestore) this.restoringAccount = null;
             const privacyChanged = titles && (titles.oldValue === true) !== (titles.newValue === true);
             const declinedChanged = declined && (declined.oldValue === false) !== (declined.newValue === false);
+            const accountChanged = account && account.oldValue?.id !== account.newValue?.id;
             if (privacyChanged || declinedChanged || (area === 'local' && changes[CALENDAR_CLIENT_KEY]) ||
-                (session && !ownSignIn && !ownRestore)) {
+                (accountChanged && !this.connecting) || (session && !ownSignIn && !ownRestore) ||
+                (denied && !ownDenial) || (removed && !ownRemoval)) {
                 this.invalidate(privacyChanged ? 'privacy-changed' : declinedChanged ? 'declined-changed' : 'access-changed');
             }
             if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY] && this.showEventColors) this.updateDefaultColor();
@@ -504,6 +513,28 @@ export class CalendarPreview {
     clearCache() {
         clearTimeout(this.cacheTimer);
         this.cache = null;
+    }
+
+    keepTodayCache(snapshot, revision) {
+        if (this.cache?.startedAt === snapshot.startedAt && this.cache.revision === revision) return;
+        const scrollTop = this.cache?.scrollTop;
+        this.clearCache();
+        this.cache = { ...snapshot, revision, scrollTop };
+        this.cacheTimer = setTimeout(() => {
+            this.clearCache();
+            if (this.anchor) this.tick();
+            else if (this.isClosing()) this.hideCard();
+        }, Math.max(0, snapshot.validUntil - Date.now()));
+    }
+
+    cachedToday(scope) {
+        const key = calendarScopeKey(this.today, scope);
+        const revision = scope.cache?.revision;
+        const local = this.cache?.revision === revision && matchingSnapshot(this.cache, key);
+        if (!local) this.clearCache();
+        const shared = matchingSnapshot(scope.cache?.snapshot, key);
+        if (shared && (!local || shared.startedAt > local.startedAt)) this.keepTodayCache(shared, revision);
+        return this.cache;
     }
 
     rememberTodayScroll() {
@@ -925,100 +956,151 @@ export class CalendarPreview {
         const day = this.day;
         const abort = this.loadAbort = new AbortController();
         const isCurrent = () => this.loadAbort === abort;
+        const prepare = restoredAccount => navigator.locks.request(CALENDAR_STATE_LOCK, { signal: abort.signal }, () =>
+            this.prepareLoad({ day, abort, isCurrent, allowFetch, changedState, rejectedId, restoredAccount }));
         try {
-            let scope = await readCalendarScope();
-            if (!isCurrent()) return;
-            const restore = allowFetch && scope.session?.accountId &&
-                (!scope.session.token || scope.session.expiresAt <= Date.now() || scope.session.id === rejectedId);
-            if (restore) {
+            let prepared = await prepare();
+            if (!prepared || !isCurrent()) return;
+            const restored = Boolean(prepared.restore);
+            if (restored) {
+                const { clientId, session: { accountId } } = prepared.scope;
                 this.clearCache();
                 this.renderEvents();
                 this.setLoadState('checking');
-                const accountId = scope.session.accountId;
                 this.restoringAccount = accountId;
                 try {
-                    await restoreCalendar(scope.clientId, accountId, abort.signal, rejectedId);
+                    await restoreCalendar(clientId, accountId, abort.signal, rejectedId);
                 } catch {
                     if (isCurrent()) {
                         if (rejectedId) expireCalendarSession(rejectedId, true).catch(() => {});
-                        this.clientId = scope.clientId;
+                        this.clientId = clientId;
                         this.expiresAt = null;
                         this.setLoadState('expired', 'Google could not restore this account. Reopen the preview to retry, or reconnect.');
                     }
                     return;
                 }
                 if (!isCurrent()) return;
-                scope = await readCalendarScope();
-                if (isCurrent() && accountId !== scope.session?.accountId) {
-                    if (this.canUseScope(day, scope)) this.setLoadState('access-changed');
-                    return;
-                }
+                prepared = await prepare(accountId);
             }
-            if (!isCurrent() || !this.canUseScope(day, scope)) return;
-            if (!allowFetch) {
-                this.setLoadState(changedState);
-                return;
-            }
-            const key = calendarScopeKey(day, scope);
-            if (this.cache && this.cache.key !== calendarScopeKey(this.today, scope)) this.clearCache();
-            const cached = this.cache?.key === key ? this.cache : null;
-            if (cached) this.showResults(cached);
-            else {
-                this.renderEvents();
-                this.setLoadState('loading');
-            }
-
-            this.setFetching(true, !!cached);
-            let result, failed, error;
-            try {
-                result = await listCalendarEvents(scope.session.token, day, abort.signal, scope.preferences);
-            } catch (cause) {
-                failed = true;
-                error = cause;
-            } finally {
-                if (isCurrent()) this.setFetching(false);
-            }
+            if (!prepared || !isCurrent()) return;
+            const { scope, key, startedAt, request } = prepared;
+            const { result, error } = await request;
             if (!isCurrent()) return;
 
-            // Recheck even on failure: a storage write may precede its notification.
-            const current = await readCalendarScope();
-            if (!isCurrent() || !this.canUseScope(day, current)) return;
-            if (calendarScopeKey(day, current) !== key || current.session.token !== scope.session.token) {
-                this.clearCache();
-                this.renderEvents();
-                this.setLoadState(current.preferences.hideTitles !== scope.preferences.hideTitles ? 'privacy-changed'
-                    : current.preferences.showDeclined !== scope.preferences.showDeclined ? 'declined-changed' : 'access-changed');
-                return;
-            }
-            if (failed) {
-                if (error?.code === 'expired') {
-                    if (scope.session.accountId && !restore && !rejectedId) return this.load({ rejectedId: scope.session.id });
-                    this.showExpiredSession(scope.session.id, false);
-                }
-                else if (error?.code === 'forbidden') this.showLoadError('Google denied access. Check your account and try again.');
-                else if (cached) this.showResults(cached, 'Could not refresh. Showing the last loaded schedule.');
-                else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
-                return;
-            }
-
-            const snapshot = { ...result, key, hideTitles: scope.preferences.hideTitles };
-            if (day.key === this.today.key) {
-                this.rememberTodayScroll();
-                snapshot.scrollTop = this.cache?.scrollTop;
-                this.clearCache();
-                this.cache = snapshot;
-                this.cacheTimer = setTimeout(() => {
-                    this.clearCache();
-                    if (this.anchor) this.tick();
-                    else if (this.isClosing()) this.hideCard();
-                }, Math.max(0, Math.min(+day.end, current.session.expiresAt) - Date.now()));
-            }
-            this.showResults(snapshot);
+            const retryId = await navigator.locks.request(CALENDAR_STATE_LOCK, { signal: abort.signal }, () =>
+                this.finishLoad({ scope, day, key, startedAt, result, error, canRetry: !restored && !rejectedId, isCurrent }));
+            if (retryId && isCurrent()) return this.load({ rejectedId: retryId });
         } catch {
             if (isCurrent()) this.showLoadError();
         } finally {
-            if (isCurrent()) this.loadAbort = null;
+            if (isCurrent()) {
+                this.loadAbort = null;
+                this.setFetching(false);
+            }
         }
+    }
+
+    async prepareLoad({ day, abort, isCurrent, allowFetch, changedState, rejectedId, restoredAccount }) {
+        let scope = await readCalendarPreviewScope();
+        if (!isCurrent()) return;
+        if (scope.cache?.snapshot?.validUntil <= Date.now()) {
+            // No background work is needed to retire an idle snapshot. Drop it
+            // on the next read even if renewal or the network request fails.
+            await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision() }).catch(() => {});
+            scope = await readCalendarPreviewScope();
+        }
+        if (!isCurrent()) return;
+        const { session, preferences } = scope;
+        if (!restoredAccount && allowFetch && session?.accountId &&
+            (!session.token || session.expiresAt <= Date.now() || session.id === rejectedId)) return { scope, restore: true };
+        if (!this.canUseScope(day, scope)) return;
+        if (restoredAccount && restoredAccount !== session.accountId) {
+            this.setLoadState('access-changed');
+            return;
+        }
+        if (!allowFetch) {
+            this.setLoadState(changedState);
+            return;
+        }
+
+        const todaySnapshot = this.cachedToday(scope);
+        const cached = !this.dayOffset ? todaySnapshot : null;
+        if (cached) this.showResults({ ...cached, hideTitles: preferences.hideTitles });
+        else {
+            this.renderEvents();
+            this.setLoadState('loading');
+        }
+        if (!isCurrent()) return;
+
+        this.setFetching(true, !!cached);
+        const startedAt = performance.timeOrigin + performance.now();
+        // The response settles outside the lock. Only the decision to disclose
+        // fields and start the request needs to be ordered with Settings writes.
+        const request = listCalendarEvents(session.token, day, abort.signal, preferences)
+            .then(result => ({ result }), error => ({ error }));
+        return { scope, key: calendarScopeKey(day, scope), startedAt, request };
+    }
+
+    async finishLoad({ scope, day, key, startedAt, result, error, canRetry, isCurrent }) {
+        // Check state and publish under the same lock used for access and
+        // preference changes. A late response cannot undo an invalidation.
+        const current = await readCalendarPreviewScope();
+        if (!isCurrent() || !this.canUseScope(day, current)) return;
+        const revision = current.cache?.revision;
+        const { hideTitles, showDeclined } = current.preferences;
+        if (calendarScopeKey(day, current) !== key || current.session.token !== scope.session.token ||
+            revision !== scope.cache?.revision || (scope.cache && !current.cache)) {
+            this.clearCache();
+            this.renderEvents();
+            this.setLoadState(hideTitles !== scope.preferences.hideTitles ? 'privacy-changed'
+                : showDeclined !== scope.preferences.showDeclined ? 'declined-changed' : 'access-changed');
+            return;
+        }
+
+        if (error?.code === 'expired' || error?.code === 'forbidden') {
+            this.clearCache();
+            this.renderEvents();
+            const invalidated = newCalendarCacheRevision({ denied: true });
+            this.deniedCacheRevision = invalidated.revision;
+            const change = { [CALENDAR_PREVIEW_CACHE_KEY]: invalidated };
+            try {
+                await chrome.storage.session.set(change);
+            } catch {
+                this.deniedRemovedSnapshot = current.cache?.snapshot?.startedAt;
+                await chrome.storage.session.remove(CALENDAR_PREVIEW_CACHE_KEY).catch(() => {});
+                await chrome.storage.session.set(change).catch(() => {});
+            }
+            if (!isCurrent()) return;
+            if (error.code === 'forbidden') this.showLoadError('Google denied access. Check your account and try again.');
+            else if (scope.session.accountId && canRetry) return scope.session.id;
+            else this.showExpiredSession(scope.session.id, false);
+            return;
+        }
+
+        this.rememberTodayScroll();
+        const cached = this.cachedToday(current);
+        if (!result) {
+            if (!this.dayOffset && cached) this.showResults({ ...cached, hideTitles }, 'Could not refresh. Showing the last loaded schedule.');
+            else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
+            return;
+        }
+
+        let snapshot = { ...result, key, startedAt, validUntil: Math.min(+day.end, current.session.expiresAt) };
+        let saving;
+        if (!this.dayOffset) {
+            if (cached && cached.startedAt > startedAt) snapshot = cached;
+            else {
+                // Storage quota or temporary storage failures do not discard loaded events.
+                saving = chrome.storage.session.set({
+                    [CALENDAR_PREVIEW_CACHE_KEY]: { ...(revision && { revision }), snapshot }
+                }).catch(() => {});
+            }
+            this.keepTodayCache(snapshot, revision);
+            snapshot = this.cache;
+        }
+        this.showResults({ ...snapshot, hideTitles });
+        // Keep the commit ordered with other writers while allowing this frame to paint.
+        await saving;
     }
 
     showLoadError(message, { keepTodayCache = false } = {}) {

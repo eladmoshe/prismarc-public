@@ -2,7 +2,8 @@ import { watchAppearance } from './space-client.js';
 import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendarSession, saveCalendarClient, verifyCalendarRoomWarnings } from './calendar-auth.js';
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
     CALENDAR_ACCOUNT_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY,
-    CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId } from './calendar-config.js';
+    CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId,
+    saveCalendarEventPreference } from './calendar-config.js';
 
 watchAppearance();
 
@@ -140,7 +141,7 @@ function bindEventPreference({ key, input, feedback, name, preference }) {
         const request = ++revision;
         feedback.textContent = '';
         try {
-            await chrome.storage.local.set({ [key]: input.checked });
+            await saveCalendarEventPreference(key, input.checked);
         } catch {
             if (request !== revision) return;
             feedback.textContent = `Could not save the ${name} setting. Try again.`;

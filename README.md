@@ -32,7 +32,7 @@ Pin Google Calendar in Favorites, then hover over its tile or focus it with the 
 
 Some local builds support room warnings for a configured email domain. When your Google Calendar working location is **Office**, a crossed-out door on a meeting means it has no physical room assigned. It stays visible without hovering. Meetings you declined and titles containing the word “launch” are excluded. **Hide event titles** also hides room warnings.
 
-On reopen, the sidebar shows any matching schedule already loaded that day while refreshing it from Google. It keeps events only in sidebar memory and does not poll. The preview can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
+Reopening the sidebar can show today’s saved schedule while Google checks for updates, even after you close the sidebar or switch windows. PrismArc keeps that schedule in browser-session memory and checks your sign-in and visibility settings before showing it. The first open after a browser restart or an expired sign-in needs a fresh load. The preview can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
 
 ### Reopen a Favorite
 

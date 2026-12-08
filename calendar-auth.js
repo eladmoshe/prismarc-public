@@ -1,12 +1,12 @@
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_AUTH_SCOPES,
-    CALENDAR_CLIENT_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_READ_SCOPE, CALENDAR_REVOKE_ENDPOINT,
-    CALENDAR_SESSION_KEY, isCalendarClientId } from './calendar-config.js';
+    CALENDAR_CLIENT_KEY, CALENDAR_HIDE_TITLES_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_PREVIEW_CACHE_KEY,
+    CALENDAR_READ_SCOPE, CALENDAR_REVOKE_ENDPOINT, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY,
+    CALENDAR_STATE_LOCK, calendarEventPreferences, isCalendarClientId, newCalendarCacheRevision } from './calendar-config.js';
 
 import { readCalendarJson } from './calendar-events.js';
 
 const CALLBACK_PATH = 'google-calendar';
 const PERMISSION = { permissions: ['identity'] };
-const STATE_LOCK = 'googleCalendarState';
 const GENERATION_KEY = 'googleCalendarGeneration';
 const GOOGLE_EMAIL_SCOPE = 'https://www.googleapis.com/auth/userinfo.email';
 
@@ -60,7 +60,11 @@ export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedStat
 export async function getCalendarClient() {
     if (BUNDLED_CALENDAR_CLIENT_ID) return BUNDLED_CALENDAR_CLIENT_ID;
     const { [CALENDAR_CLIENT_KEY]: clientId } = await chrome.storage.local.get(CALENDAR_CLIENT_KEY);
-    return isCalendarClientId(clientId) ? clientId : null;
+    return calendarClientId(clientId);
+}
+
+function calendarClientId(saved) {
+    return BUNDLED_CALENDAR_CLIENT_ID || (isCalendarClientId(saved) ? saved : null);
 }
 
 function validSubject(subject) {
@@ -79,6 +83,10 @@ export async function calendarEmailMatchesDomain(identity, expectedHash) {
 
 async function rememberedAccount(clientId) {
     const { [CALENDAR_ACCOUNT_KEY]: account } = await chrome.storage.local.get(CALENDAR_ACCOUNT_KEY);
+    return matchingAccount(clientId, account);
+}
+
+function matchingAccount(clientId, account) {
     return account?.clientId === clientId && typeof account.id === 'string' && validSubject(account.subject) ? account : null;
 }
 
@@ -86,11 +94,33 @@ export async function getCalendarSession(clientId) {
     const [{ [CALENDAR_SESSION_KEY]: stored }, account] = await Promise.all([
         chrome.storage.session.get(CALENDAR_SESSION_KEY), rememberedAccount(clientId)
     ]);
+    return verifyCalendarSession(clientId, stored, account, true);
+}
+
+export async function readCalendarPreviewScope() {
+    const [local, memory] = await Promise.all([
+        chrome.storage.local.get([CALENDAR_CLIENT_KEY, CALENDAR_ACCOUNT_KEY, CALENDAR_HIDE_TITLES_KEY, CALENDAR_SHOW_DECLINED_KEY]),
+        chrome.storage.session.get([CALENDAR_SESSION_KEY, CALENDAR_PREVIEW_CACHE_KEY])
+    ]);
+    const clientId = calendarClientId(local[CALENDAR_CLIENT_KEY]);
+    const session = clientId ? await verifyCalendarSession(clientId, memory[CALENDAR_SESSION_KEY],
+        matchingAccount(clientId, local[CALENDAR_ACCOUNT_KEY]), false) : null;
+    return {
+        clientId, session, cache: memory[CALENDAR_PREVIEW_CACHE_KEY],
+        preferences: { ...calendarEventPreferences(local), missingRoomEligible: session?.missingRoomEligible === true }
+    };
+}
+
+async function verifyCalendarSession(clientId, stored, account, waitForPermissionCleanup) {
     const session = stored?.clientId === clientId && typeof stored.id === 'string' && Number.isFinite(stored.expiresAt) &&
         (!stored.accountId || stored.accountId === account?.id) ? stored : null;
     if (!session && !account) return null;
     if ((session?.token || account) && !await chrome.permissions.contains(PERMISSION)) {
-        const expired = await handleCalendarPermissionRemoval();
+        const cleanup = handleCalendarPermissionRemoval();
+        // Preview reads already hold the state lock, so their cleanup runs
+        // after the read releases it.
+        const expired = waitForPermissionCleanup ? await cleanup : session && { id: session.id, clientId, expiresAt: 0 };
+        if (!waitForPermissionCleanup) cleanup.catch(() => {});
         return expired?.clientId === clientId ? expired : null;
     }
     return {
@@ -98,6 +128,12 @@ export async function getCalendarSession(clientId) {
         ...(session?.missingRoomEligible === true && { missingRoomEligible: Boolean(CALENDAR_MISSING_ROOM_DOMAIN_SHA256) }),
         ...(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && account?.emailGranted === true && { roomWarningsEmailGranted: true })
     };
+}
+
+function saveCalendarSession(session) {
+    return chrome.storage.session.set({
+        [CALENDAR_SESSION_KEY]: session, [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision()
+    });
 }
 
 async function authorize(clientId, account, signal, {
@@ -153,14 +189,14 @@ export function restoreCalendar(clientId, accountId, signal, rejectedId) {
             authorization = await authorize(clientId, account, signal, { requestEmail: false });
         }
         const { session, emailGranted } = authorization;
-        await navigator.locks.request(STATE_LOCK, async () => {
+        await navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
             signal.throwIfAborted();
             if ((await rememberedAccount(clientId))?.id !== account.id || await getCalendarClient() !== clientId ||
                 !await chrome.permissions.contains(PERMISSION)) return;
             if (CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && account.emailGranted === true && !emailGranted) {
                 await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { ...account, emailGranted: false } });
             }
-            await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: session });
+            await saveCalendarSession(session);
         });
     });
 }
@@ -179,7 +215,7 @@ export async function connectCalendar(clientId) {
         const generation = await chrome.storage.session.get(GENERATION_KEY);
         if (generation[GENERATION_KEY] !== attempt[GENERATION_KEY]) throw new Error('Calendar sign-in was disconnected.');
         const { session, subject, emailGranted } = await authorize(clientId);
-        await navigator.locks.request(STATE_LOCK, async () => {
+        await navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
             const current = await chrome.storage.session.get(GENERATION_KEY);
             if (current[GENERATION_KEY] !== attempt[GENERATION_KEY] ||
                 await getCalendarClient() !== clientId || !await chrome.permissions.contains(PERMISSION)) {
@@ -188,7 +224,7 @@ export async function connectCalendar(clientId) {
             await chrome.storage.local.set({
                 [CALENDAR_ACCOUNT_KEY]: { clientId, id: session.accountId, subject, ...(emailGranted && { emailGranted }) }
             });
-            await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: session });
+            await saveCalendarSession(session);
         });
         return session.id;
     });
@@ -202,37 +238,39 @@ export async function verifyCalendarRoomWarnings(clientId, accountId) {
         if (!account || account.id !== accountId || !await chrome.permissions.contains(PERMISSION)) return false;
         const { session, emailGranted } = await authorize(clientId, account, undefined, { interactive: true, requestEmail: true });
         if (!emailGranted) return false;
-        return navigator.locks.request(STATE_LOCK, async () => {
+        return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
             if ((await rememberedAccount(clientId))?.id !== account.id || await getCalendarClient() !== clientId ||
                 !await chrome.permissions.contains(PERMISSION)) return false;
             await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { ...account, emailGranted } });
-            await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: session });
+            await saveCalendarSession(session);
             return true;
         });
     });
 }
 
 async function clearCalendarSession() {
-    await chrome.storage.session.set({ [GENERATION_KEY]: crypto.randomUUID() });
+    await chrome.storage.session.set({
+        [GENERATION_KEY]: crypto.randomUUID(), [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision()
+    });
     await chrome.storage.local.remove(CALENDAR_ACCOUNT_KEY);
     await chrome.storage.session.remove(CALENDAR_SESSION_KEY);
 }
 
 export function expireCalendarSession(id, needsReconnect = false) {
-    return navigator.locks.request(STATE_LOCK, async () => {
+    return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
         const { [CALENDAR_SESSION_KEY]: session } = await chrome.storage.session.get(CALENDAR_SESSION_KEY);
         if (session?.id === id && session?.token) {
             const { clientId, accountId } = session;
-            await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: { id, clientId, ...(accountId && { accountId }), ...(needsReconnect && { needsReconnect }), expiresAt: 0 } });
+            await saveCalendarSession({ id, clientId, ...(accountId && { accountId }), ...(needsReconnect && { needsReconnect }), expiresAt: 0 });
         }
     });
 }
 
 export function handleCalendarPermissionRemoval() {
-    return navigator.locks.request(STATE_LOCK, async () => {
+    return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
         if (await chrome.permissions.contains(PERMISSION)) return null;
         const { [CALENDAR_SESSION_KEY]: session } = await chrome.storage.session.get(CALENDAR_SESSION_KEY);
-        const changes = { [GENERATION_KEY]: crypto.randomUUID() };
+        const changes = { [GENERATION_KEY]: crypto.randomUUID(), [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision() };
         const expired = session && { id: session.id, clientId: session.clientId, expiresAt: 0 };
         await chrome.storage.local.remove(CALENDAR_ACCOUNT_KEY);
         if (session?.token || session?.accountId) changes[CALENDAR_SESSION_KEY] = expired;
@@ -242,7 +280,7 @@ export function handleCalendarPermissionRemoval() {
 }
 
 export function disconnectCalendar() {
-    return navigator.locks.request(STATE_LOCK, async () => {
+    return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
         const { [CALENDAR_SESSION_KEY]: session } = await chrome.storage.session.get(CALENDAR_SESSION_KEY);
         await clearCalendarSession();
         try {
@@ -266,7 +304,7 @@ export function disconnectCalendar() {
 }
 
 export function saveCalendarClient(clientId) {
-    return navigator.locks.request(STATE_LOCK, async () => {
+    return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
         await chrome.permissions.remove(PERMISSION);
         await clearCalendarSession();
         if (clientId) await chrome.storage.local.set({ [CALENDAR_CLIENT_KEY]: clientId });

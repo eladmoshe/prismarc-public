@@ -10,6 +10,8 @@ export const CALENDAR_DEFAULT_COLOR_KEY = 'googleCalendarDefaultColor';
 export const CALENDAR_HIDE_TITLES_KEY = 'googleCalendarHideTitles';
 export const CALENDAR_SHOW_DECLINED_KEY = 'googleCalendarShowDeclined';
 export const CALENDAR_SESSION_KEY = 'googleCalendarSession';
+export const CALENDAR_PREVIEW_CACHE_KEY = 'googleCalendarPreviewCache';
+export const CALENDAR_STATE_LOCK = 'googleCalendarState';
 export const BUNDLED_CALENDAR_CLIENT_ID = typeof __PRISMARC_CALENDAR_CLIENT_ID__ === 'string'
     ? __PRISMARC_CALENDAR_CLIENT_ID__
     : '';
@@ -20,10 +22,29 @@ export const CALENDAR_ROOM_WARNINGS_DISCLOSURE = 'Room warnings use optional acc
 
 export async function getCalendarEventPreferences() {
     const settings = await chrome.storage.local.get([CALENDAR_HIDE_TITLES_KEY, CALENDAR_SHOW_DECLINED_KEY]);
+    return calendarEventPreferences(settings);
+}
+
+export function calendarEventPreferences(settings) {
     return {
         hideTitles: settings[CALENDAR_HIDE_TITLES_KEY] === true,
         showDeclined: settings[CALENDAR_SHOW_DECLINED_KEY] !== false
     };
+}
+
+export function newCalendarCacheRevision({ denied = false } = {}) {
+    return { revision: crypto.randomUUID(), ...(denied && { denied }) };
+}
+
+export function saveCalendarEventPreference(key, value) {
+    return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
+        const { [key]: current } = await chrome.storage.local.get(key);
+        const defaultValue = key === CALENDAR_SHOW_DECLINED_KEY;
+        if ((defaultValue ? current !== false : current === true) !== value) {
+            await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision() });
+        }
+        await chrome.storage.local.set({ [key]: value });
+    });
 }
 
 export async function getCalendarDefaultColor() {
