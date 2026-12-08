@@ -1,6 +1,7 @@
 import { CALENDAR_EVENTS_ENDPOINT } from './calendar-config.js';
 
 export const HOUR = 60 * 60 * 1000;
+export const CALENDAR_DAY_LIMIT = 3;
 const MAX_PREVIEW_ITEMS = 1000;
 const WORKING_LOCATION_LABELS = new Map([
     ['homeOffice', 'Home'], ['officeLocation', 'Office'], ['customLocation', 'Custom location']
@@ -29,9 +30,9 @@ function localDateKey(date) {
         .map(part => String(part).padStart(2, '0')).join('-');
 }
 
-export function getLocalCalendarDay(now = new Date()) {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+export function getLocalCalendarDay(now = new Date(), offset = 0) {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset + 1);
     const date = localDateKey(start);
     return { start, end, date, key: `${date}/${start.getTime()}/${end.getTime()}` };
 }
@@ -153,10 +154,17 @@ function isRoomWarningCandidate(event, preview) {
         (event.organizer && event.organizer.self !== true && attendees.some(attendee => attendee?.self === true));
 }
 
-function hasOfficeAllDay(workingLocations, day) {
+function matchesWorkingLocationAllDay(workingLocations, day, matches) {
     const boundaries = [+day.start, ...workingLocations.flatMap(location => [location.start, location.end])];
     return boundaries.every(time => time < +day.start || time >= +day.end ||
-        getCurrentWorkingLocation(workingLocations, time)?.type === 'officeLocation');
+        matches(getCurrentWorkingLocation(workingLocations, time)));
+}
+
+export function getDayWorkingLocation(workingLocations, day) {
+    const startLocation = getCurrentWorkingLocation(workingLocations, +day.start);
+    if (!startLocation) return null;
+    return matchesWorkingLocationAllDay(workingLocations, day,
+        location => location?.type === startLocation.type && location.label === startLocation.label) ? startLocation : null;
 }
 
 function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
@@ -316,7 +324,8 @@ export async function listCalendarEvents(token, day, signal, {
     if (!partial) {
         let officeAllDay;
         for (const event of roomWarningCandidates) {
-            const inOffice = event.allDay ? officeAllDay ??= hasOfficeAllDay(workingLocations, day)
+            const inOffice = event.allDay ? officeAllDay ??= matchesWorkingLocationAllDay(workingLocations, day,
+                location => location?.type === 'officeLocation')
                 : event.start >= +day.start && getCurrentWorkingLocation(workingLocations, event.start)?.type === 'officeLocation';
             if (inOffice) event.missingRoom = true;
         }

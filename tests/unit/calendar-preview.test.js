@@ -6,7 +6,7 @@ import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalenda
 import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
     CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
-import { HOUR, getCurrentWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
+import { HOUR, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
 const callback = calendarRedirectUrl('abcdefghijklmnopabcdefghijklmnop');
 const state = 'local-fixture-state';
@@ -89,11 +89,15 @@ test('Calendar day uses local midnights through DST changes', () => {
     const original = process.env.TZ;
     process.env.TZ = 'America/New_York';
     try {
-        const spring = getLocalCalendarDay(new Date(2026, 2, 8, 12));
-        const fall = getLocalCalendarDay(new Date(2026, 10, 1, 12));
+        const spring = getLocalCalendarDay(new Date(2026, 2, 7, 12), 1);
+        const fall = getLocalCalendarDay(new Date(2026, 10, 2, 12), -1);
         assert.equal(spring.date, '2026-03-08');
         assert.equal((spring.end - spring.start) / HOUR, 23);
+        assert.equal(spring.start.toISOString(), '2026-03-08T05:00:00.000Z');
+        assert.equal(spring.end.toISOString(), '2026-03-09T04:00:00.000Z');
         assert.equal((fall.end - fall.start) / HOUR, 25);
+        assert.equal(fall.start.toISOString(), '2026-11-01T04:00:00.000Z');
+        assert.equal(fall.end.toISOString(), '2026-11-02T05:00:00.000Z');
     } finally {
         if (original === undefined) delete process.env.TZ;
         else process.env.TZ = original;
@@ -112,7 +116,7 @@ test('Calendar half-hour labels follow elapsed time across DST gaps and repeated
     const preview = {
         date: {}, events: null,
         hours: { replaceChildren(...children) { this.slots = children.slice(0, -1); } },
-        renderEvents() {}, updateNow() {}
+        renderDayLabel() {}, renderEvents() {}, updateNow() {}
     };
     for (const { date, count, transitionHours } of [
         { date: new Date(2026, 2, 8, 12), count: 46, transitionHours: [1, 1, 3, 3] },
@@ -146,8 +150,8 @@ test('Calendar blocks clip across midnight and use separate columns for overlaps
     ]);
 });
 
-test('Calendar events query requests only today and keeps events regardless of unsolicited attendee status', async t => {
-    const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
+test('Calendar events query requests only the selected local date and keeps events regardless of unsolicited attendee status', async t => {
+    const day = getLocalCalendarDay(new Date(2026, 10, 16, 12), 2);
     const requests = [];
     t.mock.method(globalThis, 'fetch', async (url, options) => {
         requests.push({ url: new URL(url), options });
@@ -414,6 +418,19 @@ test('Working location precedence uses one-off status, later start, shorter dura
     assert.equal(getCurrentWorkingLocation([start, finish], end), null);
 });
 
+test('A selected date shows a working location only when it is consistent through the whole local day', () => {
+    const day = getLocalCalendarDay(new Date(2026, 10, 18, 12), -1);
+    const office = { type: 'officeLocation', label: 'Fixture office' };
+    const booked = { ...office, allDay: true, start: +day.start, end: +day.end };
+    const changeStart = +day.start + 8 * HOUR;
+    const changeEnd = changeStart + HOUR;
+    const change = { ...office, allDay: false, start: changeStart, end: changeEnd };
+    assert.deepEqual(getDayWorkingLocation([booked, change], day), office);
+    assert.equal(getDayWorkingLocation([booked, { ...change, label: 'Other office' }], day), null);
+    assert.equal(getDayWorkingLocation([booked, { ...change, type: 'homeOffice', label: 'Home' }], day), null);
+    assert.equal(getDayWorkingLocation([change], day), null);
+});
+
 test('Working locations do not consume the ordinary event budget, including with Hide event titles', async t => {
     const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
     const dates = { start: { date: day.date }, end: { date: '2026-11-19' } };
@@ -470,8 +487,9 @@ test('A failed Calendar settings open preserves consent for visible sign-in', as
     globalThis.chrome = { runtime: { getURL: path => `chrome-extension://fixture/${path}` } };
     t.after(() => { delete globalThis.document; delete globalThis.chrome; });
     const preview = Object.assign(Object.create(CalendarPreview.prototype), {
-        anchor: {}, card: { contains: () => false, classList: { toggle() {} } },
-        headerTitle: {}, date: {}, source: {}, statusTitle: {}, status: {}, settings: {}, settingsError: { hidden: true },
+        anchor: {}, card: { style: {}, contains: () => false, classList: { toggle() {} } },
+        headerTitle: {}, date: {}, dayNavigation: {}, source: {}, statusRegion: {}, statusTitle: {}, status: {}, settings: {},
+        settingsError: { hidden: true },
         schedule: {}, allDay: {}, allDayRow: {}, signIn: {}, refresh: {}, footer: {},
         openTab: t.mock.fn(async () => { throw new Error('Fixture tab open failed'); }),
         close: t.mock.fn()
@@ -479,7 +497,7 @@ test('A failed Calendar settings open preserves consent for visible sign-in', as
     preview.setLoadState('disconnected');
     const consent = preview.status.textContent;
     assert.match(consent, /read-only.*events.*calendars you own/i);
-    assert.match(consent, /today.*primary calendar/i);
+    assert.match(consent, /primary calendar.*three days of today/i);
     await preview.openSettings();
     assert.equal(preview.openTab.mock.callCount(), 1);
     assert.equal(preview.close.mock.callCount(), 0);
@@ -524,9 +542,10 @@ function previewLoadFixture(t, { expiresAt = Date.now() + 600_000, readPreferenc
     Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_key, callback) => callback() } });
     // Exercise the real load path without constructing a DOM or running the preview's 15s clock.
     const preview = Object.assign(Object.create(CalendarPreview.prototype), {
-        anchor: { setAttribute() {} }, card: {}, settingsError: {}, day, cache: null, setLoadState: t.mock.fn(),
+        anchor: { setAttribute() {} }, card: { style: {} }, settingsError: {}, day, today: day, dayOffset: 0,
+        cache: null, setLoadState: t.mock.fn(),
         showResults: t.mock.fn(), renderEvents: t.mock.fn(), setFetching: t.mock.fn(),
-        renderDay(today) { this.day = today; }
+        renderDay(day, offset = 0) { this.day = day; this.dayOffset = offset; }
     });
     t.after(() => {
         delete globalThis.chrome;
@@ -756,6 +775,38 @@ test('A transient refresh failure preserves only a verified cache; authorization
         assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
     }
     assert.equal(fetch.mock.callCount(), 8);
+});
+
+test('Local midnight cancels an off-day request and discards the older Today cache without fetching', async t => {
+    const now = new Date(2026, 10, 18, 23, 59);
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const { preview, day } = previewLoadFixture(t, { expiresAt: +now + HOUR });
+    const started = Promise.withResolvers();
+    const result = Promise.withResolvers();
+    const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+        if (fetch.mock.callCount() === 0) return fixtureCalendarResponse(day, 'Cached Today schedule');
+        started.resolve(signal);
+        return result.promise;
+    });
+    await preview.load();
+    assert.equal(preview.cache.events[0].title, 'Cached Today schedule');
+    const loading = preview.selectCalendarDay(2);
+    const signal = await waitForLoadGate(started.promise, loading);
+    const otherDay = preview.day;
+    assert.equal(preview.dayOffset, 2);
+    preview.showResults.mock.resetCalls();
+
+    t.mock.timers.setTime(+day.end);
+    preview.tick();
+    assert.equal(signal.aborted, true);
+    assert.equal(preview.cache, null);
+    assert.equal(preview.day.date, '2026-11-19');
+    assert.equal(preview.dayOffset, 0);
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'stale');
+    result.resolve(fixtureCalendarResponse(otherDay));
+    await loading;
+    assert.equal(fetch.mock.callCount(), 2);
+    assert.equal(preview.showResults.mock.callCount(), 0);
 });
 
 test('The open clock fades timed events at their actual end and invalidates at midnight without fetching', async t => {

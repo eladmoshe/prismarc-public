@@ -3,7 +3,7 @@ import {
     CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences
 } from './calendar-config.js';
 import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
-import { getCurrentWorkingLocation, getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
+import { CALENDAR_DAY_LIMIT, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
 const HALF_HOUR = HOUR / 2;
 const MIN_EVENT_BLOCK_HEIGHT = 4;
@@ -21,7 +21,7 @@ const TOOLTIP_MARGIN = 8;
 const TOOLTIP_SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown']);
 const TOOLTIP_SCROLL_STEP = 24;
 const MISSING_ROOM_LABEL = 'No room assigned';
-const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab. PrismArc remembers your choice on this device until you disconnect.';
+const CONSENT_NOTICE = 'Google’s read-only permission covers events on calendars you own. PrismArc reads the chosen account’s primary calendar one day at a time, within three days of today. The account you choose may differ from the pinned tab’s account. PrismArc remembers your choice on this device until you disconnect.';
 
 async function readCalendarScope() {
     const clientId = await getCalendarClient();
@@ -71,10 +71,23 @@ export class CalendarPreview {
         this.card.hidden = true;
         this.card.innerHTML = `
             <header class="calendar-preview-header">
-                <div>
+                <div class="calendar-preview-heading">
                     <h2>Google Calendar</h2>
-                    <time class="calendar-preview-date" hidden></time>
+                    <time class="calendar-preview-date" aria-live="polite" aria-atomic="true" hidden></time>
                     <p class="calendar-preview-source" hidden>Primary Google Calendar</p>
+                </div>
+                <div class="calendar-preview-day-navigation" role="group" aria-label="Calendar date" hidden>
+                    <button type="button" class="calendar-preview-previous-day calendar-preview-day-arrow"
+                        title="Previous day" aria-label="Previous day" aria-keyshortcuts="ArrowLeft">
+                        <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"
+                            stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 4.25-3.75 3.75 3.75 3.75"/></svg>
+                    </button>
+                    <button type="button" class="calendar-preview-today" title="Go to today and scroll to the current time">Today</button>
+                    <button type="button" class="calendar-preview-next-day calendar-preview-day-arrow"
+                        title="Next day" aria-label="Next day" aria-keyshortcuts="ArrowRight">
+                        <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"
+                            stroke-linecap="round" stroke-linejoin="round"><path d="m6.5 4.25 3.75 3.75-3.75 3.75"/></svg>
+                    </button>
                 </div>
                 <div class="calendar-preview-actions">
                     <button type="button" class="calendar-preview-refresh" title="Refresh" aria-label="Refresh" hidden>
@@ -93,10 +106,12 @@ export class CalendarPreview {
                 </div>
             </header>
             <p class="calendar-preview-refresh-status" role="status"></p>
-            <div class="calendar-preview-status" role="status">
-                <h3 hidden></h3>
-                <p id="calendarPreviewDescription"></p>
-                <p class="calendar-preview-settings-error" hidden></p>
+            <div class="calendar-preview-status" role="group" aria-label="Calendar status" tabindex="-1">
+                <div role="status">
+                    <h3 hidden></h3>
+                    <p class="calendar-preview-settings-error" hidden></p>
+                    <p id="calendarPreviewDescription"></p>
+                </div>
             </div>
             <div class="calendar-preview-working-location" hidden>
                 <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
@@ -150,8 +165,12 @@ export class CalendarPreview {
         const find = selector => this.card.querySelector(selector);
         this.headerTitle = find('h2');
         this.date = find('.calendar-preview-date');
+        this.dayNavigation = find('.calendar-preview-day-navigation');
+        this.previousDay = find('.calendar-preview-previous-day');
+        this.nextDay = find('.calendar-preview-next-day');
         this.source = find('.calendar-preview-source');
-        this.statusTitle = find('.calendar-preview-status h3');
+        this.statusRegion = find('.calendar-preview-status');
+        this.statusTitle = this.statusRegion.querySelector('h3');
         this.status = find('#calendarPreviewDescription');
         this.settingsError = find('.calendar-preview-settings-error');
         this.workingLocationRow = find('.calendar-preview-working-location');
@@ -183,6 +202,10 @@ export class CalendarPreview {
         this.refresh.addEventListener('click', () => {
             if (!this.refresh.hasAttribute('data-fetching')) this.load();
         });
+        this.previousDay.addEventListener('click', () => this.selectCalendarDay(this.dayOffset - 1));
+        this.nextDay.addEventListener('click', () => this.selectCalendarDay(this.dayOffset + 1));
+        find('.calendar-preview-today').addEventListener('click', () => this.selectCalendarDay(0, { centerNow: true }));
+        this.card.addEventListener('keydown', event => this.navigateDateByKey(event));
         this.card.addEventListener('scroll', event => {
             if (!this.tooltip.contains(event.target)) this.queueEventTooltipPosition();
         }, true);
@@ -343,13 +366,27 @@ export class CalendarPreview {
         }
     }
 
+    navigateDateByKey(event) {
+        if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            this.dayNavigation.hidden || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+        const target = event.target;
+        if (target !== this.card && target !== this.schedule && !this.dayNavigation.contains(target) &&
+            !target.matches('.calendar-preview-event, .calendar-preview-all-day li')) return;
+        if (window.getSelection()?.type === 'Range') return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.selectCalendarDay(this.dayOffset + (event.key === 'ArrowLeft' ? -1 : 1));
+    }
+
     open(anchor) {
         if (!anchor.isConnected || !anchor.matches(PREVIEW_SELECTOR)) return;
         this.close();
         this.anchor = anchor;
         this.position();
         if (!this.anchor) return;
-        this.renderDay();
+        this.today = getLocalCalendarDay(new Date(Date.now()));
+        this.centerNow = false;
+        this.renderDay(this.today);
         if (this.connecting) this.setLoadState('connecting');
         else {
             // Most local scope checks finish before the first frame. Keep the status available
@@ -363,13 +400,10 @@ export class CalendarPreview {
     tick() {
         const now = Date.now();
         if (this.expiresAt && this.expiresAt <= now) this.showExpiredSession(this.sessionId);
-        const today = getLocalCalendarDay(new Date(now));
-        if (this.day.key !== today.key) {
-            this.rollDay(today);
-            if (this.expiresAt) {
-                this.cancelLoad();
-                this.setLoadState('stale');
-            }
+        if (this.syncToday(now)) {
+            const hadAccess = this.expiresAt || this.loadAbort;
+            this.cancelLoad();
+            if (hadAccess) this.setLoadState('stale');
         } else {
             this.updateNow(now);
         }
@@ -385,9 +419,9 @@ export class CalendarPreview {
             return;
         }
         this.focusOnReveal = false;
-        if (this.cache && this.schedulePositioned && !this.schedule.hidden) this.cache.scrollTop = this.schedule.scrollTop;
+        this.rememberTodayScroll();
         const animateExit = animate && !this.card.hidden && !document.hidden && canAnimate(this.card) &&
-            Date.now() + CARD_EXIT_DEADLINE_MS < Math.min(this.day ? +this.day.end : Infinity, this.expiresAt ?? Infinity);
+            Date.now() + CARD_EXIT_DEADLINE_MS < Math.min(this.today ? +this.today.end : Infinity, this.expiresAt ?? Infinity);
         this.cancelLoad();
         this.anchor.setAttribute('aria-expanded', 'false');
         this.anchor = null;
@@ -411,11 +445,15 @@ export class CalendarPreview {
     hideCard() {
         clearTimeout(this.closeTimer);
         this.card.hidden = true;
+        this.card.style.height = '';
         this.cardMotion?.cancel();
         this.cardMotion = null;
         this.heightMotion?.cancel();
         this.settingsError.hidden = true;
         this.renderEvents();
+        this.day = this.today;
+        this.dayOffset = 0;
+        this.centerNow = false;
     }
 
     revealCard() {
@@ -460,12 +498,40 @@ export class CalendarPreview {
         this.refresh.toggleAttribute('data-fetching', fetching);
         this.refresh.setAttribute('aria-disabled', String(fetching));
         this.schedule.setAttribute('aria-busy', String(fetching));
-        this.refreshStatus.textContent = fetching && cached ? 'Refreshing today’s events…' : '';
+        this.refreshStatus.textContent = fetching && cached ? 'Refreshing events…' : '';
     }
 
     clearCache() {
         clearTimeout(this.cacheTimer);
         this.cache = null;
+    }
+
+    rememberTodayScroll() {
+        if (!this.dayOffset && this.cache && this.schedulePositioned && !this.schedule.hidden) {
+            this.cache.scrollTop = this.schedule.scrollTop;
+        }
+    }
+
+    selectCalendarDay(offset, { centerNow = false } = {}) {
+        if (!this.anchor || this.connecting || !Number.isInteger(offset) || Math.abs(offset) > CALENDAR_DAY_LIMIT) return;
+        const rolled = this.syncToday();
+        if (offset === this.dayOffset && !rolled) {
+            if (centerNow && offset === 0) {
+                this.centerNow = true;
+                this.clearEventTooltip();
+                if (this.schedule.hidden && !this.loadAbort && this.loadState !== 'empty') return this.load();
+                this.positionSchedule();
+            }
+            return;
+        }
+        this.cancelLoad();
+        this.rememberTodayScroll();
+        this.centerNow = centerNow && offset === 0;
+        // Keep the header in place while a preview above its Favorite loads another date.
+        if (this.card.style.top === 'auto') this.card.style.height = `${this.card.offsetHeight}px`;
+        this.renderDay(offset === 0 ? this.today : getLocalCalendarDay(this.today.start, offset), offset);
+        this.setLoadState('loading');
+        return this.load();
     }
 
     position() {
@@ -493,10 +559,10 @@ export class CalendarPreview {
         this.positionEventTooltip();
     }
 
-    renderDay(day = getLocalCalendarDay()) {
+    renderDay(day = getLocalCalendarDay(), offset = 0) {
         this.day = day;
-        this.date.dateTime = this.day.date;
-        this.date.textContent = this.day.start.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+        this.dayOffset = offset;
+        this.renderDayLabel();
         const rows = [];
         const formatTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
         // Step through actual local-day instants so DST gaps and repeated times stay aligned with events.
@@ -516,14 +582,18 @@ export class CalendarPreview {
     }
 
     updateNow(now = Date.now()) {
-        this.nowMarker.title = `Now · ${new Date(now).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
-        this.nowMarker.style.top = `calc(var(--calendar-hour) * ${(now - this.day.start) / HOUR})`;
+        this.nowMarker.hidden = Boolean(this.dayOffset);
+        if (!this.dayOffset) {
+            this.nowMarker.title = `Now · ${new Date(now).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+            this.nowMarker.style.top = `calc(var(--calendar-hour) * ${(now - this.day.start) / HOUR})`;
+            this.updateWorkingLocation(now);
+        }
         this.updateFinishedEvents(now);
-        this.updateWorkingLocation(now);
     }
 
     updateWorkingLocation(now = Date.now()) {
-        const location = getCurrentWorkingLocation(this.workingLocations, now);
+        const location = this.dayOffset ? getDayWorkingLocation(this.workingLocations ?? [], this.day)
+            : getCurrentWorkingLocation(this.workingLocations, now);
         if (location?.type === this.currentWorkingLocation?.type && location?.label === this.currentWorkingLocation?.label) return;
         this.currentWorkingLocation = location;
         this.workingLocationRow.hidden = !location;
@@ -737,9 +807,22 @@ export class CalendarPreview {
         this.tooltip.classList.toggle('calendar-preview-tooltip-below', !placeAbove);
     }
 
+    renderDayLabel() {
+        this.date.dateTime = this.day.date;
+        const label = this.day.start.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+        this.date.textContent = label;
+        this.schedule.setAttribute('aria-label', this.dayOffset === 0 ? 'Today’s schedule, local time' : `Schedule for ${label}, local time`);
+        this.previousDay.setAttribute('aria-disabled', String(this.dayOffset === -CALENDAR_DAY_LIMIT));
+        this.nextDay.setAttribute('aria-disabled', String(this.dayOffset === CALENDAR_DAY_LIMIT));
+    }
+
     setLoadState(state, message = '') {
         clearTimeout(this.scopeNoticeTimer);
-        if (this.loadState !== state) this.heightMotion?.cancel();
+        if (this.loadState !== state) {
+            this.heightMotion?.cancel();
+            this.statusRegion.scrollTop = 0;
+        }
+        if (state !== 'loading' && this.card.style.height) this.card.style.height = '';
         this.loadState = state;
         const active = document.activeElement;
         const [title, description] = ({
@@ -748,31 +831,34 @@ export class CalendarPreview {
             disconnected: ['Connect your calendar', ''],
             connecting: ['', 'Waiting for Google sign-in…'],
             'sign-in-error': ['Sign-in did not complete', 'Try again to connect your calendar.'],
-            loading: ['', 'Loading today’s events…'],
+            loading: ['', 'Loading events…'],
             renewable: ['Refresh your calendar', 'Refresh to renew access to your saved calendar.'],
             expired: ['Reconnect your calendar', 'Calendar access expired. Sign in again to see your events.'],
-            empty: ['No events today', ''],
+            empty: [this.dayOffset === 0 ? 'No events today' : 'No events this day', ''],
             partial: ['Some events may be unavailable', 'Refresh to try loading your calendar again.'],
-            'declined-changed': ['Declined event setting updated', 'Refresh to see today’s events with this setting.'],
-            'access-changed': ['', 'Calendar access changed. Refresh to see today’s events.'],
-            'privacy-changed': ['Event title setting updated', 'Refresh to see today’s events with this setting.'],
+            'declined-changed': ['Declined event setting updated', 'Refresh to see events with this setting.'],
+            'access-changed': ['', 'Calendar access changed. Refresh to see events.'],
+            'privacy-changed': ['Event title setting updated', 'Refresh to see events with this setting.'],
             stale: ['', 'It’s a new day. Refresh to see events.'],
             error: ['Calendar is unavailable', 'Refresh to try again.']
         })[state] || [];
         const hasResults = ['connected', 'empty', 'partial'].includes(state);
         const showTimeline = state === 'connected';
         const canSignIn = ['disconnected', 'sign-in-error', 'expired'].includes(state);
+        const canRefresh = hasResults || ['loading', 'renewable', 'stale', 'error', 'privacy-changed', 'declined-changed', 'access-changed'].includes(state);
+        const canNavigate = canRefresh && state !== 'renewable';
 
         this.card.classList.toggle('calendar-preview-timeline', showTimeline);
-        this.headerTitle.textContent = hasResults ? 'Today' : 'Google Calendar';
-        this.date.hidden = !hasResults;
-        this.source.hidden = !hasResults;
+        this.headerTitle.textContent = canNavigate && this.dayOffset === 0 ? 'Today' : 'Google Calendar';
+        this.date.hidden = !canNavigate;
+        this.source.hidden = !canNavigate;
+        this.dayNavigation.hidden = !canNavigate;
+        this.statusRegion.tabIndex = canSignIn ? 0 : -1;
         this.statusTitle.textContent = title || '';
         this.statusTitle.hidden = !title;
         this.status.textContent = [message || description, canSignIn && CONSENT_NOTICE,
             canSignIn && CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && CALENDAR_ROOM_WARNINGS_DISCLOSURE].filter(Boolean).join(' ');
         this.canChangeSetup = !BUNDLED_CALENDAR_CLIENT_ID && ['disconnected', 'sign-in-error'].includes(state);
-        const canRefresh = hasResults || ['loading', 'renewable', 'stale', 'error', 'privacy-changed', 'declined-changed', 'access-changed'].includes(state);
         this.settings.hidden = !canRefresh && !canSignIn && state !== 'setup';
         this.schedule.hidden = !showTimeline;
         this.allDayRow.hidden = !showTimeline || !this.allDay.childElementCount;
@@ -787,7 +873,16 @@ export class CalendarPreview {
 
     rollDay(today) {
         this.clearCache();
+        this.today = today;
+        this.centerNow = false;
         this.renderDay(today);
+    }
+
+    syncToday(now = Date.now()) {
+        const today = getLocalCalendarDay(new Date(now));
+        if (today.key === (this.today ??= this.day)?.key) return false;
+        this.rollDay(today);
+        return true;
     }
 
     showExpiredSession(id, canRenew = this.canRenew) {
@@ -816,18 +911,17 @@ export class CalendarPreview {
             this.showExpiredSession(session.id);
             return false;
         }
-        const today = getLocalCalendarDay(new Date(now));
-        if (day === this.day && day.key === today.key) return true;
-        if (this.day.key !== today.key) this.rollDay(today);
-        this.setLoadState('stale');
-        return false;
+        if (this.syncToday(now)) {
+            this.setLoadState('stale');
+            return false;
+        }
+        return day === this.day;
     }
 
     async load({ allowFetch = true, changedState = 'access-changed', rejectedId } = {}) {
         if (!this.anchor || this.connecting) return;
         this.cancelLoad();
-        const today = getLocalCalendarDay(new Date(Date.now()));
-        if (this.day.key !== today.key) this.rollDay(today);
+        this.syncToday();
         const day = this.day;
         const abort = this.loadAbort = new AbortController();
         const isCurrent = () => this.loadAbort === abort;
@@ -866,10 +960,10 @@ export class CalendarPreview {
                 return;
             }
             const key = calendarScopeKey(day, scope);
+            if (this.cache && this.cache.key !== calendarScopeKey(this.today, scope)) this.clearCache();
             const cached = this.cache?.key === key ? this.cache : null;
             if (cached) this.showResults(cached);
             else {
-                this.clearCache();
                 this.renderEvents();
                 this.setLoadState('loading');
             }
@@ -903,18 +997,23 @@ export class CalendarPreview {
                 }
                 else if (error?.code === 'forbidden') this.showLoadError('Google denied access. Check your account and try again.');
                 else if (cached) this.showResults(cached, 'Could not refresh. Showing the last loaded schedule.');
-                else this.showLoadError();
+                else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
                 return;
             }
 
-            this.clearCache();
-            this.cache = { ...result, key, hideTitles: scope.preferences.hideTitles };
-            this.cacheTimer = setTimeout(() => {
+            const snapshot = { ...result, key, hideTitles: scope.preferences.hideTitles };
+            if (day.key === this.today.key) {
+                this.rememberTodayScroll();
+                snapshot.scrollTop = this.cache?.scrollTop;
                 this.clearCache();
-                if (this.anchor) this.tick();
-                else if (this.isClosing()) this.hideCard();
-            }, Math.max(0, Math.min(+day.end, current.session.expiresAt) - Date.now()));
-            this.showResults(this.cache);
+                this.cache = snapshot;
+                this.cacheTimer = setTimeout(() => {
+                    this.clearCache();
+                    if (this.anchor) this.tick();
+                    else if (this.isClosing()) this.hideCard();
+                }, Math.max(0, Math.min(+day.end, current.session.expiresAt) - Date.now()));
+            }
+            this.showResults(snapshot);
         } catch {
             if (isCurrent()) this.showLoadError();
         } finally {
@@ -922,10 +1021,24 @@ export class CalendarPreview {
         }
     }
 
-    showLoadError(message) {
-        this.clearCache();
+    showLoadError(message, { keepTodayCache = false } = {}) {
+        if (!keepTodayCache) this.clearCache();
         this.renderEvents();
         this.setLoadState('error', message);
+    }
+
+    positionSchedule(scrollTop) {
+        if (this.schedule.hidden || (this.schedulePositioned && !this.centerNow)) return;
+        const hourHeight = 2 * this.hours.firstElementChild.offsetHeight;
+        const focusTime = this.dayOffset
+            ? Math.min(...this.displayedEvents.map(event => event.start ?? Infinity))
+            : Date.now();
+        const hour = Number.isFinite(focusTime) ? (focusTime - this.day.start) / HOUR : 0;
+        this.schedule.scrollTop = this.centerNow
+            ? Math.max(0, hour * hourHeight - this.schedule.clientHeight / 2)
+            : scrollTop ?? Math.max(0, (Math.floor(hour) - 1) * hourHeight);
+        this.schedulePositioned = true;
+        this.centerNow = false;
     }
 
     showResults({ events, workingLocations = [], partial, hideTitles, scrollTop }, message = '') {
@@ -944,7 +1057,7 @@ export class CalendarPreview {
                 old.start === event.start && old.end === event.end && old.location === event.location &&
                 old.zoomUrl === event.zoomUrl && old.missingRoom === event.missingRoom;
         }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles);
-        this.workingLocations = hideTitles ? [] : workingLocations;
+        this.workingLocations = hideTitles || (this.dayOffset && partial) ? [] : workingLocations;
         this.updateWorkingLocation();
         if (!events.length) {
             this.setLoadState(partial ? 'partial' : 'empty', message);
@@ -952,12 +1065,7 @@ export class CalendarPreview {
         }
 
         this.setLoadState('connected', message || (partial ? 'More events may be available.' : ''));
-        if (!this.schedulePositioned) {
-            const hour = Math.floor((Date.now() - this.day.start) / HOUR);
-            const hourHeight = 2 * this.hours.firstElementChild.offsetHeight;
-            this.schedule.scrollTop = scrollTop ?? Math.max(0, (hour - 1) * hourHeight);
-            this.schedulePositioned = true;
-        }
+        this.positionSchedule(scrollTop);
         if (resizing) {
             if (previousWorkingLocationHeight === this.workingLocationRow.offsetHeight &&
                 previousAllDayHeight === this.allDayRow.offsetHeight && previousStatusHeight === this.status.offsetHeight) return;
@@ -1006,6 +1114,7 @@ export class CalendarPreview {
             if (this.anchor === anchor) {
                 this.settingsError.hidden = false;
                 this.settingsError.textContent = 'Could not open Calendar settings. Try again.';
+                this.statusRegion.scrollTop = 0;
             }
         } finally {
             this.settings.disabled = false;
