@@ -10,6 +10,14 @@
     --calendar-accent-ink: #17485e;
     --calendar-button: #eef2f7;
     --calendar-hover: #e0e7f0;
+    --calendar-zoom-fill: #eaf2ff;
+    --calendar-zoom-edge: #9ebdf0;
+    --calendar-zoom-ink: #16499e;
+    --calendar-zoom-hover: #1957bd;
+    --calendar-zoom-active: #124496;
+    --calendar-zoom-hover-ink: #fff;
+    --calendar-zoom-icon-size: 24px;
+    --calendar-zoom-label-size: 54px;
     --calendar-now: #c52252;
     --calendar-default-event-color: #45bfc3;
     --calendar-event-base: #f3faff;
@@ -112,28 +120,45 @@
 .calendar-preview button:hover { background: var(--calendar-hover); }
 .calendar-preview .calendar-preview-zoom {
     position: absolute;
-    inset-block-start: 0;
-    inset-inline-end: 0;
-    display: grid;
-    place-items: center;
+    inset-block-start: min(4px, 10%);
+    inset-inline-end: min(4px, 8%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
     visibility: hidden;
-    width: min(24px, 100%);
-    height: min(24px, 100%);
+    inline-size: min(var(--calendar-zoom-icon-size), 84%);
+    block-size: min(24px, 80%);
     min-height: 0;
     padding: 0;
     border: 0;
-    background: var(--calendar-block-fill);
-    color: var(--calendar-accent-ink);
+    border-radius: 6px;
+    background: var(--calendar-zoom-fill);
+    color: var(--calendar-zoom-ink);
+    box-shadow: inset 0 0 0 1px var(--calendar-zoom-edge);
+    font: 650 11px/1 system-ui, sans-serif;
 }
+
 .calendar-preview :is(:hover, :focus-within) > .calendar-preview-zoom { visibility: visible; }
-.calendar-preview .calendar-preview-zoom:is(:hover, :focus-visible) { background: var(--calendar-accent-fill); }
+.calendar-preview .calendar-preview-zoom:hover {
+    background: var(--calendar-zoom-hover);
+    color: var(--calendar-zoom-hover-ink);
+    box-shadow: none;
+}
+.calendar-preview .calendar-preview-zoom:active { background: var(--calendar-zoom-active); }
+.calendar-preview .calendar-preview-zoom:focus-visible { outline-color: currentColor; }
+
 .calendar-preview-zoom::before {
     content: '';
-    width: min(15px, 85%);
-    height: min(15px, 85%);
+    flex: none;
+    inline-size: min(14px, 76%);
+    block-size: min(14px, 76%);
     background: currentColor;
     mask: url('./assets/calendar-video.png') center / contain no-repeat;
 }
+
+.calendar-preview-zoom-label { display: none; }
+
 .calendar-preview button:disabled { opacity: .55; cursor: default; }
 .calendar-preview:focus-visible,
 .calendar-preview button:focus-visible,
@@ -164,6 +189,7 @@
 @media (prefers-reduced-motion: no-preference) {
     .calendar-preview-refresh[data-fetching] svg { animation: calendar-preview-refresh-spin .9s linear infinite; }
     .calendar-preview-tooltip:not([hidden]) { animation: calendar-preview-tooltip-reveal 110ms ease-out; }
+    .calendar-preview .calendar-preview-zoom { transition: background-color 120ms ease, color 120ms ease; }
 }
 @keyframes calendar-preview-refresh-spin { to { transform: rotate(1turn); } }
 @keyframes calendar-preview-tooltip-reveal { from { opacity: 0; } }
@@ -398,11 +424,19 @@
     white-space: nowrap;
 }
 
-.calendar-preview-event:has(> .calendar-preview-zoom):is(:hover, :focus-within) .calendar-preview-event-title {
-    margin-inline-end: 25px;
+.calendar-preview-event:has(> .calendar-preview-zoom):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
+    margin-inline-end: min(calc(var(--calendar-zoom-icon-size) + 7px), 94%);
 }
 .calendar-preview-all-day li:has(> .calendar-preview-zoom) {
-    padding-inline-end: 25px;
+    padding-inline-end: calc(var(--calendar-zoom-icon-size) + 7px);
+}
+
+@container (min-width: 148px) and (min-height: 36px) {
+    .calendar-preview .calendar-preview-event > .calendar-preview-zoom { inline-size: var(--calendar-zoom-label-size); }
+    .calendar-preview-event .calendar-preview-zoom-label { display: inline; }
+    .calendar-preview-event:has(> .calendar-preview-zoom):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
+        margin-inline-end: calc(var(--calendar-zoom-label-size) + 7px);
+    }
 }
 
 .calendar-preview-tooltip {
@@ -517,6 +551,12 @@
     --calendar-accent-ink: #d6f3ff;
     --calendar-button: #252933;
     --calendar-hover: #343a48;
+    --calendar-zoom-fill: #233a62;
+    --calendar-zoom-edge: #638bc6;
+    --calendar-zoom-ink: #dceaff;
+    --calendar-zoom-hover: #a6c6ff;
+    --calendar-zoom-active: #8fb5f5;
+    --calendar-zoom-hover-ink: #122f5a;
     --calendar-now: #ff81a4;
     --calendar-default-event-color: #4db0b3;
     --calendar-event-base: #222a32;
@@ -556,6 +596,16 @@
     .calendar-preview-tooltip, .calendar-preview-tooltip::before { border-color: CanvasText; }
     .calendar-preview-tooltip::after { border-color: Highlight; }
     .calendar-preview-event-finished { opacity: 1; }
+    .calendar-preview .calendar-preview-zoom {
+        forced-color-adjust: none;
+        background: ButtonFace;
+        color: ButtonText;
+        box-shadow: inset 0 0 0 1px ButtonText;
+    }
+    .calendar-preview .calendar-preview-zoom:is(:hover, :active) {
+        background: Highlight;
+        color: HighlightText;
+    }
     .calendar-preview-now,
     .calendar-preview-now::before {
         border-color: Canvas;

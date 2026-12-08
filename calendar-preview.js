@@ -636,6 +636,13 @@ export class CalendarPreview {
         button.className = 'calendar-preview-zoom';
         button.title = 'Join on Zoom';
         button.setAttribute('aria-label', `Join ${title} on Zoom`);
+        if (item.classList.contains('calendar-preview-event')) {
+            const label = document.createElement('span');
+            label.className = 'calendar-preview-zoom-label';
+            label.textContent = 'Join';
+            label.setAttribute('aria-hidden', 'true');
+            button.append(label);
+        }
         button.addEventListener('click', async () => {
             if (!this.anchor || !button.isConnected || button.disabled) return;
             button.disabled = true;
