@@ -743,6 +743,78 @@ test('Air Traffic routes a replacement tab after a native prerender swap', async
     assert.equal(ownerOf(local.spaces, 1), undefined);
     assert.equal(ownerOf(local.spaces, 9).id, 'b');
 });
+
+test('a native replacement keeps its Space and order when a snapshot sees the swap first', async () => {
+    tabs.push({ ...tabs[0], id: 3, index: 2 });
+    local.spaces[0].temporaryTabs.push(3);
+    session.activeSpaces = { 1: 'a' };
+    const store = new SpaceStore();
+    store.install();
+    const before = await store.dispatch({ action: 'get' });
+    const after = structuredClone(before);
+    after[0].temporaryTabs = [3];
+    after[1].temporaryTabs = [1, 2];
+    after[1].lastTab = 1;
+
+    const nativeQuery = chrome.tabs.query;
+    const reached = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    chrome.tabs.query = async query => {
+        reached.resolve();
+        await resume.promise;
+        return nativeQuery(query);
+    };
+    const move = store.dispatch({ action: 'patch', before, after });
+    await reached.promise;
+    const snapshot = store.run(() => store.persist());
+    tabs[0] = { ...tabs[0], id: 9, active: true, url: 'https://one.test/prerender' };
+    chrome.tabs.onReplaced.emit(9, 1);
+    resume.resolve();
+    await move;
+    await snapshot;
+    await store.run(() => store.persist());
+
+    assert.deepEqual(local.spaces[0].temporaryTabs, [3]);
+    assert.deepEqual(local.spaces[1].temporaryTabs, [9, 2]);
+    assert.equal(local.spaces[1].lastTab, 9);
+    assert.equal(session.activeSpaces[1], 'a');
+});
+
+for (const closeFirst of [false, true]) {
+    test(`queued tab replacements preserve sidebar order with ${closeFirst ? 'an earlier close' : 'reverse event order'}`, async () => {
+        tabs.push({ ...tabs[0], id: 3, index: 2 }, { ...tabs[0], id: 4, index: 3 });
+        local.spaces[0].temporaryTabs = [1, 3, 4];
+        const store = new SpaceStore();
+        store.install();
+        await store.dispatch({ action: 'get' });
+
+        const nativeQuery = chrome.tabs.query;
+        const reached = Promise.withResolvers();
+        const resume = Promise.withResolvers();
+        chrome.tabs.query = async query => {
+            reached.resolve();
+            await resume.promise;
+            return nativeQuery(query);
+        };
+        const snapshot = store.run(() => store.persist());
+        await reached.promise;
+        tabs[2] = { ...tabs[2], id: 10 };
+        if (closeFirst) {
+            tabs.shift();
+            chrome.tabs.onRemoved.emit(1, { windowId: 1, isWindowClosing: false });
+        } else {
+            tabs[0] = { ...tabs[0], id: 9 };
+        }
+        chrome.tabs.onReplaced.emit(10, 3);
+        if (!closeFirst) chrome.tabs.onReplaced.emit(9, 1);
+        resume.resolve();
+        await snapshot;
+        await store.run(() => store.persist());
+
+        assert.deepEqual(local.spaces[0].temporaryTabs, closeFirst ? [10, 4] : [9, 10, 4]);
+    });
+}
+
 test('independent default ignores group identity and order and retains empty spaces', async () => {
     tabs[0].groupId = 99; tabs.reverse();
     const store = new SpaceStore();

@@ -114,6 +114,7 @@ let spaceSwipe;
 let defaultSpaceName = 'Home';
 let showAllOpenTabsInCollapsedFolders = false;
 let activeChromeTabId = null;
+let activeOwnerBeforeReplacement;
 const selectedTabIds = new Set();
 let selectionRevision = 0;
 let selectionAnchorTabId = null;
@@ -1138,7 +1139,7 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
         ({ id, name, color, bookmarkFolderId, spaceBookmarks, temporaryTabs })));
     const needsRender = projection(spaces) !== projection(next);
     const old = spaces;
-    const previousActiveOwner = ownerOf(old, activeChromeTabId);
+    const previousActiveOwnerId = ownerOf(old, activeChromeTabId)?.id ?? activeOwnerBeforeReplacement;
     const oldMetadata = new Map(old.map(s => [s.id, { name: s.name, color: s.color }]));
     spaces = next.map(space => {
         const existing = old.find(s => s.id === space.id);
@@ -1173,13 +1174,14 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
         }
     }
     updateDeleteSpaceButtons();
+    const activeOwner = ownerOf(spaces, activeChromeTabId);
+    if (activeOwner) activeOwnerBeforeReplacement = undefined;
     if (!spaces.some(s => s.id === activeSpaceId)) {
         spaceSwipe?.cancel();
         removalMotion.clear();
         activeSpaceId = spaces[0]?.id;
-    } else if (!previousActiveOwner || previousActiveOwner.id === activeSpaceId) {
+    } else if (!previousActiveOwnerId || previousActiveOwnerId === activeSpaceId) {
         // Follow the foreground tab when its ownership first arrives or changes.
-        const activeOwner = ownerOf(spaces, activeChromeTabId);
         if (activeOwner && activeOwner.id !== activeSpaceId) {
             spaceSwipe?.cancel();
             closeCleanPreview();
@@ -1219,7 +1221,20 @@ async function initSidebar() {
     chrome.tabs.onActivated.addListener(info => {
         if (info.windowId !== currentWindow.id) return;
         activeChromeTabId = info.tabId;
+        activeOwnerBeforeReplacement = undefined;
         if (sidebarReady) handleTabActivated(info.tabId).catch(Logger.error);
+    });
+    chrome.tabs.onReplaced.addListener((added, removed) => {
+        if (activeChromeTabId !== removed) return;
+        activeOwnerBeforeReplacement ??= ownerOf(spaces, removed)?.id;
+        activeChromeTabId = added;
+        if (selectedTabIds.delete(removed)) {
+            selectedTabIds.add(added);
+            selectionRevision++;
+        }
+        if (selectionAnchorTabId === removed) selectionAnchorTabId = added;
+        tabAudioEvents.forget(removed);
+        refreshCoordinator.invalidateSpaces();
     });
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area === 'local' && changes.spaces) scheduleStoredSpacesRefresh();
@@ -3332,7 +3347,7 @@ async function refreshActiveSpaceUI({ force = false } = {}) {
         updatePinnedSectionPlaceholders();
 
         // Restore active highlight if possible
-        const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        const activeTabs = await chrome.tabs.query({ active: true, windowId: currentWindow.id });
         if (activeTabs?.length) {
             activateTabInDOM(activeTabs[0].id);
         }
@@ -3984,11 +3999,8 @@ async function createNewSpace() {
     }
 }
 
-async function handleTabCreated(tab) {
-    if (!sidebarReady || isCreatingSpace || openingBookmark() || tab.pinned || tab.windowId !== currentWindow?.id) return;
-    await pendingSpaceSaves;
-    const next = await spaceRequest('get');
-    await adoptStoredSpaces(next);
+function handleTabCreated(tab) {
+    if (!isCreatingSpace && !tab.pinned && tab.windowId === currentWindow?.id) refreshCoordinator.invalidateSpaces();
 }
 
 

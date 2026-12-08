@@ -94,6 +94,7 @@ export class SpaceStore {
         this.deferredGroupedRoutes = new Map();
         this.retainedNativeOrders = new Map();
         this.nativeLayouts = new Map();
+        this.prunedTabMembership = new Map();
         this.removedBookmarkIds = new Set();
         this.movedBookmarkIds = new Set();
     }
@@ -859,8 +860,16 @@ export class SpaceStore {
         }
         const snapshot = [];
         const liveIds = new Set();
+        for (const id of this.prunedTabMembership.keys()) {
+            if (tabs.has(id)) this.prunedTabMembership.delete(id);
+        }
         for (const space of nextSpaces) for (const section of sections) {
-            space[section] = [...new Set(space[section])].filter(id => tabs.has(id));
+            const order = [...new Set(space[section])];
+            space[section] = order.filter((id, index) => {
+                if (tabs.has(id)) return true;
+                if (this.liveDetails.has(id)) this.prunedTabMembership.set(id, { spaceId: space.id, section, index, order });
+                return false;
+            });
             space[section].forEach((id, order) => {
                 const tab = tabs.get(id);
                 liveIds.add(id);
@@ -1169,6 +1178,7 @@ export class SpaceStore {
             });
         });
         chrome.tabs.onRemoved.addListener((id, info) => handle(() => {
+            this.prunedTabMembership.delete(id);
             let previous = this.snapshotByTab.get(id) || this.previousSnapshotByTab?.get(id);
             const tab = this.liveDetails.get(id);
             const space = ownerOf(this.spaces, id);
@@ -1225,6 +1235,7 @@ export class SpaceStore {
             const record = this.snapshotByTab.get(removed);
             if (record) this.snapshotByTab.set(added, { ...record, tabId: added });
             this.snapshotByTab.delete(removed);
+            this.previousSnapshotByTab?.delete(removed);
             const tab = this.liveDetails.get(removed);
             if (tab) this.liveDetails.set(added, { ...tab, id: added });
             this.liveDetails.delete(removed);
@@ -1237,14 +1248,44 @@ export class SpaceStore {
             const rank = this.restoredRanks.get(removed);
             if (rank !== undefined) this.restoredRanks.set(added, rank);
             this.restoredRanks.delete(removed);
+            if (this.lastActivatedTabId === removed) this.lastActivatedTabId = added;
+            const hadOwner = Boolean(ownerOf(this.spaces, removed));
             for (const space of this.spaces) {
-                for (const key of sections) space[key] = space[key].map(id => id === removed ? added : id);
+                if (hadOwner) {
+                    for (const key of sections) {
+                        space[key] = space[key].filter(id => id !== added).map(id => id === removed ? added : id);
+                    }
+                }
                 if (space.lastTab === removed) space.lastTab = added;
             }
-            if (this.airTrafficRules.length) {
-                const replacement = await getLiveTab(added);
-                if (replacement && !this.track(replacement)) await this.routeTab(replacement, replacement);
+            const pruned = this.prunedTabMembership.get(removed);
+            const rememberedOrders = new Set([...this.prunedTabMembership.values()].map(slot => slot.order));
+            for (const order of rememberedOrders) {
+                const index = order.indexOf(removed);
+                if (index >= 0) order[index] = added;
             }
+            this.prunedTabMembership.delete(removed);
+            const replacement = await getLiveTab(added);
+            if (!replacement) {
+                // Chrome can replace the new ID again before this event runs.
+                if (pruned) this.prunedTabMembership.set(added, pruned);
+                return;
+            }
+            // A snapshot can see the new native ID before this event runs and
+            // prune the old membership. Use surviving siblings as anchors so a
+            // second replacement or closure cannot shift the remembered slot.
+            if (pruned && !ownerOf(this.spaces, added)) {
+                const target = this.spaces.find(space => space.id === pruned.spaceId);
+                const members = target?.[pruned.section];
+                if (members) {
+                    const present = new Set(members);
+                    const successor = pruned.order.find((id, index) => index > pruned.index && present.has(id));
+                    const insertAt = successor !== undefined ? members.indexOf(successor) :
+                        members.indexOf(pruned.order.findLast((id, index) => index < pruned.index && present.has(id))) + 1;
+                    members.splice(insertAt, 0, added);
+                }
+            }
+            if (!this.track(replacement) && this.airTrafficRules.length) await this.routeTab(replacement, replacement);
         }));
         chrome.tabs.onActivated.addListener(info => handle(async () => {
             const space = ownerOf(this.spaces, info.tabId);

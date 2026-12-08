@@ -40,6 +40,56 @@ test('an invalidation delivered during a delayed render survives for a second dr
     assert.equal(coordinator.handledBookmarkGeneration, 2);
 });
 
+test('membership changes arriving during a read get their own read and render', async () => {
+    let live = [1];
+    let adopted;
+    const release = Promise.withResolvers();
+    const rendered = [];
+    const scheduled = [];
+    const coordinator = new RefreshCoordinator({
+        readSpaces: async () => {
+            const snapshot = live;
+            await release.promise;
+            return snapshot;
+        },
+        adoptSpaces: async spaces => { adopted = spaces; return true; },
+        render: async () => { rendered.push(adopted); },
+        schedule: callback => { scheduled.push(callback); return callback; },
+        cancel
+    });
+    coordinator.invalidateSpaces();
+    const firstDrain = scheduled.shift()();
+    live = [1, 2];
+    coordinator.invalidateSpaces();
+    await scheduled.shift()();
+    release.resolve();
+    await firstDrain;
+    await scheduled.shift()?.();
+    assert.deepEqual(rendered, [[1], [1, 2]]);
+});
+
+test('membership adopted during an interrupted render is repainted when work resumes', async () => {
+    let adopted = false;
+    let renders = 0;
+    const scheduled = [];
+    const coordinator = new RefreshCoordinator({
+        readSpaces: async () => [1, 2],
+        adoptSpaces: async () => {
+            const changed = !adopted;
+            adopted = true;
+            return changed;
+        },
+        render: async () => ++renders > 1,
+        schedule: callback => { scheduled.push(callback); return callback; },
+        cancel
+    });
+    coordinator.invalidateSpaces();
+    await scheduled.shift()();
+    coordinator.schedule();
+    await scheduled.shift()();
+    assert.equal(renders, 2);
+});
+
 test('busy and failed drains retain invalidation until a later successful retry', async () => {
     let busy = true;
     let attempts = 0;
