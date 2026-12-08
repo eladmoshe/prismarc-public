@@ -111,17 +111,29 @@
 }
 .calendar-preview button:hover { background: var(--calendar-hover); }
 .calendar-preview .calendar-preview-zoom {
-    position: fixed;
-    inset: auto 12px 12px auto;
-    margin: 0;
-    padding: 6px 14px;
-    border-color: var(--calendar-accent);
-    background: var(--calendar-accent-fill);
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 0;
+    display: grid;
+    place-items: center;
+    visibility: hidden;
+    width: min(24px, 100%);
+    height: min(24px, 100%);
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    background: var(--calendar-block-fill);
     color: var(--calendar-accent-ink);
-    box-shadow: 0 2px 8px #131c3030;
-    font: 650 13px/1.25 system-ui, sans-serif;
 }
-.calendar-preview .calendar-preview-zoom:hover { background: var(--calendar-hover); }
+.calendar-preview :is(:hover, :focus-within) > .calendar-preview-zoom { visibility: visible; }
+.calendar-preview .calendar-preview-zoom:is(:hover, :focus-visible) { background: var(--calendar-accent-fill); }
+.calendar-preview-zoom::before {
+    content: '';
+    width: min(15px, 85%);
+    height: min(15px, 85%);
+    background: currentColor;
+    mask: url('./assets/calendar-video.png') center / contain no-repeat;
+}
 .calendar-preview button:disabled { opacity: .55; cursor: default; }
 .calendar-preview:focus-visible,
 .calendar-preview button:focus-visible,
@@ -346,6 +358,13 @@
     list-style: none;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.calendar-preview-event:has(> .calendar-preview-zoom):is(:hover, :focus-within) .calendar-preview-event-title {
+    margin-inline-end: 25px;
+}
+.calendar-preview-all-day li:has(> .calendar-preview-zoom) {
+    padding-inline-end: 25px;
 }
 
 .calendar-preview-tooltip {
