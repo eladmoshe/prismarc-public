@@ -13,6 +13,10 @@ export const CALENDAR_SESSION_KEY = 'googleCalendarSession';
 export const BUNDLED_CALENDAR_CLIENT_ID = typeof __PRISMARC_CALENDAR_CLIENT_ID__ === 'string'
     ? __PRISMARC_CALENDAR_CLIENT_ID__
     : '';
+export const CALENDAR_MISSING_ROOM_DOMAIN_SHA256 = typeof __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__ === 'string'
+    ? __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__
+    : '';
+export const CALENDAR_ROOM_WARNINGS_DISCLOSURE = 'Room warnings use optional access to your verified Google email to check eligibility on this device. PrismArc does not save the address.';
 
 export async function getCalendarEventPreferences() {
     const settings = await chrome.storage.local.get([CALENDAR_HIDE_TITLES_KEY, CALENDAR_SHOW_DECLINED_KEY]);

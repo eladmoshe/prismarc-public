@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse } from '../../calendar-auth.js';
+import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse,
+    calendarEmailMatchesDomain } from '../../calendar-auth.js';
 import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
     CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
@@ -51,6 +53,36 @@ test('OAuth response validates destination, state, format, scope and expiry', ()
             { expires_in: '0' }, { expires_in: '-42' }, { expires_in: 'Infinity' }, { token_type: 'Other' },
             { access_token: 'bad\nheader' }, { error: 'access_denied' }].map(params => `${callback}#${fragment(params)}`)
     ]) assert.throws(() => parseCalendarAuthResponse(result, callback, state), /Invalid Calendar sign-in/);
+});
+
+test('Calendar room email permission is optional and accepts Google’s canonical scope', () => {
+    const consent = new URL(createCalendarAuthUrl(clientId, callback, state, 'fixture-subject', { requestEmail: true, interactive: true }));
+    assert.equal(consent.searchParams.get('scope'), `${CALENDAR_AUTH_SCOPES} email`);
+    assert.equal(consent.searchParams.get('prompt'), 'consent');
+    assert.equal(consent.searchParams.get('login_hint'), 'fixture-subject');
+    assert.deepEqual(parseCalendarAuthResponse(`${callback}#${fragment()}`, callback, state, 100, true), { token, expiresAt: 3600100 });
+    for (const emailScope of ['email', 'https://www.googleapis.com/auth/userinfo.email']) {
+        const authorized = `${callback}#${fragment({ scope: `${CALENDAR_AUTH_SCOPES} ${emailScope}` })}`;
+        assert.deepEqual(parseCalendarAuthResponse(authorized, callback, state, 100, true), { token, expiresAt: 3600100, emailGranted: true });
+        assert.throws(() => parseCalendarAuthResponse(authorized, callback, state, 100), /Invalid Calendar sign-in/);
+    }
+});
+
+test('Calendar room eligibility requires a verified account email on the exact configured domain', async () => {
+    const domain = 'office.example.test';
+    const digest = createHash('sha256').update(domain).digest('hex');
+    const email = 'fixture@OFFICE.EXAMPLE.TEST';
+    assert.equal(await calendarEmailMatchesDomain({ email, email_verified: true }, digest), true);
+    for (const user of [
+        { email: 'fixture@personal.example.test', email_verified: true, hd: domain },
+        { email: `fixture@sub.${domain}`, email_verified: true },
+        { email: `fixture@${domain}.example.test`, email_verified: true },
+        { email, email_verified: false },
+        { email, email_verified: 'true' },
+        { email },
+        { hd: domain }
+    ]) assert.equal(await calendarEmailMatchesDomain(user, digest), false);
+    assert.equal(await calendarEmailMatchesDomain({ email, email_verified: true }, ''), false);
 });
 
 test('Calendar day uses local midnights through DST changes', () => {
@@ -242,6 +274,75 @@ test('Hide titles omits and discards titles, colors and locations on every page'
         workingLocations: [], partial: false
     });
     assert.deepEqual(pageTokens, [null, 'second fixture page']);
+});
+
+test('Missing-room checks use the working location at each meeting start and discard eligibility details', async t => {
+    const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
+    const dateTime = (hour, minute = 0) => new Date(2026, 10, 18, hour, minute).toISOString();
+    const timed = (hour, minute = 0) => ({ start: { dateTime: dateTime(hour, minute) },
+        end: { dateTime: dateTime(hour + 1, minute) } });
+    const allDay = { start: { date: day.date }, end: { date: '2026-11-19' } };
+    const meeting = { ...timed(12), organizer: { self: true }, attendees: [
+        { self: true, responseStatus: 'accepted' }, { responseStatus: 'accepted' }
+    ] };
+    const cases = [
+        { ...meeting, summary: 'Team planning' },
+        { ...meeting },
+        { ...meeting, summary: 'Recalibration lunch' },
+        { ...meeting, summary: 'Relaunch review' },
+        { ...meeting, summary: 'Video only', location: 'https://fixture.zoom.us/j/123456789' },
+        { ...meeting, summary: 'Invited meeting', organizer: { self: false }, attendees: [{ self: true, responseStatus: 'accepted' }] },
+        { ...meeting, summary: 'Quarterly LAUNCH review' },
+        { ...meeting, summary: 'Calendar block', attendees: [{ self: true, responseStatus: 'accepted' }] },
+        { ...meeting, summary: 'Physical room', location: 'Meeting Room 2' },
+        { ...meeting, summary: 'Numeric room', location: '402' },
+        { ...meeting, summary: 'Venue link', location: 'https://maps.example.test/room-402' },
+        { ...meeting, summary: 'Hybrid meeting', location: 'Room 402 (https://fixture.zoom.us/j/123456789)' },
+        { ...meeting, summary: 'Room resource', attendees: [...meeting.attendees, { resource: true, responseStatus: 'accepted' }] },
+        { ...meeting, summary: 'Own decline', attendees: [{ self: true, responseStatus: 'declined' }, { responseStatus: 'accepted' }] },
+        { ...meeting, summary: 'Truncated details', attendeesOmitted: true },
+        { ...meeting, ...timed(11, 59), summary: 'Starts before office hours' },
+        { ...meeting, ...timed(15), summary: 'Starts after office hours' },
+        { ...meeting, ...allDay, summary: 'Mixed-location all-day meeting' }
+    ];
+    const office = { eventType: 'workingLocation', start: { dateTime: dateTime(12) }, end: { dateTime: dateTime(15) },
+        workingLocationProperties: { type: 'officeLocation', officeLocation: { label: 'Fixture office' } } };
+    let locations = [office];
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async url => {
+        const request = new URL(url);
+        requests.push(request);
+        return Response.json(request.searchParams.has('pageToken')
+            ? { items: locations }
+            : { items: cases, nextPageToken: 'location-fixture' });
+    });
+    const read = async options => {
+        requests.length = 0;
+        const result = await listCalendarEvents(token, day, new AbortController().signal, options);
+        assert.equal(requests.length, 2);
+        return result.events;
+    };
+    const flagged = events => events.filter(event => event.missingRoom).map(event => event.title);
+    const events = await read({ missingRoomEligible: true });
+    assert.deepEqual(flagged(events), ['Team planning', 'Untitled event', 'Recalibration lunch', 'Relaunch review', 'Video only', 'Invited meeting']);
+    assert.deepEqual(events[0], { title: 'Team planning', start: Date.parse(dateTime(12)), end: Date.parse(dateTime(13)), missingRoom: true });
+    assert.ok(events.some(event => event.title === 'Own decline'));
+    for (const request of requests) {
+        const fields = request.searchParams.get('fields');
+        assert.ok(fields.includes('attendees(self,responseStatus,resource)'));
+        assert.ok(fields.includes('organizer(self)'));
+        assert.ok(fields.includes('attendeesOmitted'));
+        assert.equal(request.searchParams.has('maxAttendees'), false);
+        assert.doesNotMatch(fields, /email|displayName/);
+    }
+
+    locations = [{ ...office, ...allDay }];
+    assert.ok(flagged(await read({ missingRoomEligible: true })).includes('Mixed-location all-day meeting'));
+    assert.deepEqual(flagged(await read({})), []);
+    requests.forEach(request => assertCalendarFields(request, { hideTitles: false }));
+    const hidden = await read({ hideTitles: true, missingRoomEligible: true });
+    assert.ok(hidden.every(event => event.title === 'Busy' && !Object.hasOwn(event, 'missingRoom')));
+    requests.forEach(request => assertCalendarFields(request, { hideTitles: true }));
 });
 
 test('Calendar separates working locations from events and keeps only their display and priority fields', async t => {

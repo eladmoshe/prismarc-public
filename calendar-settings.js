@@ -1,7 +1,8 @@
 import { watchAppearance } from './space-client.js';
-import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendarSession, saveCalendarClient } from './calendar-auth.js';
+import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendarSession, saveCalendarClient, verifyCalendarRoomWarnings } from './calendar-auth.js';
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
-    CALENDAR_ACCOUNT_KEY, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId } from './calendar-config.js';
+    CALENDAR_ACCOUNT_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY,
+    CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId } from './calendar-config.js';
 
 watchAppearance();
 
@@ -20,7 +21,9 @@ const states = {
     },
     cloud: {
         title: 'Set up Google Cloud',
-        description: 'Enable the Calendar API and add the OpenID and Calendar Events Owned read-only scopes. In Clients, create a Web application and add the copied address under Authorized redirect URIs. Then return here.',
+        description: 'Enable the Calendar API and add the OpenID and Calendar Events Owned read-only scopes.' +
+            (CALENDAR_MISSING_ROOM_DOMAIN_SHA256 ? ' Add the optional userinfo.email scope for room warnings.' : '') +
+            ' In Clients, create a Web application and add the copied address under Authorized redirect URIs. Then return here.',
         action: 'Open Google Cloud'
     },
     paste: {
@@ -62,6 +65,8 @@ const action = byId('calendarSettingsAction');
 const back = byId('calendarSettingsBack');
 const change = byId('calendarSettingsChange');
 const status = byId('calendarSettingsStatus');
+const roomWarningsSetup = byId('calendarRoomWarningsSetup');
+const verifyRoomWarnings = byId('calendarVerifyRoomWarnings');
 const defaultColor = byId('calendarDefaultColor');
 const toggleDefaultColor = byId('calendarDefaultColorAction');
 const colorMode = byId('calendarDefaultColorMode');
@@ -73,6 +78,10 @@ let updating = 0;
 let colorRevision = 0;
 let savingColor = false;
 let usesThemeColor = true;
+
+if (CALENDAR_MISSING_ROOM_DOMAIN_SHA256) {
+    byId('calendarRoomWarningsDisclosure').textContent = CALENDAR_ROOM_WARNINGS_DISCLOSURE;
+}
 
 async function loadDefaultColorPreference() {
     if (savingColor) return;
@@ -163,6 +172,7 @@ function show(nextState, focus = false) {
     address.value = manual.hidden ? '' : calendarRedirectUrl(chrome.runtime.id);
     back.hidden = !['manual', 'cloud', 'paste'].includes(state) && !(state === 'copy' && repair);
     change.hidden = !(state === 'ready' && repair);
+    roomWarningsSetup.hidden = true;
     if (focus) heading.focus();
 }
 
@@ -174,6 +184,7 @@ async function load(focus = false) {
         if (request !== updating) return;
         if (session) show(session.accountId || (session.token && session.expiresAt > Date.now()) ? 'connected' : 'expired', focus);
         else show(client ? 'ready' : 'copy', focus);
+        roomWarningsSetup.hidden = !(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && session?.accountId && !session.roomWarningsEmailGranted);
     } catch {
         if (request === updating) show('error', focus);
     }
@@ -244,20 +255,32 @@ const actions = {
     error: () => load(true)
 };
 
-form.addEventListener('submit', async event => {
-    event.preventDefault();
+async function runAction(operation) {
     if (busy) return;
     busy = true;
-    action.disabled = back.disabled = change.disabled = true;
+    action.disabled = back.disabled = change.disabled = verifyRoomWarnings.disabled = true;
     try {
-        await actions[state]();
+        await operation();
     } catch {
         status.textContent = 'That action did not complete. Try again.';
     } finally {
         busy = false;
-        action.disabled = back.disabled = change.disabled = false;
+        action.disabled = back.disabled = change.disabled = verifyRoomWarnings.disabled = false;
     }
+}
+
+form.addEventListener('submit', event => {
+    event.preventDefault();
+    runAction(actions[state]);
 });
+
+verifyRoomWarnings.addEventListener('click', () => runAction(async () => {
+    const client = await getCalendarClient();
+    const session = client && await getCalendarSession(client);
+    const verified = session?.accountId && await verifyCalendarRoomWarnings(client, session.accountId);
+    await load(true);
+    status.textContent = verified ? 'Email access updated. Reopen the Calendar preview to refresh.' : 'Google did not grant email access.';
+}));
 
 chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes[CALENDAR_DEFAULT_COLOR_KEY]) loadDefaultColorPreference();

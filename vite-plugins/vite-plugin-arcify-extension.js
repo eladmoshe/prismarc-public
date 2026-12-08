@@ -13,6 +13,15 @@ function calendarBuildClientId() {
   return clientId;
 }
 
+function calendarMissingRoomDomainHash() {
+  const file = resolve(process.cwd(), 'scripts/fork/calendar-missing-room-domain.sha256');
+  const value = process.env.PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256 ??
+    (fs.existsSync(file) ? readFileSync(file, 'utf8') : '');
+  const hash = value.trim().toLowerCase();
+  if (hash && !/^[0-9a-f]{64}$/.test(hash)) throw new Error('PrismArc room warnings require a SHA-256 domain digest.');
+  return hash;
+}
+
 /**
  * Get shared input configuration for PrismArc
  */
@@ -119,6 +128,7 @@ export function createArcifyConfig(options = {}) {
       __PRISMARC_DEVELOPER_DIAGNOSTICS__: diagnostics,
       __PRISMARC_INCLUDE_CALENDAR__: !isStore,
       __PRISMARC_CALENDAR_CLIENT_ID__: JSON.stringify(isStore ? '' : calendarBuildClientId()),
+      __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__: JSON.stringify(isStore ? '' : calendarMissingRoomDomainHash()),
     },
     build: {
       outDir,

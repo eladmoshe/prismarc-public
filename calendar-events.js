@@ -5,6 +5,9 @@ const MAX_PREVIEW_ITEMS = 1000;
 const WORKING_LOCATION_LABELS = new Map([
     ['homeOffice', 'Home'], ['officeLocation', 'Office'], ['customLocation', 'Custom location']
 ]);
+const LAUNCH_WORD = /(?<![\p{L}\p{M}\p{N}_])launch(?![\p{L}\p{M}\p{N}_])/iu;
+const VIRTUAL_LOCATION = /^(?:(?:online|virtual|remote)(?: (?:meeting|event|only))?|(?:join |(?:online )?via )?(?:zoom|google meet|microsoft teams|ms teams|teams|webex|skype|slack huddle)(?: (?:video )?(?:meeting|call|link|room))?(?: only)?|(?:meeting id|passcode|password|dial[ -]in|phone)\s*[:#].*)$/i;
+const UNKNOWN_LOCATION = /^(?:(?:room|location)\s*:?\s*)?(?:tbd|tba|unknown|none|n\/a|not (?:set|assigned)|to be (?:confirmed|determined|announced))$|^no (?:room|location)$/i;
 
 // Google Calendar's Modern palette for the built-in event color IDs.
 const EVENT_COLORS = new Map([
@@ -107,12 +110,60 @@ export function getCurrentWorkingLocation(workingLocations = [], now = Date.now(
     return current && { type: current.type, label: current.label };
 }
 
+function isDeclinedBySelf(event) {
+    return Array.isArray(event.attendees) &&
+        event.attendees.some(attendee => attendee?.self === true && attendee.responseStatus === 'declined');
+}
+
+function isVirtualLocationUrl(value, conferenceUris) {
+    if (/^(?:sip|tel):/i.test(value) || conferenceUris.has(value)) return true;
+    try {
+        const { hostname } = new URL(/^www\./i.test(value) ? 'https://' + value : value);
+        return /(^|\.)(?:zoom\.(?:us|com)|zoomgov\.com|webex\.com)$/.test(hostname) ||
+            hostname === 'meet.google.com' || hostname === 'teams.microsoft.com' || hostname === 'teams.live.com';
+    } catch {
+        return false;
+    }
+}
+
+function hasMissingRoomLocation(event) {
+    const value = event.location;
+    if (typeof value !== 'string') return true;
+    const entryPoints = event.conferenceData?.entryPoints;
+    const conferenceUris = new Set(Array.isArray(entryPoints) ? entryPoints.map(entry => entry?.uri) : []);
+    const urls = /(?:(?:https?|sip|tel):(?:\/\/)?|www\.)[^\s<>"')]+/gi;
+    for (const [url] of value.matchAll(urls)) {
+        if (!isVirtualLocationUrl(url.replace(/[.,;]+$/, ''), conferenceUris)) return false;
+    }
+    return value.replace(urls, '').split(/[\r\n|]+/).every(line => {
+        const location = cleanLocationLabel(line).replace(/^[\s:;,.()[\]{}\-–—]+|[\s:;,.()[\]{}\-–—]+$/g, '');
+        return !/[\p{L}\p{N}]/u.test(location) || VIRTUAL_LOCATION.test(location) || UNKNOWN_LOCATION.test(location) ||
+            (/^\+?[\d ().-]+$/.test(location) && location.replace(/\D/g, '').length >= 7);
+    });
+}
+
+function isRoomWarningCandidate(event, preview) {
+    if ((event.eventType && event.eventType !== 'default') || (!preview.allDay && preview.end <= preview.start) ||
+        (typeof event.summary === 'string' && LAUNCH_WORD.test(event.summary)) ||
+        event.attendeesOmitted === true || isDeclinedBySelf(event) || !hasMissingRoomLocation(event)) return false;
+
+    const attendees = Array.isArray(event.attendees) ? event.attendees : [];
+    if (attendees.some(attendee => attendee?.resource === true && attendee.responseStatus !== 'declined')) return false;
+    return attendees.some(attendee => attendee && attendee.self !== true && attendee.resource !== true) ||
+        (event.organizer && event.organizer.self !== true && attendees.some(attendee => attendee?.self === true));
+}
+
+function hasOfficeAllDay(workingLocations, day) {
+    const boundaries = [+day.start, ...workingLocations.flatMap(location => [location.start, location.end])];
+    return boundaries.every(time => time < +day.start || time >= +day.end ||
+        getCurrentWorkingLocation(workingLocations, time)?.type === 'officeLocation');
+}
+
 function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     if (!event || event.status === 'cancelled') return null;
-    // Google includes the participant representing this calendar with maxAttendees=1.
+    // Even with maxAttendees=1, Google includes the participant representing this calendar.
     // Missing or unknown RSVP information is not evidence of a decline.
-    if (!showDeclined && Array.isArray(event.attendees) &&
-        event.attendees.some(attendee => attendee?.self === true && attendee.responseStatus === 'declined')) return null;
+    if (!showDeclined && isDeclinedBySelf(event)) return null;
     const preview = { title: 'Busy' };
     if (!hideTitles) {
         preview.title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
@@ -200,12 +251,16 @@ async function readCalendarPage(response) {
     return page;
 }
 
-export async function listCalendarEvents(token, day, signal, { hideTitles = false, showDeclined = true } = {}) {
+export async function listCalendarEvents(token, day, signal, {
+    hideTitles = false, showDeclined = true, missingRoomEligible = false
+} = {}) {
     const url = new URL(CALENDAR_EVENTS_ENDPOINT);
     const fields = ['eventType', 'start(date,dateTime)', 'end(date,dateTime)', 'status'];
     if (!hideTitles) fields.push('summary', 'colorId', 'location', 'conferenceData(entryPoints(entryPointType,uri))',
         'workingLocationProperties(type,officeLocation(label),customLocation(label))', 'recurringEventId', 'created');
-    if (!showDeclined) fields.push('attendees(self,responseStatus)');
+    const roomWarnings = missingRoomEligible === true && !hideTitles;
+    if (roomWarnings) fields.push('attendees(self,responseStatus,resource)', 'attendeesOmitted', 'organizer(self)');
+    else if (!showDeclined) fields.push('attendees(self,responseStatus)');
     url.search = new URLSearchParams({
         timeMin: day.start.toISOString(),
         timeMax: day.end.toISOString(),
@@ -215,10 +270,11 @@ export async function listCalendarEvents(token, day, signal, { hideTitles = fals
         maxResults: '250'
     });
 
-    if (!showDeclined) url.searchParams.set('maxAttendees', '1');
+    if (!showDeclined && !roomWarnings) url.searchParams.set('maxAttendees', '1');
 
     const events = [];
     const workingLocations = [];
+    const roomWarningCandidates = [];
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
     let pageToken;
     for (let page = 0; page < 5; page++) {
@@ -246,16 +302,29 @@ export async function listCalendarEvents(token, day, signal, { hideTitles = fals
                 continue;
             }
             const event = toPreviewEvent(item, day, { hideTitles, showDeclined });
-            if (event) events.push(event);
+            if (event) {
+                events.push(event);
+                if (roomWarnings && isRoomWarningCandidate(item, event)) roomWarningCandidates.push(event);
+            }
         }
         if (pageToken && result.nextPageToken === pageToken) throw new CalendarAccessError('unavailable');
         pageToken = result.nextPageToken;
         if (!pageToken || events.length >= MAX_PREVIEW_ITEMS) break;
     }
 
+    const partial = !!pageToken || events.length > MAX_PREVIEW_ITEMS || workingLocations.length > MAX_PREVIEW_ITEMS;
+    if (!partial) {
+        let officeAllDay;
+        for (const event of roomWarningCandidates) {
+            const inOffice = event.allDay ? officeAllDay ??= hasOfficeAllDay(workingLocations, day)
+                : event.start >= +day.start && getCurrentWorkingLocation(workingLocations, event.start)?.type === 'officeLocation';
+            if (inOffice) event.missingRoom = true;
+        }
+    }
+
     return {
         events: events.slice(0, MAX_PREVIEW_ITEMS),
         workingLocations: workingLocations.slice(0, MAX_PREVIEW_ITEMS),
-        partial: !!pageToken || events.length > MAX_PREVIEW_ITEMS || workingLocations.length > MAX_PREVIEW_ITEMS
+        partial
     };
 }

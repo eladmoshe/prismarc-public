@@ -1,4 +1,6 @@
-import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_CLIENT_KEY, CALENDAR_READ_SCOPE, CALENDAR_REVOKE_ENDPOINT, CALENDAR_SESSION_KEY, isCalendarClientId } from './calendar-config.js';
+import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_AUTH_SCOPES,
+    CALENDAR_CLIENT_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_READ_SCOPE, CALENDAR_REVOKE_ENDPOINT,
+    CALENDAR_SESSION_KEY, isCalendarClientId } from './calendar-config.js';
 
 import { readCalendarJson } from './calendar-events.js';
 
@@ -6,43 +8,53 @@ const CALLBACK_PATH = 'google-calendar';
 const PERMISSION = { permissions: ['identity'] };
 const STATE_LOCK = 'googleCalendarState';
 const GENERATION_KEY = 'googleCalendarGeneration';
+const GOOGLE_EMAIL_SCOPE = 'https://www.googleapis.com/auth/userinfo.email';
+
+class CalendarConsentError extends Error {}
 
 export function calendarRedirectUrl(extensionId) {
     return `https://${extensionId}.chromiumapp.org/${CALLBACK_PATH}`;
 }
 
-export function createCalendarAuthUrl(clientId, redirectUrl, state, subject) {
+export function createCalendarAuthUrl(clientId, redirectUrl, state, subject, { requestEmail = false, interactive = !subject } = {}) {
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     url.search = new URLSearchParams({
         client_id: clientId,
         redirect_uri: redirectUrl,
         response_type: 'token',
-        scope: CALENDAR_AUTH_SCOPES,
+        scope: requestEmail ? `${CALENDAR_AUTH_SCOPES} email` : CALENDAR_AUTH_SCOPES,
         state,
-        ...(subject ? { prompt: 'none', login_hint: subject } : { prompt: 'select_account' })
+        ...(subject ? { prompt: interactive ? 'consent' : 'none', login_hint: subject } : { prompt: 'select_account' })
     });
     return url.href;
 }
 
-export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedState, now = Date.now()) {
+export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedState, now = Date.now(), requestedEmail = false) {
     const response = new URL(responseUrl);
     const actual = new URL(response);
     actual.hash = '';
     if (actual.href !== expectedUrl) throw new Error('Invalid Calendar sign-in redirect.');
 
     const params = new URLSearchParams(response.hash.slice(1));
+    if (params.getAll('state').length !== 1 || params.get('state') !== expectedState) {
+        throw new Error('Invalid Calendar sign-in response.');
+    }
+    if (requestedEmail && ['access_denied', 'consent_required', 'interaction_required', 'invalid_scope'].includes(params.get('error'))) {
+        throw new CalendarConsentError('Invalid Calendar sign-in response.');
+    }
     const scopes = params.get('scope')?.split(/\s+/) ?? [];
+    const emailGranted = requestedEmail && (scopes.includes('email') || scopes.includes(GOOGLE_EMAIL_SCOPE));
     const token = params.get('access_token');
     const expiry = params.get('expires_in');
     const expiresIn = Number(expiry);
-    if (params.getAll('state').length !== 1 || params.get('state') !== expectedState || params.has('error') ||
-        params.getAll('access_token').length !== 1 || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token) ||
+    if (params.has('error') || params.getAll('access_token').length !== 1 || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token) ||
         token.length > 4096 || params.get('token_type')?.toLowerCase() !== 'bearer' ||
-        scopes.length !== 2 || !scopes.includes('openid') || !scopes.includes(CALENDAR_READ_SCOPE) || !/^\d{1,6}$/.test(expiry) || expiresIn < 1) {
+        scopes.length !== (emailGranted ? 3 : 2) || !scopes.includes('openid') || !scopes.includes(CALENDAR_READ_SCOPE) ||
+        !/^\d{1,6}$/.test(expiry) || expiresIn < 1) {
         throw new Error('Invalid Calendar sign-in response.');
     }
 
-    return { token, expiresAt: now + Math.min(expiresIn, 3600) * 1000 };
+    return { token, expiresAt: now + Math.min(expiresIn, 3600) * 1000, ...(emailGranted && { emailGranted }) };
 }
 
 export async function getCalendarClient() {
@@ -53,6 +65,16 @@ export async function getCalendarClient() {
 
 function validSubject(subject) {
     return typeof subject === 'string' && /^[A-Za-z0-9_-]{1,255}$/.test(subject);
+}
+
+export async function calendarEmailMatchesDomain(identity, expectedHash) {
+    const { email, email_verified: verified } = identity ?? {};
+    if (verified !== true || !expectedHash || typeof email !== 'string' || email.length > 254) return false;
+    const domain = /^[^@\s]+@([a-z0-9.-]+)$/i.exec(email)?.[1];
+    if (!domain) return false;
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(domain.toLowerCase()));
+    const hash = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+    return hash === expectedHash;
 }
 
 async function rememberedAccount(clientId) {
@@ -71,20 +93,27 @@ export async function getCalendarSession(clientId) {
         const expired = await handleCalendarPermissionRemoval();
         return expired?.clientId === clientId ? expired : null;
     }
-    return session || { clientId, id: account.id, accountId: account.id, expiresAt: 0 };
+    return {
+        ...(session || { clientId, id: account.id, accountId: account.id, expiresAt: 0 }),
+        ...(session?.missingRoomEligible === true && { missingRoomEligible: Boolean(CALENDAR_MISSING_ROOM_DOMAIN_SHA256) }),
+        ...(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && account?.emailGranted === true && { roomWarningsEmailGranted: true })
+    };
 }
 
-async function authorize(clientId, account, signal) {
+async function authorize(clientId, account, signal, {
+    interactive = !account,
+    requestEmail = Boolean(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && (!account || account.emailGranted === true))
+} = {}) {
     const redirectUrl = chrome.identity.getRedirectURL(CALLBACK_PATH);
     if (redirectUrl !== calendarRedirectUrl(chrome.runtime.id)) throw new Error('Unexpected Calendar sign-in redirect.');
     const state = crypto.randomUUID();
     signal?.throwIfAborted();
     const responseUrl = await chrome.identity.launchWebAuthFlow({
-        url: createCalendarAuthUrl(clientId, redirectUrl, state, account?.subject),
-        interactive: !account,
-        ...(account && { abortOnLoadForNonInteractive: false, timeoutMsForNonInteractive: 10000 })
+        url: createCalendarAuthUrl(clientId, redirectUrl, state, account?.subject, { requestEmail, interactive }),
+        interactive,
+        ...(!interactive && { abortOnLoadForNonInteractive: false, timeoutMsForNonInteractive: 10000 })
     });
-    const session = parseCalendarAuthResponse(responseUrl, redirectUrl, state);
+    const { emailGranted, ...session } = parseCalendarAuthResponse(responseUrl, redirectUrl, state, Date.now(), requestEmail);
     // A hint is not proof of identity. Verify the subject of this exact bearer
     // token with Google before committing it or allowing any Calendar request.
     signal?.throwIfAborted();
@@ -94,9 +123,17 @@ async function authorize(clientId, account, signal) {
         referrerPolicy: 'no-referrer', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
     });
     if (!response.ok) throw new Error('Could not confirm Calendar account.');
-    const { sub } = await readCalendarJson(response, 8192);
+    const identity = await readCalendarJson(response, 8192);
+    const sub = identity?.sub;
     if (!validSubject(sub) || (account && account.subject !== sub)) throw new Error('Calendar account did not match.');
-    return { session: { clientId, id: state, ...session, accountId: account?.id || state }, subject: sub };
+    const missingRoomEligible = emailGranted &&
+        await calendarEmailMatchesDomain(identity, CALENDAR_MISSING_ROOM_DOMAIN_SHA256);
+    return {
+        session: { clientId, id: state, ...session, accountId: account?.id || state,
+            ...(missingRoomEligible && { missingRoomEligible }) },
+        subject: sub,
+        emailGranted
+    };
 }
 
 // Only called from an open/refresh action. Settings, startup and storage
@@ -107,11 +144,22 @@ export function restoreCalendar(clientId, accountId, signal, rejectedId) {
         if (!account || account.id !== accountId || !await chrome.permissions.contains(PERMISSION)) return;
         const current = await getCalendarSession(clientId);
         if (current?.token && current.expiresAt > Date.now() && current.id !== rejectedId) return;
-        const { session } = await authorize(clientId, account, signal);
+        let authorization;
+        try {
+            authorization = await authorize(clientId, account, signal);
+        } catch (error) {
+            if (!(error instanceof CalendarConsentError)) throw error;
+            // Revoking optional email access should leave the original read grant usable.
+            authorization = await authorize(clientId, account, signal, { requestEmail: false });
+        }
+        const { session, emailGranted } = authorization;
         await navigator.locks.request(STATE_LOCK, async () => {
             signal.throwIfAborted();
             if ((await rememberedAccount(clientId))?.id !== account.id || await getCalendarClient() !== clientId ||
                 !await chrome.permissions.contains(PERMISSION)) return;
+            if (CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && account.emailGranted === true && !emailGranted) {
+                await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { ...account, emailGranted: false } });
+            }
             await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: session });
         });
     });
@@ -130,17 +178,37 @@ export async function connectCalendar(clientId) {
         if (!lock) throw new Error('Calendar sign-in is already open.');
         const generation = await chrome.storage.session.get(GENERATION_KEY);
         if (generation[GENERATION_KEY] !== attempt[GENERATION_KEY]) throw new Error('Calendar sign-in was disconnected.');
-        const { session, subject } = await authorize(clientId);
+        const { session, subject, emailGranted } = await authorize(clientId);
         await navigator.locks.request(STATE_LOCK, async () => {
             const current = await chrome.storage.session.get(GENERATION_KEY);
             if (current[GENERATION_KEY] !== attempt[GENERATION_KEY] ||
                 await getCalendarClient() !== clientId || !await chrome.permissions.contains(PERMISSION)) {
                 throw new Error('Calendar sign-in was disconnected.');
             }
-            await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { clientId, id: session.accountId, subject } });
+            await chrome.storage.local.set({
+                [CALENDAR_ACCOUNT_KEY]: { clientId, id: session.accountId, subject, ...(emailGranted && { emailGranted }) }
+            });
             await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: session });
         });
         return session.id;
+    });
+}
+
+export async function verifyCalendarRoomWarnings(clientId, accountId) {
+    if (!CALENDAR_MISSING_ROOM_DOMAIN_SHA256) return false;
+    return navigator.locks.request(CALENDAR_SESSION_KEY, { ifAvailable: true }, async lock => {
+        if (!lock) throw new Error('Calendar sign-in is already open.');
+        const account = await rememberedAccount(clientId);
+        if (!account || account.id !== accountId || !await chrome.permissions.contains(PERMISSION)) return false;
+        const { session, emailGranted } = await authorize(clientId, account, undefined, { interactive: true, requestEmail: true });
+        if (!emailGranted) return false;
+        return navigator.locks.request(STATE_LOCK, async () => {
+            if ((await rememberedAccount(clientId))?.id !== account.id || await getCalendarClient() !== clientId ||
+                !await chrome.permissions.contains(PERMISSION)) return false;
+            await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { ...account, emailGranted } });
+            await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: session });
+            return true;
+        });
     });
 }
 

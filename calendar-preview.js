@@ -1,6 +1,6 @@
 import {
     BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
-    CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences
+    CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences
 } from './calendar-config.js';
 import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, getCalendarSession, handleCalendarPermissionRemoval } from './calendar-auth.js';
 import { getCurrentWorkingLocation, getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
@@ -20,6 +20,7 @@ const TOOLTIP_POINT_INSET = 24;
 const TOOLTIP_MARGIN = 8;
 const TOOLTIP_SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown']);
 const TOOLTIP_SCROLL_STEP = 24;
+const MISSING_ROOM_LABEL = 'No room assigned';
 const CONSENT_NOTICE = 'Google’s read-only permission covers events on all calendars you own. PrismArc reads only today’s events on the primary calendar of the Google account you choose. That account may differ from the one in the pinned tab. PrismArc remembers your choice on this device until you disconnect.';
 
 async function readCalendarScope() {
@@ -28,11 +29,11 @@ async function readCalendarScope() {
         clientId ? getCalendarSession(clientId) : null,
         getCalendarEventPreferences()
     ]);
-    return { clientId, session, preferences };
+    return { clientId, session, preferences: { ...preferences, missingRoomEligible: session?.missingRoomEligible === true } };
 }
 
 function calendarScopeKey(day, { clientId, session, preferences }) {
-    return JSON.stringify([day.key, clientId, session.id, preferences.hideTitles, preferences.showDeclined]);
+    return JSON.stringify([day.key, clientId, session.id, preferences.missingRoomEligible, preferences.hideTitles, preferences.showDeclined]);
 }
 
 function canAnimate(element) {
@@ -138,6 +139,7 @@ export class CalendarPreview {
                         </svg>
                         <span class="calendar-preview-tooltip-location" dir="auto"></span>
                     </div>
+                    <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-missing-room" hidden></div>
                 </div>
             </div>
             <footer class="calendar-preview-footer" hidden>
@@ -169,6 +171,7 @@ export class CalendarPreview {
         this.tooltipTitle = find('.calendar-preview-tooltip-title');
         this.tooltipTime = find('.calendar-preview-tooltip-time');
         this.tooltipLocation = find('.calendar-preview-tooltip-location');
+        this.tooltipMissingRoom = find('.calendar-preview-tooltip-missing-room');
         this.eventDetails = new WeakMap();
         this.timedBlocks = [];
         this.nowMarker = document.createElement('div');
@@ -556,7 +559,7 @@ export class CalendarPreview {
         for (const event of events.filter(item => item.allDay)) {
             const item = document.createElement('li');
             item.textContent = event.title;
-            this.bindEventTooltip(item, event.title, 'All day', hideTitles ? null : event.location, hideTitles ? null : event.zoomUrl);
+            this.bindEventTooltip(item, event, 'All day', hideTitles);
             if (this.showEventColors && event.color) applyEventColor(item, event.color);
             allDay.push(item);
         }
@@ -581,7 +584,7 @@ export class CalendarPreview {
             block.style.height = `max(${MIN_EVENT_BLOCK_HEIGHT}px, calc(var(--calendar-hour) * ${event.height} - 5px))`;
             block.style.left = `calc(${laneWidth * event.column}% + ${laneInset})`;
             block.style.width = `calc(${laneWidth}% - ${laneInset})`;
-            this.bindEventTooltip(block, event.title, range.textContent, hideTitles ? null : event.location, hideTitles ? null : event.zoomUrl);
+            this.bindEventTooltip(block, event, range.textContent, hideTitles);
             if (this.showEventColors && event.color) applyEventColor(block, event.color);
             return { block, end: event.end };
         });
@@ -590,13 +593,24 @@ export class CalendarPreview {
         if (eventHadFocus && !this.card.hidden) (this.schedule.hidden ? this.card : this.schedule).focus({ preventScroll: true });
     }
 
-    bindEventTooltip(item, title, time, location, zoomUrl) {
-        this.eventDetails.set(item, { title, time, location });
+    bindEventTooltip(item, event, time, hideTitles) {
+        const { title } = event;
+        const location = hideTitles ? null : event.location;
+        const zoomUrl = hideTitles ? null : event.zoomUrl;
+        const missingRoom = !hideTitles && event.missingRoom === true;
+        this.eventDetails.set(item, { title, time, location, missingRoom });
+        if (missingRoom) {
+            const badge = document.createElement('span');
+            badge.className = 'calendar-preview-missing-room';
+            badge.setAttribute('aria-hidden', 'true');
+            item.append(badge);
+        }
         if (zoomUrl) this.addZoomButton(item, title, zoomUrl);
         item.tabIndex = 0;
         // Provide the same details to assistive technology without reading the floating copy twice.
         item.setAttribute('aria-label', `${title} · ${time}`);
-        if (location) item.setAttribute('aria-description', `Location: ${location}`);
+        const description = [location && `Location: ${location}`, missingRoom && MISSING_ROOM_LABEL].filter(Boolean);
+        if (description.length) item.setAttribute('aria-description', description.join(' · '));
         item.addEventListener('pointerenter', event => {
             if (event.pointerType === 'touch' || event.buttons) return;
             this.hoveredEvent = item;
@@ -674,6 +688,8 @@ export class CalendarPreview {
         this.tooltipTime.textContent = details?.time ?? '';
         this.tooltipLocation.textContent = details?.location ?? '';
         this.tooltipLocation.parentElement.hidden = !details?.location;
+        this.tooltipMissingRoom.textContent = details?.missingRoom ? MISSING_ROOM_LABEL : '';
+        this.tooltipMissingRoom.hidden = !details?.missingRoom;
         const color = this.tooltipTarget?.style.getPropertyValue('--calendar-event-color');
         this.tooltip.style.setProperty('--calendar-tooltip-event-color', color || '');
         this.positionEventTooltip();
@@ -753,7 +769,8 @@ export class CalendarPreview {
         this.source.hidden = !hasResults;
         this.statusTitle.textContent = title || '';
         this.statusTitle.hidden = !title;
-        this.status.textContent = [message || description, canSignIn && CONSENT_NOTICE].filter(Boolean).join(' ');
+        this.status.textContent = [message || description, canSignIn && CONSENT_NOTICE,
+            canSignIn && CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && CALENDAR_ROOM_WARNINGS_DISCLOSURE].filter(Boolean).join(' ');
         this.canChangeSetup = !BUNDLED_CALENDAR_CLIENT_ID && ['disconnected', 'sign-in-error'].includes(state);
         const canRefresh = hasResults || ['loading', 'renewable', 'stale', 'error', 'privacy-changed', 'declined-changed', 'access-changed'].includes(state);
         this.settings.hidden = !canRefresh && !canSignIn && state !== 'setup';
@@ -924,7 +941,8 @@ export class CalendarPreview {
         if (displayed?.length !== events.length || !events.every((event, index) => {
             const old = displayed[index];
             return old.title === event.title && old.allDay === event.allDay && old.color === event.color &&
-                old.start === event.start && old.end === event.end && old.location === event.location && old.zoomUrl === event.zoomUrl;
+                old.start === event.start && old.end === event.end && old.location === event.location &&
+                old.zoomUrl === event.zoomUrl && old.missingRoom === event.missingRoom;
         }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles);
         this.workingLocations = hideTitles ? [] : workingLocations;
         this.updateWorkingLocation();
