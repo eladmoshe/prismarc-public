@@ -11,7 +11,11 @@
 </p>
 
 <p align="center">
-  <a href="#install-prismarc"><strong>Install PrismArc</strong></a> ·
+  <a href="https://chromewebstore.google.com/detail/prismarc/gapafhckgjeacifegngkfooeflfogbbh"><strong>Add to Chrome</strong></a>
+</p>
+
+<p align="center">
+  <a href="#build-from-source">Build from source</a> ·
   <a href="#first-steps">First steps</a> ·
   <a href="#privacy">Privacy</a>
 </p>
@@ -61,7 +65,11 @@ For keyboard access, open **Settings → Element capture** and assign **⌘⇧2*
 
 ## Install PrismArc
 
-Build and load PrismArc from source. You’ll need **desktop Chrome 116 or newer**, Git, and Node.js **22.13+ on the 22.x line or 24+** with npm.
+[Add to Chrome](https://chromewebstore.google.com/detail/prismarc/gapafhckgjeacifegngkfooeflfogbbh) from the Chrome Web Store.
+
+### Build from source
+
+To load PrismArc as an unpacked extension, build it from source. You’ll need **desktop Chrome 116 or newer**, Git, and Node.js **22.13+ on the 22.x line or 24+** with npm.
 
 ```sh
 git clone https://github.com/eladmoshe/prismarc-public.git
