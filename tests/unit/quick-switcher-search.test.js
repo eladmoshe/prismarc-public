@@ -254,6 +254,70 @@ test('hostname ranking requires label boundaries and ignores common hostname dec
     }
 });
 
+test('site queries select the visited homepage while specific queries can still select deeper history', () => {
+    const home = 'https://www.google.com/';
+    const queryVariant = `${home}?q=dog`;
+    const search = `${home}search?q=dog`;
+    const history = [
+        { id: 'home', url: home, title: 'Google', lastVisitTime: 10 },
+        { id: 'query', url: queryVariant, title: 'Google', lastVisitTime: 30 },
+        { id: 'search', url: search, title: 'Google dog results', lastVisitTime: 20 },
+    ];
+    for (const query of ['goo', 'Google', 'google.com', 'www.google.com']) {
+        const results = mergeSearchResults({ history }, query, context);
+        assert.equal(results[0].url, home, query);
+        assert.deepEqual(new Set(results.map(item => item.url)), new Set([home, queryVariant, search]));
+        for (const result of results) assert.deepEqual(result.historyUrls, [result.url]);
+    }
+    for (const query of ['google dog', 'dog', 'google.com/search']) {
+        const results = mergeSearchResults({ history }, query, context);
+        assert.equal(results[0].url, search, query);
+    }
+    assert.equal(mergeSearchResults({ history }, '', context)[0].url, queryVariant);
+});
+
+test('site queries prefer shallower history paths and use recency for equally specific results', () => {
+    const host = 'https://www.example.test';
+    const history = [
+        { id: 'guide', url: `${host}/help/guide`, title: 'Example', lastVisitTime: 30 },
+        { id: 'help', url: `${host}/help`, title: 'Example', lastVisitTime: 10 },
+        { id: 'settings', url: `${host}/settings`, title: 'Example', lastVisitTime: 20 },
+    ];
+    const results = mergeSearchResults({ history }, 'example', context);
+    assert.deepEqual(results.map(item => item.url), [`${host}/settings`, `${host}/help`, `${host}/help/guide`]);
+});
+
+test('homepage ranking keeps tab priority and preserves the bookmark position among history matches', () => {
+    const home = 'https://www.google.com/';
+    const openUrl = `${home}search?q=open`;
+    const bookmarkUrl = `${home}support`;
+    const historyUrl = `${home}search?q=dog`;
+    const results = mergeSearchResults({
+        tabs: [tab(1, openUrl, 'Open search')],
+        bookmarks: [{ id: 'support', url: bookmarkUrl, title: 'Google support' }],
+        history: [
+            { id: 'search', url: historyUrl, title: 'Google', lastVisitTime: 30 },
+            { id: 'home', url: home, title: 'Search the web', lastVisitTime: 10 },
+        ],
+    }, 'google', context);
+    assert.deepEqual(results.map(item => [item.source, item.url]), [
+        ['tab', openUrl], ['history', home], ['bookmark', bookmarkUrl], ['history', historyUrl],
+    ]);
+});
+
+test('a history homepage can displace more recent same-host variants at the result limit', () => {
+    const home = 'https://www.google.com/';
+    const history = [
+        { id: 'home', url: home, title: 'Google', lastVisitTime: 1 },
+        ...Array.from({ length: 30 }, (_, index) => ({
+            id: String(index), url: `${home}?q=fixture-${index}`, title: 'Google', lastVisitTime: index + 2,
+        })),
+    ];
+    const results = mergeSearchResults({ history }, 'google', context);
+    assert.equal(results.length, 30);
+    assert.equal(results[0].url, home);
+});
+
 test('matching pinned and ordinary open tabs precede stronger and newer history matches', () => {
     for (const title of ['cal', 'Calendar archive']) {
         const results = mergeSearchResults({

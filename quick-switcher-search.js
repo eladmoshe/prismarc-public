@@ -139,6 +139,32 @@ function matchScore(item, query) {
     return score + (item.source === 'tab' ? 30 : item.source === 'bookmark' ? 10 : 0);
 }
 
+function rankHistoryForSiteQuery(matches, hostnameScores) {
+    const historyByHost = new Map();
+    for (const [index, item] of matches.entries()) {
+        if (item.source !== 'history' || !hostnameScores.get(item)) continue;
+        const url = new URL(item.displayUrl || item.url);
+        let group = historyByHost.get(url.host);
+        if (!group) {
+            group = { slots: [], entries: [] };
+            historyByHost.set(url.host, group);
+        }
+        group.slots.push(index);
+        group.entries.push({
+            item,
+            depth: url.pathname.split('/').filter(Boolean).length,
+            hasQuery: Number(Boolean(url.search)),
+        });
+    }
+
+    // Keep the original slots, including those of bookmarks and other hosts.
+    // Stable sorting also preserves relevance and recency for equally specific URLs.
+    for (const { slots, entries } of historyByHost.values()) {
+        entries.sort((a, b) => a.depth - b.depth || a.hasQuery - b.hasQuery);
+        slots.forEach((slot, index) => { matches[slot] = entries[index].item; });
+    }
+}
+
 function displayTitle(title, href) {
     const url = new URL(href);
     const destination = oktaDestination(href);
@@ -217,14 +243,16 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
     const genericHistoryHosts = new Set();
     const matches = [...merged.values()].filter(item => item.matched);
     const hostnameScores = new Map(matches.map(item => [item, hostnameMatchScore(item.url, text)]));
-    return matches.sort((a, b) =>
+    matches.sort((a, b) =>
         hostnameScores.get(b) - hostnameScores.get(a) ||
         // Within the same hostname relevance, prefer switching to an open tab.
         Number(b.source === 'tab') - Number(a.source === 'tab') ||
         // Keep live tabs/bookmarks available; generic history should not crowd out useful recent pages.
         (!text ? Number(a.source === 'history' && a.genericTitle) - Number(b.source === 'history' && b.genericTitle) : 0) ||
         matchScore(b, text) - matchScore(a, text) || b.time - a.time ||
-        sourceOrder[a.source] - sourceOrder[b.source] || a.title.localeCompare(b.title))
+        sourceOrder[a.source] - sourceOrder[b.source] || a.title.localeCompare(b.title));
+    if (text) rankHistoryForSiteQuery(matches, hostnameScores);
+    return matches
         .filter(item => {
             if (text || item.source !== 'history' || !item.genericTitle) return true;
             const host = new URL(item.url).hostname.replace(/^(www|mobile|m)\./, '');
