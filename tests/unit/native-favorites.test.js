@@ -325,6 +325,93 @@ test('new browser session remaps saved URLs without trusting reused tab IDs', as
     assert.equal(restored.find(tab => tab.id === 1).baseUrl, 'https://unrelated.test/');
 });
 
+test('restart without native pins keeps each Space’s Favorites and reattaches a late native pin', async () => {
+    const original = new NativeFavorites();
+    const [late, closed, manual] = await original.dispatch({ action: 'pin', tabIds: [1, 2, 3] });
+    const store = scopedStore();
+    const workOrder = idsOf(await get(store, 'work'));
+    await store.dispatch({ ...scope, action: 'close', favoriteId: closed.favoriteId, tabId: closed.id });
+    const order = idsOf([manual, closed, late]);
+    await store.dispatch({ ...scope, action: 'reorder', favoriteIds: order });
+    const latestUrl = 'https://site.test/navigated?last=1#current';
+    await chrome.tabs.update(late.id, { url: latestUrl });
+    await get(store);
+
+    session = {}; chrome.storage.session = area(session);
+    const windowId = 41;
+    tabs = [
+        { id: 1, windowId, index: 0, pinned: false, url: 'about:blank' },
+        { id: 2, windowId: 99, index: 0, pinned: true, url: latestUrl, incognito: true }
+    ];
+    const context = { spaceIds: ['home', 'work', 'fresh'], activeSpaceId: 'fresh' };
+    const restarted = scopedStore(context);
+    restarted.install(); await restarted.native.chain;
+    const tiles = await get(restarted, 'home', windowId);
+    assert.deepEqual(idsOf(tiles), order);
+    assert.deepEqual(tiles.map(tile => [tile.id, tile.index, tile.closed, tile.url]), [
+        [null, 0, true, manual.baseUrl], [null, 1, true, closed.baseUrl], [null, 2, true, late.baseUrl]
+    ]);
+    assert.deepEqual(idsOf(await get(restarted, 'work', windowId)), workOrder);
+    const privateTiles = await get(restarted, 'fresh', 99);
+    assert.deepEqual(privateTiles.map(tile => tile.id), [2]);
+    assert.notEqual(privateTiles[0].favoriteId, late.favoriteId);
+
+    const open = { ...scope, windowId, action: 'reset', favoriteId: manual.favoriteId };
+    const create = chrome.tabs.create;
+    chrome.tabs.create = async () => { throw new Error('cannot create tab'); };
+    await assert.rejects(restarted.dispatch(open), /cannot create tab/);
+    chrome.tabs.create = create;
+    assert.deepEqual(idsOf(await get(restarted, 'home', windowId)), order);
+    // A second browser restart must preserve the queue and ownership too.
+    session = {}; chrome.storage.session = area(session);
+    const nextWindowId = 42;
+    tabs[0].windowId = nextWindowId;
+    const worker = scopedStore(context);
+    worker.install(); await worker.native.chain;
+    const nextOpen = { ...open, windowId: nextWindowId };
+    assert.deepEqual(idsOf(await get(worker, 'home', nextWindowId)), order);
+    await Promise.all([worker.dispatch(nextOpen), worker.dispatch({ ...nextOpen, action: 'open' })]);
+    assert.deepEqual(tabs.filter(tab => tab.pinned && tab.windowId === nextWindowId).map(tab => tab.url), [manual.baseUrl]);
+    const restoredTab = { id: 44, index: 1, windowId: nextWindowId, url: latestUrl, pinned: true };
+    tabs.push(restoredTab);
+    chrome.tabs.onCreated.listeners.at(-1)(restoredTab); await worker.native.chain;
+
+    const restored = await get(worker, 'home', nextWindowId);
+    assert.deepEqual(idsOf(restored), order);
+    assert.equal(restored[1].closed, true);
+    assert.equal(restored[2].id, restoredTab.id);
+    assert.equal(restored[2].baseUrl, late.baseUrl);
+    assert.equal(restored[2].url, latestUrl);
+    assert.deepEqual(idsOf(await get(worker, 'work', nextWindowId)), workOrder);
+    assert.deepEqual(await get(worker, 'fresh', nextWindowId), []);
+    assert.equal(local.nativeFavoriteSnapshot.filter(record => record.favoriteId === late.favoriteId).length, 1);
+    assert.equal(worker.native.restoreQueue.length, 0);
+});
+
+test('queued Favorites count toward capacity and keep reordered slots after removal and worker wake', async () => {
+    const original = new NativeFavorites();
+    const before = await original.dispatch({ action: 'pin', tabIds: Array.from({ length: 12 }, (_, index) => index + 1) });
+    session = {}; chrome.storage.session = area(session);
+    tabs = tabs.slice(12);
+    const restarted = new NativeFavorites();
+    await assert.rejects(restarted.dispatch({ action: 'pin', windowId: 1, tabIds: [13] }), /up to 12/);
+    const order = idsOf(before).reverse();
+    const reordered = await restarted.dispatch({ action: 'reorder', windowId: 1, favoriteIds: order });
+    assert.deepEqual(idsOf(reordered), order);
+    assert.ok(reordered.every(tile => tile.closed));
+
+    const removed = order.splice(4, 1)[0];
+    await restarted.dispatch({ action: 'remove', windowId: 1, favoriteId: removed });
+    const worker = new NativeFavorites();
+    const remaining = await worker.dispatch({ action: 'get', windowId: 1 });
+    assert.deepEqual(idsOf(remaining), order);
+    assert.deepEqual(remaining.map(tile => tile.index), order.map((_, index) => index));
+    assert.equal(local.nativeFavoriteSnapshot.some(record => record.favoriteId === removed), false);
+    const added = await worker.dispatch({ action: 'pin', windowId: 1, tabIds: [13] });
+    assert.deepEqual(idsOf(added.slice(0, -1)), order);
+    assert.equal(added.at(-1).id, 13);
+});
+
 test('native pin, navigation, replacement, unpin and close are tracked with the sidebar closed', async () => {
     const store = new NativeFavorites(); store.install(); await store.chain;
     const baseUrl = tabs[0].url;
@@ -433,12 +520,12 @@ test('the first close after upgrading a suspended worker recovers a legacy pin o
     assert.doesNotMatch(JSON.stringify([local, session]), /private-fixture/);
 });
 
-test('late native window restoration exposes closed Favorites only to their original window', async () => {
-    tabs = tabs.slice(0, 4);
-    tabs[2].windowId = tabs[3].windowId = 2;
+test('late native window restoration exposes unloaded Favorites only to their original window', async () => {
+    tabs = tabs.slice(0, 5);
+    tabs[2].windowId = tabs[3].windowId = tabs[4].windowId = 2;
     const original = new NativeFavorites();
     original.install(); await original.chain;
-    await original.dispatch({ action: 'pin', tabIds: [1, 2, 3, 4] });
+    await original.dispatch({ action: 'pin', tabIds: [1, 2, 3, 4, 5] });
     const first = await original.dispatch({ action: 'get', windowId: 1 });
     const second = await original.dispatch({ action: 'get', windowId: 2 });
     for (const tab of [tabs[1], tabs[3]]) {
@@ -457,13 +544,15 @@ test('late native window restoration exposes closed Favorites only to their orig
     chrome.tabs.onUpdated.listeners.at(-1)(42, { url: tabs[0].url }, tabs[0]);
     await restored.chain;
     tabs.push({ id: 41, index: 0, windowId: 91, pinned: true, url: first[0].url });
-    chrome.tabs.onCreated.listeners.at(-1)(tabs[1]); await restored.chain;
+    // A sidebar query can run before the queued native creation event.
     const firstRestored = await restored.dispatch({ action: 'get', windowId: 91 });
     const secondRestored = await restored.dispatch({ action: 'get', windowId: 92 });
     assert.deepEqual(firstRestored.map(item => item.favoriteId), first.map(item => item.favoriteId));
     assert.deepEqual(secondRestored.map(item => item.favoriteId), second.map(item => item.favoriteId));
     assert.equal(firstRestored[1].closed, true);
     assert.equal(secondRestored[1].closed, true);
+    assert.equal(secondRestored[2].closed, true);
+    assert.equal(secondRestored[2].id, null);
     await assert.rejects(restored.dispatch({ action: 'open', windowId: 92, favoriteId: first[1].favoriteId }));
 });
 

@@ -92,6 +92,7 @@ export class NativeFavorites {
         if (!this.restoreQueue.length) return;
         const anchors = [];
         for (const tab of pinned) {
+            if (this.records.has(tab.id)) continue;
             const url = tabUrl(tab), matches = this.restoreQueue.filter(saved => saved.url === url);
             if (url && matches.length === 1 && matches[0].group && pinned.filter(other => tabUrl(other) === url).length === 1) {
                 anchors.push({ id: tab.windowId, group: matches[0].group });
@@ -102,14 +103,31 @@ export class NativeFavorites {
             if (current === group) continue;
             if (anchors.some(other => (other.id === id) !== (other.group === group))) continue;
             if ([...this.windowGroups].some(([other, assigned]) => other !== id && assigned === group)) continue;
-            if (current && [...this.records.values(), ...this.closed.values()].some(record => record.group === current)) continue;
+            if (current && (this.unloadedFor(current).length ||
+                [...this.records.values()].some(record => record.group === current))) continue;
             this.windowGroups.set(id, group);
         }
     }
 
+    // Keep pending native restoration separate from explicitly closed Favorites.
+    // Both are unloaded when their window group is known.
+    unloadedFor(group) {
+        return group ? [...this.closed.values(), ...this.restoreQueue].filter(record => record.group === group) : [];
+    }
+
+    takeUnloaded(favoriteId) {
+        const record = this.closed.get(favoriteId);
+        if (record) {
+            this.closed.delete(favoriteId);
+            return record;
+        }
+        const index = this.restoreQueue.findIndex(item => item.favoriteId === favoriteId);
+        if (index >= 0) return this.restoreQueue.splice(index, 1)[0];
+    }
+
     removeSlot(removed) {
         if (removed?.group) {
-            for (const record of [...this.closed.values(), ...this.records.values()]) {
+            for (const record of [...this.unloadedFor(removed.group), ...this.records.values()]) {
                 if (record.group === removed.group && record.index > removed.index) record.index--;
             }
         }
@@ -137,7 +155,7 @@ export class NativeFavorites {
             if (index >= 0) record = this.restoreQueue.splice(index, 1)[0];
         }
         let index = tab.index;
-        for (const item of [...this.closed.values()].filter(item => item.group === group).sort((a, b) => a.index - b.index)) {
+        for (const item of this.unloadedFor(group).sort((a, b) => a.index - b.index)) {
             if (item.index <= index) index++;
         }
         this.records.set(tab.id, { favoriteId: record?.favoriteId || (tab.incognito ? `private-${tab.id}` : crypto.randomUUID()),
@@ -175,17 +193,22 @@ export class NativeFavorites {
     }
 
     async list(windowId) {
-        const tabs = await chrome.tabs.query({ pinned: true, ...(Number.isInteger(windowId) ? { windowId } : {}) });
+        const scoped = Number.isInteger(windowId);
+        const pinned = await chrome.tabs.query({ pinned: true, ...(scoped && !this.restoreQueue.length ? { windowId } : {}) });
+        this.bindRestoredWindows(pinned.filter(tab => !tab.incognito));
+        const tabs = scoped ? pinned.filter(tab => tab.windowId === windowId) : pinned;
         for (const tab of tabs) this.track(tab);
-        const windows = Number.isInteger(windowId) ? [windowId] : [...new Set([...this.windowGroups.keys(), ...tabs.map(t => t.windowId)])];
+        const windows = scoped ? [windowId] : [...new Set([...this.windowGroups.keys(), ...tabs.map(t => t.windowId)])];
         return windows.flatMap(id => {
             const group = this.windowGroups.get(id);
             const live = tabs.filter(t => t.windowId === id && this.records.has(t.id)).sort((a, b) => a.index - b.index)
                 .map(tab => ({ ...tab, ...this.records.get(tab.id) }));
-            const closed = [...this.closed.values()].filter(record => record.group === group)
-                .map(record => ({ ...record, id: null, windowId: id, active: false, pinned: true }));
+            const unloaded = new Map(this.unloadedFor(group).map(record => [record.favoriteId, record]));
+            const closed = [...unloaded.values()].map(record => ({
+                ...record, id: null, tabId: null, windowId: id, url: record.baseUrl, active: false, pinned: true, closed: true
+            }));
             return arrange(live, closed).map((item, index) => {
-                const record = item.closed ? this.closed.get(item.favoriteId) : this.records.get(item.id);
+                const record = item.closed ? unloaded.get(item.favoriteId) : this.records.get(item.id);
                 if (record) record.index = index;
                 return { ...item, index };
             });
@@ -196,9 +219,11 @@ export class NativeFavorites {
         const selected = await getFavoriteTabs(tabIds);
         for (const windowId of limit === Infinity ? [] : new Set(selected.map(tab => tab.windowId))) {
             const additions = selected.filter(tab => tab.windowId === windowId && !tab.pinned).length;
+            if (!additions) continue;
+            if (this.restoreQueue.length) await this.list(windowId);
             const live = await chrome.tabs.query({ pinned: true, windowId });
-            const unloaded = [...this.closed.values()].filter(item => item.group === this.windowGroups.get(windowId));
-            if (additions && live.length + unloaded.length + additions > limit) {
+            const unloaded = this.unloadedFor(this.windowGroups.get(windowId));
+            if (live.length + unloaded.length + additions > limit) {
                 throw new Error(`Favorites is full. You can add up to ${MAX_FAVORITES} per window. Remove a Favorite to make room.`);
             }
         }
@@ -223,12 +248,7 @@ export class NativeFavorites {
             }
             this.detach(record.tabId);
         }
-        const closed = this.closed.get(favoriteId);
-        if (!keepClosed && closed) {
-            this.closed.delete(favoriteId);
-            this.removeSlot(closed);
-        }
-        this.restoreQueue = this.restoreQueue.filter(item => item.favoriteId !== favoriteId);
+        if (!keepClosed) this.removeSlot(this.takeUnloaded(favoriteId));
     }
 
     async changeFavorite({ action, favoriteId, favoriteIds, windowId }) {
@@ -247,8 +267,8 @@ export class NativeFavorites {
                 if (tab.index !== nativeIndex) await chrome.tabs.move(item.id, { index: nativeIndex });
                 nativeIndex++;
             }
-            for (const [index, id] of favoriteIds.entries()) {
-                if (this.closed.has(id)) this.closed.get(id).index = index;
+            for (const record of this.unloadedFor(this.windowGroups.get(windowId))) {
+                record.index = favoriteIds.indexOf(record.favoriteId);
             }
             return;
         }
@@ -261,9 +281,8 @@ export class NativeFavorites {
         } else {
             const index = items.slice(0, item.index).filter(tab => !tab.closed).length;
             const tab = await chrome.tabs.create({ windowId, url: item.baseUrl, pinned: true, active: true, index });
-            const record = this.closed.get(favoriteId);
+            const record = this.takeUnloaded(favoriteId);
             this.records.set(tab.id, { ...record, closed: false, tabId: tab.id, url: item.baseUrl });
-            this.closed.delete(favoriteId);
         }
     }
 
