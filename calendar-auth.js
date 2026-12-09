@@ -43,18 +43,19 @@ export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedStat
         throw new CalendarConsentError('Invalid Calendar sign-in response.');
     }
     const scopes = params.get('scope')?.split(/\s+/) ?? [];
-    const emailGranted = requestedEmail && (scopes.includes('email') || scopes.includes(GOOGLE_EMAIL_SCOPE));
+    // Google can return both names for the same optional email grant.
+    const grantedEmailAliases = requestedEmail ? ['email', GOOGLE_EMAIL_SCOPE].filter(alias => scopes.includes(alias)) : [];
     const token = params.get('access_token');
     const expiry = params.get('expires_in');
     const expiresIn = Number(expiry);
     if (params.has('error') || params.getAll('access_token').length !== 1 || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token) ||
         token.length > 4096 || params.get('token_type')?.toLowerCase() !== 'bearer' ||
-        scopes.length !== (emailGranted ? 3 : 2) || !scopes.includes('openid') || !scopes.includes(CALENDAR_READ_SCOPE) ||
+        scopes.length !== 2 + grantedEmailAliases.length || !scopes.includes('openid') || !scopes.includes(CALENDAR_READ_SCOPE) ||
         !/^\d{1,6}$/.test(expiry) || expiresIn < 1) {
         throw new Error('Invalid Calendar sign-in response.');
     }
 
-    return { token, expiresAt: now + Math.min(expiresIn, 3600) * 1000, ...(emailGranted && { emailGranted }) };
+    return { token, expiresAt: now + Math.min(expiresIn, 3600) * 1000, ...(grantedEmailAliases.length > 0 && { emailGranted: true }) };
 }
 
 export async function getCalendarClient() {

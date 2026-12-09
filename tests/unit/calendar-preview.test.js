@@ -56,16 +56,23 @@ test('OAuth response validates destination, state, format, scope and expiry', ()
     ]) assert.throws(() => parseCalendarAuthResponse(result, callback, state), /Invalid Calendar sign-in/);
 });
 
-test('Calendar room email permission is optional and accepts Google’s canonical scope', () => {
+test('Calendar room email permission is optional and accepts either or both Google scope names', () => {
     const consent = new URL(createCalendarAuthUrl(clientId, callback, state, 'fixture-subject', { requestEmail: true, interactive: true }));
     assert.equal(consent.searchParams.get('scope'), `${CALENDAR_AUTH_SCOPES} email`);
     assert.equal(consent.searchParams.get('prompt'), 'consent');
     assert.equal(consent.searchParams.get('login_hint'), 'fixture-subject');
     assert.deepEqual(parseCalendarAuthResponse(`${callback}#${fragment()}`, callback, state, 100, true), { token, expiresAt: 3600100 });
-    for (const emailScope of ['email', 'https://www.googleapis.com/auth/userinfo.email']) {
-        const authorized = `${callback}#${fragment({ scope: `${CALENDAR_AUTH_SCOPES} ${emailScope}` })}`;
+    const canonicalEmail = 'https://www.googleapis.com/auth/userinfo.email';
+    const bothEmailNames = `email ${CALENDAR_READ_SCOPE} ${canonicalEmail} openid`;
+    for (const scope of [`${CALENDAR_AUTH_SCOPES} email`, `${CALENDAR_AUTH_SCOPES} ${canonicalEmail}`, bothEmailNames]) {
+        const authorized = `${callback}#${fragment({ scope })}`;
         assert.deepEqual(parseCalendarAuthResponse(authorized, callback, state, 100, true), { token, expiresAt: 3600100, emailGranted: true });
         assert.throws(() => parseCalendarAuthResponse(authorized, callback, state, 100), /Invalid Calendar sign-in/);
+    }
+    for (const scope of [`${bothEmailNames} profile`, `openid email ${canonicalEmail}`, `${CALENDAR_READ_SCOPE} email ${canonicalEmail}`,
+        `${bothEmailNames} email`]) {
+        const response = `${callback}#${fragment({ scope })}`;
+        assert.throws(() => parseCalendarAuthResponse(response, callback, state, 100, true), /Invalid Calendar sign-in/);
     }
 });
 
