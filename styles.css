@@ -373,6 +373,29 @@ h3 {
     background-color: rgba(0, 0, 0, 0.1);
 }
 
+.pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id]::after {
+    content: '';
+    position: absolute;
+    inset-block-end: 5px;
+    inset-inline-start: 5px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: #23834f;
+    pointer-events: none;
+}
+
+[data-space-theme="prismarc"] .pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id]:not(.active)::after {
+    background: #6bb78a;
+}
+
+@media (forced-colors: active) {
+    .pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id]::after {
+        outline: 1px solid ButtonText;
+        outline-offset: -1px;
+    }
+}
+
 /* Dim the favicon and its backing for closed Favorites. */
 .pinned-favicon:not([data-tab-id]) > .sidebar-favicon {
     opacity: .72;
