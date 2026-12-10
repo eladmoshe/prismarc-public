@@ -8,6 +8,7 @@ import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarCli
 import { CALENDAR_DAY_LIMIT, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
 const HALF_HOUR = HOUR / 2;
+const NOW_VIEWPORT_FRACTION = 0.2;
 const MIN_EVENT_BLOCK_HEIGHT = 4;
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
@@ -203,7 +204,7 @@ export class CalendarPreview {
         });
         this.previousDay.addEventListener('click', () => this.selectCalendarDay(this.dayOffset - 1));
         this.nextDay.addEventListener('click', () => this.selectCalendarDay(this.dayOffset + 1));
-        find('.calendar-preview-today').addEventListener('click', () => this.selectCalendarDay(0, { centerNow: true }));
+        find('.calendar-preview-today').addEventListener('click', () => this.selectCalendarDay(0, { jumpToNow: true }));
         this.card.addEventListener('keydown', event => this.navigateDateByKey(event));
         this.card.addEventListener('scroll', event => {
             if (!this.tooltip.contains(event.target)) this.queueEventTooltipPosition();
@@ -394,7 +395,7 @@ export class CalendarPreview {
         this.position();
         if (!this.anchor) return;
         this.today = getLocalCalendarDay(new Date(Date.now()));
-        this.centerNow = false;
+        this.jumpToNow = false;
         this.renderDay(this.today);
         if (this.connecting) this.setLoadState('connecting');
         else {
@@ -462,7 +463,7 @@ export class CalendarPreview {
         this.renderEvents();
         this.day = this.today;
         this.dayOffset = 0;
-        this.centerNow = false;
+        this.jumpToNow = false;
     }
 
     revealCard() {
@@ -543,12 +544,12 @@ export class CalendarPreview {
         }
     }
 
-    selectCalendarDay(offset, { centerNow = false } = {}) {
+    selectCalendarDay(offset, { jumpToNow = false } = {}) {
         if (!this.anchor || this.connecting || !Number.isInteger(offset) || Math.abs(offset) > CALENDAR_DAY_LIMIT) return;
         const rolled = this.syncToday();
         if (offset === this.dayOffset && !rolled) {
-            if (centerNow && offset === 0) {
-                this.centerNow = true;
+            if (jumpToNow && offset === 0) {
+                this.jumpToNow = true;
                 this.clearEventTooltip();
                 if (this.schedule.hidden && !this.loadAbort && this.loadState !== 'empty') return this.load();
                 this.positionSchedule();
@@ -557,7 +558,7 @@ export class CalendarPreview {
         }
         this.cancelLoad();
         this.rememberTodayScroll();
-        this.centerNow = centerNow && offset === 0;
+        this.jumpToNow = jumpToNow && offset === 0;
         // Keep the header in place while a preview above its Favorite loads another date.
         if (this.card.style.top === 'auto') this.card.style.height = `${this.card.offsetHeight}px`;
         this.renderDay(offset === 0 ? this.today : getLocalCalendarDay(this.today.start, offset), offset);
@@ -905,7 +906,7 @@ export class CalendarPreview {
     rollDay(today) {
         this.clearCache();
         this.today = today;
-        this.centerNow = false;
+        this.jumpToNow = false;
         this.renderDay(today);
     }
 
@@ -1110,17 +1111,20 @@ export class CalendarPreview {
     }
 
     positionSchedule(scrollTop) {
-        if (this.schedule.hidden || (this.schedulePositioned && !this.centerNow)) return;
-        const hourHeight = 2 * this.hours.firstElementChild.offsetHeight;
-        const focusTime = this.dayOffset
-            ? Math.min(...this.displayedEvents.map(event => event.start ?? Infinity))
-            : Date.now();
-        const hour = Number.isFinite(focusTime) ? (focusTime - this.day.start) / HOUR : 0;
-        this.schedule.scrollTop = this.centerNow
-            ? Math.max(0, hour * hourHeight - this.schedule.clientHeight / 2)
-            : scrollTop ?? Math.max(0, (Math.floor(hour) - 1) * hourHeight);
+        if (this.schedule.hidden || (this.schedulePositioned && !this.jumpToNow)) return;
+        if (scrollTop != null && !this.jumpToNow) {
+            this.schedule.scrollTop = scrollTop;
+        } else if (!this.dayOffset) {
+            const markerTop = this.events.offsetTop + this.nowMarker.offsetTop;
+            this.schedule.scrollTop = markerTop - this.schedule.clientHeight * NOW_VIEWPORT_FRACTION;
+        } else {
+            const firstStart = Math.min(...this.displayedEvents.map(event => event.start ?? Infinity));
+            const hour = Number.isFinite(firstStart) ? (firstStart - this.day.start) / HOUR : 0;
+            const hourHeight = 2 * this.hours.firstElementChild.offsetHeight;
+            this.schedule.scrollTop = Math.max(0, (Math.floor(hour) - 1) * hourHeight);
+        }
         this.schedulePositioned = true;
-        this.centerNow = false;
+        this.jumpToNow = false;
     }
 
     showResults({ events, workingLocations = [], partial, hideTitles, scrollTop }, message = '') {
