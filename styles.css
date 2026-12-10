@@ -373,7 +373,10 @@ h3 {
     background-color: rgba(0, 0, 0, 0.1);
 }
 
-.pinned-favicon:not([data-tab-id]) .sidebar-favicon { opacity: .72; }
+/* Dim the favicon and its backing for closed favorites and space pins. */
+:is(.pinned-favicon:not([data-tab-id]), .tab.bookmark-only) > .sidebar-favicon {
+    opacity: .72;
+}
 
 .favorite-remove {
     position: absolute;
@@ -1528,9 +1531,8 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
 
-/* Favorites with no open tab are dimmed so open ones stand out, as in Arc */
-.tab.bookmark-only .tab-favicon {
-    opacity: 0.5;
+.tab.bookmark-only .sidebar-favicon {
+    filter: grayscale(1);
 }
 
 .tab.bookmark-only .tab-title-display {
