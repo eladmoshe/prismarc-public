@@ -1597,8 +1597,8 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
 }
 
 [data-tab-type="pinned"] .tab[data-bookmark-id][data-tab-id] > .sidebar-favicon::after {
-    right: -3px;
-    bottom: -3px;
+    inset-inline-start: -3px;
+    inset-block-end: -3px;
 }
 
 /* Selected tabs have a light surface in the dark theme as well. */
