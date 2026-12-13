@@ -374,26 +374,8 @@ h3 {
 }
 
 .pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id]::after {
-    content: '';
-    position: absolute;
     inset-block-end: 5px;
     inset-inline-start: 5px;
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: #23834f;
-    pointer-events: none;
-}
-
-[data-space-theme="prismarc"] .pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id]:not(.active)::after {
-    background: #6bb78a;
-}
-
-@media (forced-colors: active) {
-    .pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id]::after {
-        outline: 1px solid ButtonText;
-        outline-offset: -1px;
-    }
 }
 
 /* Dim the favicon and its backing for closed Favorites. */
@@ -1554,14 +1536,8 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
 
-.tab.bookmark-only > .sidebar-favicon {
-    opacity: .4;
-    filter: grayscale(1);
-}
-
 .tab.bookmark-only .tab-title-display {
-    font-style: italic;
-    color: rgba(51, 51, 51, 0.6);
+    opacity: .8;
 }
 
 .tab.multi-selected {
@@ -1604,6 +1580,40 @@ body:has(.space-pin-drag-slot, .pinned-favicons > .favorite-drop-slot) .tab-drag
     width: 100%;
     height: 100%;
     object-fit: contain;
+}
+
+/* Shared open indicator for Favorites tiles and bookmark-backed Space pin rows. */
+:is(
+    .pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id],
+    [data-tab-type="pinned"] .tab[data-bookmark-id][data-tab-id] > .sidebar-favicon
+)::after {
+    content: '';
+    position: absolute;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--open-pin-led-color, #23834f);
+    pointer-events: none;
+}
+
+[data-tab-type="pinned"] .tab[data-bookmark-id][data-tab-id] > .sidebar-favicon::after {
+    right: -3px;
+    bottom: -3px;
+}
+
+/* Selected tabs have a light surface in the dark theme as well. */
+:is(.tab, .pinned-favicon).active {
+    --open-pin-led-color: #23834f;
+}
+
+@media (forced-colors: active) {
+    :is(
+        .pinned-favicons > .favorite-tile > .pinned-favicon[data-tab-id],
+        [data-tab-type="pinned"] .tab[data-bookmark-id][data-tab-id] > .sidebar-favicon
+    )::after {
+        outline: 1px solid ButtonText;
+        outline-offset: -1px;
+    }
 }
 
 .tab-audio-indicator {
@@ -2434,10 +2444,6 @@ body:has(> .sidebar-container[data-space-theme="prismarc"]) {
         box-shadow: inset 0 0 0 2px rgba(236, 239, 241, 0.7);
     }
 
-    .tab.bookmark-only .tab-title-display {
-        color: rgba(236, 239, 241, 0.6);
-    }
-
     .tab-domain-display {
         color: rgba(255, 255, 255, 0.8);
     }
@@ -2515,6 +2521,7 @@ body:has(> .sidebar-container[data-space-theme="prismarc"]) {
 }
 
 .sidebar-container[data-space-theme="prismarc"] {
+    --open-pin-led-color: #6bb78a;
     --space-control-bg: #ffffff0f;
     --space-control-hover-bg: #ffffff1f;
     --space-control-active-bg: #ffffff29;
@@ -2567,7 +2574,7 @@ body:has(> .sidebar-container[data-space-theme="prismarc-light"]) {
 [data-space-theme="prismarc-light"] :is(.space-toggle-chevron, .space-name, .folder-name, .tab-title-display, .tab-title-input) {
     color: var(--prismarc-light-ink);
 }
-[data-space-theme="prismarc-light"] :is(h3, .tab-domain-display, .tab.bookmark-only .tab-title-display) {
+[data-space-theme="prismarc-light"] :is(h3, .tab-domain-display) {
     color: var(--prismarc-light-muted);
     opacity: 1;
 }
