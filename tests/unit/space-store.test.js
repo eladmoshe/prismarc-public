@@ -1268,6 +1268,54 @@ for (const [defaultName, protectedId] of [['b', 'b'], ['missing', 'a']]) {
         assert.deepEqual(local.spaces, before);
     });
 }
+
+test('a failed name read does not interrupt bookmark assignment or block later renames', async () => {
+    const get = chrome.storage.local.get;
+    chrome.storage.local.get = async key => {
+        if (key === 'tabNameOverridesById') throw new Error('Storage unavailable');
+        return get(key);
+    };
+    await Utils.setTabNameOverride(1, tabs[0].url, 'Unavailable');
+    chrome.storage.local.get = get;
+    await Utils.setTabNameOverride(2, tabs[1].url, 'Saved');
+    assert.deepEqual(await Utils.getTabNameOverrides(), { 2: { name: 'Saved', originalDomain: 'two.test' } });
+});
+
+test('concurrent temporary tab renames and cleanup preserve unrelated names', async () => {
+    await Promise.all([
+        Utils.setTabNameOverride(1, tabs[0].url, 'First'),
+        Utils.setTabNameOverride(2, tabs[1].url, 'Second'),
+    ]);
+    assert.deepEqual(await Utils.getTabNameOverrides(), {
+        1: { name: 'First', originalDomain: 'one.test' },
+        2: { name: 'Second', originalDomain: 'two.test' },
+    });
+    await Promise.all([
+        Utils.removeTabNameOverride(1),
+        Utils.setTabNameOverride(2, tabs[1].url, 'Edited'),
+    ]);
+    assert.deepEqual(await Utils.getTabNameOverrides(), { 2: { name: 'Edited', originalDomain: 'two.test' } });
+});
+
+test('a rename during restart preserves the name restored for another tab', async () => {
+    session.spaceSession = false;
+    const nameOverride = { name: 'Restored', originalDomain: 'one.test' };
+    local.spaceTabSnapshot = [{ spaceId: 'a', section: 'temporaryTabs', order: 0, url: tabs[0].url, nameOverride }];
+    const save = chrome.storage.local.set;
+    let rename;
+    chrome.storage.local.set = async values => {
+        if (values.spaceTabSnapshot && values.tabNameOverridesById) {
+            rename = Utils.setTabNameOverride(2, tabs[1].url, 'Edited');
+        }
+        await save(values);
+    };
+    await new SpaceStore().dispatch({ action: 'get' });
+    await rename;
+    assert.deepEqual(await Utils.getTabNameOverrides(), {
+        1: nameOverride, 2: { name: 'Edited', originalDomain: 'two.test' },
+    });
+});
+
 test('restart remaps URLs to new IDs and retains stored order', async () => {
     session.spaceSession = false;
     local.spaceTabSnapshot = [

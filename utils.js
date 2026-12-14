@@ -136,37 +136,28 @@ const Utils = {
         return result.tabNameOverridesById || {}; // Changed key
     },
 
-    // Save all overrides (keyed by tabId)
-    saveTabNameOverrides: async function (overrides) {
-        await chrome.storage.local.set({ tabNameOverridesById: overrides }); // Changed key
+    setTabNameOverride: async function (tabId, url, name) {
+        if (!tabId || !url || !name) return;
+        return this.withPinnedTabStates(async () => {
+            // A failed title update must not interrupt bookmark opening and assignment.
+            try {
+                const overrides = await this.getTabNameOverrides();
+                overrides[tabId] = { name, originalDomain: new URL(url).hostname };
+                await chrome.storage.local.set({ tabNameOverridesById: overrides });
+            } catch (error) {
+                Logger.error('Could not save tab name override.', error);
+            }
+        });
     },
 
-    // Set or update a single override using tabId
-    setTabNameOverride: async function (tabId, url, name) { // Added tabId, kept url for domain
-        if (!tabId || !url || !name) return; // Basic validation
-
-        const overrides = await this.getTabNameOverrides();
-        try {
-            // Still store originalDomain in case we need it later, derived from the URL at time of setting
-            const originalDomain = new URL(url).hostname;
-            overrides[tabId] = { name: name, originalDomain: originalDomain }; // Use tabId as key
-            await this.saveTabNameOverrides(overrides);
-            Logger.log(`Override set for tab ${tabId}: ${name}`);
-        } catch (e) {
-            Logger.error("Error setting override - invalid URL?", url, e);
-        }
-    },
-
-    // Remove an override using tabId
-    removeTabNameOverride: async function (tabId) { // Changed parameter to tabId
+    removeTabNameOverride: async function (tabId) {
         if (!tabId) return;
-
-        const overrides = await this.getTabNameOverrides();
-        if (overrides[tabId]) { // Check using tabId
-            delete overrides[tabId]; // Delete using tabId
-            await this.saveTabNameOverrides(overrides);
-            Logger.log(`Override removed for tab ${tabId}`);
-        }
+        return this.withPinnedTabStates(async () => {
+            const overrides = await this.getTabNameOverrides();
+            if (!overrides[tabId]) return;
+            delete overrides[tabId];
+            await chrome.storage.local.set({ tabNameOverridesById: overrides });
+        });
     },
 
     // --- Pinned (Space Bookmark) Tab State ---
@@ -187,8 +178,8 @@ const Utils = {
         return states[tabId] || null;
     },
 
-    // Serialize binding read/modify/write across sidebars and the worker. The
-    // local chain is a fallback when Web Locks are unavailable.
+    // SpaceStore restores pin bindings and name overrides in one snapshot.
+    // Both maps must share this lock across sidebars and the worker.
     _pinnedStateChain: Promise.resolve(),
     withPinnedTabStates: function (op) {
         const locks = globalThis.navigator?.locks;
@@ -292,14 +283,13 @@ const Utils = {
         });
     },
 
-    // Function to archive a tab (likely called from context menu)
-    archiveTab: async function (tabId, windowId, spaceId) {
+    archiveSelectedTabs: async function (tabIds, windowId, spaceId) {
         try {
             windowId ??= (await chrome.windows.getCurrent()).id;
-            const result = await chrome.runtime.sendMessage({ type: 'manualArchiveTab', tabId, windowId, spaceId });
-            if (!result?.success) throw new Error('Could not archive tab');
+            const result = await chrome.runtime.sendMessage({ type: 'manualArchiveTabs', tabIds, windowId, spaceId });
+            if (!result?.success) throw new Error('Could not archive tabs');
         } catch (error) {
-            Logger.error(`Error archiving tab ${tabId}:`, error);
+            Logger.error('Could not archive selected tabs.', error);
         }
     },
 

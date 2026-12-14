@@ -178,6 +178,51 @@ test('a single trusted router dispatches Favorites and tour and ignores unrelate
     assert.equal((await request({ type: 'bookmarkOrder', operation: {} })).success, true);
 });
 
+test('Quick Pin follows the command tab across focus changes and ignores lost or moved targets', async t => {
+    const { commands: [command], chrome, commandFailures } = background();
+    globalThis.chrome = chrome;
+    globalThis.document = { getElementById: () => null };
+    t.after(() => { delete globalThis.chrome; delete globalThis.document; });
+    const { setupQuickPinListener } = await import('../../domManager.js');
+    const invoking = { id: 1, windowId: 5 };
+    const other = { id: 2, windowId: 5 };
+    const tabs = new Map([[1, invoking], [2, other]]);
+    const actions = [];
+    let sidebar, windowId = 5;
+    chrome.windows.getCurrent = async () => ({ id: windowId });
+    chrome.tabs.query = async () => [other]; // Focus changed before the sidebar received the command.
+    chrome.tabs.get = async id => {
+        if (!tabs.has(id)) throw new Error('Tab closed');
+        return tabs.get(id);
+    };
+    chrome.runtime.onMessage.addListener = listener => { sidebar = listener; };
+    chrome.runtime.sendMessage = async message => {
+        if (message.type === 'spaceStore') {
+            return { success: true, spaces: [{ id: 'home', temporaryTabs: [1], spaceBookmarks: [2] }] };
+        }
+        sidebar(message, { id: chrome.runtime.id });
+    };
+    setupQuickPinListener(null, (_, tab) => actions.push(['pin', tab.id]), (_, tab) => actions.push(['unpin', tab.id]));
+    const invoke = async tab => {
+        await command('quickPinToggle', tab);
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    await invoke(invoking);
+    await invoke(other);
+    await invoke(undefined); // With no supplied tab, use the worker's active tab.
+    chrome.tabs.query = async () => [];
+    await invoke(undefined);
+    await invoke({ id: -1, windowId: 5 });
+    tabs.delete(1);
+    await invoke(invoking);
+    tabs.set(1, { ...invoking, windowId: 6 });
+    await invoke(invoking);
+    windowId = 6; // The destination sidebar must also ignore an old-window command.
+    await invoke(invoking);
+    assert.deepEqual(actions, [['pin', 1], ['unpin', 2], ['unpin', 2]]);
+    assert.deepEqual(commandFailures, []);
+});
+
 test('adjacent-tab shortcuts tolerate no active or owned tab and report navigation failures', async () => {
     const { commands: [command], commandFailures, chrome } = background();
     chrome.tabs.query = async () => [];

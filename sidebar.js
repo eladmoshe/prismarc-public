@@ -3899,7 +3899,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
                     createInactiveSpace: (name, ids) => createInactiveSpaceWithTabs(name, ids, currentSpace.id, tab.id),
                     archive: async ids => {
                         clearTabSelection();
-                        for (const id of ids) await Utils.archiveTab(id, currentWindow.id, currentSpace?.id);
+                        await Utils.archiveSelectedTabs(ids, currentWindow.id, currentSpace?.id);
                     },
                     close: ids => closeSelectedTabs(ids, currentSpace.id),
                     clearSelection: clearMenuSelection

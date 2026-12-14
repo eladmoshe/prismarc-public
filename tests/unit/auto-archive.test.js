@@ -238,6 +238,34 @@ test('native activity protects a tab even if the saved timestamp is old', async 
     assert.equal(local.archivedTabs, undefined);
 });
 
+test('private audio changes do not create local idle activity records', async () => {
+    startBackground();
+    tabs[0].incognito = true;
+    for (const audible of [true, false]) {
+        tabs[0].audible = audible;
+        await Promise.all(chrome.tabs.onUpdated.listeners.map(fn => fn(1, { audible }, tabs[0])));
+    }
+    assert.equal(local.tabLastActivity, undefined);
+});
+
+test('a background tab gets a fresh idle interval when playback stops', async () => {
+    const old = Date.now() - threshold - 1000;
+    local.tabLastActivity = { 1: old };
+    tabs[0].audible = false;
+    const fireAlarm = startBackground();
+    const stoppedAt = Date.now();
+    await Promise.all(chrome.tabs.onUpdated.listeners.map(fn => fn(1, { audible: false }, tabs[0])));
+    await fireAlarm();
+    assert.deepEqual(removed, []);
+    assert.ok(local.tabLastActivity[1] >= stoppedAt);
+
+    // A later background reload alone must not extend that interval.
+    local.tabLastActivity[1] = old;
+    await Promise.all(chrome.tabs.onUpdated.listeners.map(fn => fn(1, { status: 'complete' }, tabs[0])));
+    await fireAlarm();
+    assert.deepEqual(removed, [1]);
+});
+
 test('auto-archive protects active and saved tabs while archiving idle tabs', async () => {
     tabs.push(
         { id: 2, windowId: 1, url: 'https://active.test/', active: true },
@@ -409,6 +437,55 @@ test('tabs that would be outside the archive limit are left open', async () => {
 });
 
 
+test('manual Archive rejects private tabs before writing any recovery record', async () => {
+    tabs[0].incognito = true;
+    tabs[0].pendingUrl = 'https://private.test/next';
+    tabs.push({ id: 2, windowId: 1, incognito: true, url: 'https://private.test/' });
+    startBackground();
+    const writes = [];
+    const { set } = chrome.storage.local;
+    chrome.storage.local.set = async values => {
+        if ('archivedTabs' in values) writes.push(values.archivedTabs);
+        await set(values);
+    };
+    for (const tabIds of [[1], [1, 2]]) {
+        const result = await requestFromSidebar({ type: 'manualArchiveTabs', tabIds, windowId: 1, spaceId: 'a' });
+        assert.equal(result.success, false);
+    }
+    assert.deepEqual(removed, []);
+    assert.deepEqual(writes, []);
+});
+
+test('one manual selection keeps all closed URLs recoverable and leaves overflow open in sidebar order', async () => {
+    tabs = Array.from({ length: 103 }, (_, i) => ({ id: i + 1, windowId: 1, url: `https://manual.test/${i}` }));
+    const ids = tabs.map(tab => tab.id).reverse();
+    const expected = tabs.slice(3).reverse().map(tab => tab.url);
+    startBackground();
+    chrome.runtime.sendMessage = requestFromSidebar;
+    await Utils.archiveSelectedTabs(ids, 1, 'a');
+    assert.deepEqual(removed, ids.slice(0, 100));
+    assert.deepEqual(tabs.map(tab => tab.id), [1, 2, 3]);
+    assert.deepEqual(local.archivedTabs.map(tab => tab.url), expected);
+});
+
+test('a navigation and rejected close in a manual selection leave only successful closes archived', async () => {
+    tabs.push({ id: 2, windowId: 1, url: 'https://two.test/' }, { id: 3, windowId: 1, url: 'https://three.test/' });
+    startBackground();
+    const { remove } = chrome.tabs;
+    chrome.tabs.remove = async id => {
+        if (id === 2) throw new Error('Cannot close');
+        await remove(id);
+    };
+    const held = suspendArchiveWrite();
+    const archive = requestFromSidebar({ type: 'manualArchiveTabs', tabIds: [1, 2, 3], windowId: 1, spaceId: 'a' });
+    await held.started;
+    tabs[0].pendingUrl = 'https://changed.test/';
+    held.releaseArchive();
+    await archive;
+    assert.deepEqual(removed, [3]);
+    assert.deepEqual(local.archivedTabs.map(tab => tab.url), ['https://three.test/']);
+});
+
 test('manual Archive saves the current destination and keeps the last window open', async () => {
     const tab = tabs[0];
     tab.title = 'Page we are leaving';
@@ -421,7 +498,7 @@ test('manual Archive saves the current destination and keeps the last window ope
         return replacement;
     };
     chrome.runtime.sendMessage = requestFromSidebar;
-    await Utils.archiveTab(1, 1, 'a');
+    await Utils.archiveSelectedTabs([1], 1, 'a');
     assert.deepEqual(removed, [1]);
     assert.deepEqual(tabs.map(t => t.id), [2]);
     assert.deepEqual(local.archivedTabs.map(({ spaceId, url, name }) => ({ spaceId, url, name })),
@@ -432,7 +509,7 @@ test('a completed Space move wins over a manual Archive still saving its row', a
     local.spaces.push(space('b'));
     startBackground();
     const held = suspendArchiveWrite();
-    const archive = requestFromSidebar({ type: 'manualArchiveTab', tabId: 1, windowId: 1 });
+    const archive = requestFromSidebar({ type: 'manualArchiveTabs', tabIds: [1], windowId: 1, spaceId: 'a' });
     await held.started;
     try {
         assert.equal((await requestSpace('assign', { tabId: 1, spaceId: 'b' })).success, true);

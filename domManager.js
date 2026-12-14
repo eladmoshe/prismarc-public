@@ -590,8 +590,8 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
         }
     }
 
-    // Archive Tab (Only for active tabs)
-    if (!isBookmarkOnly) {
+    // Archive rows persist in the regular profile.
+    if (!isBookmarkOnly && !tab.incognito) {
         const archiveOption = document.createElement('div');
         archiveOption.className = 'context-menu-item';
         archiveOption.textContent = plural ? `Archive ${selectedCount} Tabs` : 'Archive Tab';
@@ -599,7 +599,7 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
         archiveOption.addEventListener('click', async () => {
             session.close();
             if (bulkActions) await bulkActions.archive(bulkActions.tabIds);
-            else await Utils.archiveTab(tab.id, tab.windowId, tabElement.closest('.space')?.dataset.spaceId);
+            else await Utils.archiveSelectedTabs([tab.id], tab.windowId, tabElement.closest('.space')?.dataset.spaceId);
             finishBulkAction();
         });
         contextMenu.appendChild(archiveOption);
@@ -753,12 +753,12 @@ export function setupQuickPinListener(moveTabToSpace, moveTabToPinned, moveTabTo
         if (!isTrustedExtensionMessage(request, sender, chrome)) return;
         if (request.command === "quickPinToggle" || request.command === "toggleSpacePin") {
             const toggle = async () => {
-                const tab = request.command === "quickPinToggle"
-                    ? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
-                    : request.tabId && await chrome.tabs.get(request.tabId);
-                if (!tab || tab.windowId !== (await chrome.windows.getCurrent()).id) return;
-
+                if (!Number.isInteger(request.tabId) || request.tabId < 0) return;
+                const windowId = (await chrome.windows.getCurrent()).id;
+                if (request.command === "quickPinToggle" && request.windowId !== windowId) return;
                 const spaces = await spaceRequest('get', { discoverBookmarks: false });
+                const tab = await chrome.tabs.get(request.tabId).catch(() => null);
+                if (!tab || tab.windowId !== windowId) return;
                 const temporary = spaces.find(space => space.temporaryTabs.includes(tab.id));
                 if (temporary) {
                     await moveTabToPinned(temporary, tab);

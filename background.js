@@ -88,10 +88,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse, 'Could not complete the Quick Switcher action.');
         case 'quickSwitcherWindow':
             return respond(authorizeQuickSwitcherWindow(chrome, sender), sendResponse, 'Could not connect Quick Switcher.');
-        case 'manualArchiveTab':
-            if (sender.url !== chrome.runtime.getURL('sidebar.html') || !Number.isInteger(message.tabId) || message.tabId < 0 ||
+        case 'manualArchiveTabs':
+            if (sender.url !== chrome.runtime.getURL('sidebar.html') || !Array.isArray(message.tabIds) || !message.tabIds.length ||
+                message.tabIds.some(id => !Number.isInteger(id) || id < 0) || typeof message.spaceId !== 'string' ||
                 !Number.isInteger(message.windowId) || message.windowId < 0 || (sender.tab && sender.tab.windowId !== message.windowId)) return;
-            return respond(manuallyArchiveTab(message.tabId, message.windowId, message.spaceId), sendResponse, 'Could not archive tab.');
+            return respond(manuallyArchiveTabs(message.tabIds, message.windowId, message.spaceId), sendResponse, 'Could not archive tabs.');
         case 'cleanTabs':
             return handleCleanTabs(message, sender, sendResponse);
         case 'appearanceTheme':
@@ -248,9 +249,13 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
             case QUICK_SWITCHER_COMMAND:
                 await toggleQuickSwitcher(chrome, tab?.windowId, tabSwitcherOverlay);
                 break;
-            case 'quickPinToggle':
-                await chrome.runtime.sendMessage({ command: 'quickPinToggle' });
+            case 'quickPinToggle': {
+                // If Chrome omits the command tab, sample focus once here, before sidebar delivery.
+                const target = tab ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+                if (!Number.isInteger(target?.id) || target.id < 0 || !Number.isInteger(target.windowId) || target.windowId < 0) break;
+                await chrome.runtime.sendMessage({ command, tabId: target.id, windowId: target.windowId });
                 break;
+            }
             case 'NextTabInSpace':
             case 'PrevTabInSpace': {
                 const activeTab = tab ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
@@ -341,7 +346,7 @@ chrome.tabs.onActivated.addListener(info => {
 });
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (change.url !== undefined || change.status === 'loading' || change.discarded) tabSwitcherOverlay.sourceChanged(tabId, change, tab);
-    if ((change.status === 'complete' || change.audible !== undefined) && (tab.active || tab.audible)) {
+    if (!tab.incognito && (change.audible !== undefined || (change.status === 'complete' && (tab.active || tab.audible)))) {
         return setTabActivity(tabId, Date.now());
     }
 });
@@ -394,19 +399,36 @@ async function archivedFavoriteUrls() {
     return protectedUrlKeys;
 }
 
-async function manuallyArchiveTab(tabId, windowId, expectedSpaceId) {
-    const tab = await chrome.tabs.get(tabId);
-    if (tab.windowId !== windowId) return;
-    const space = ownerOf(await spaceStore.dispatch({ action: 'get', discoverBookmarks: false }), tabId);
-    const url = tab.pendingUrl || tab.url;
-    if (!space || (expectedSpaceId && expectedSpaceId !== space.id) || !url) return;
-    const name = url === tab.url ? tab.title || url : url;
-    const wanted = { id: tabId, url, name, spaceId: space.id };
-    await Utils.archiveTabs([wanted], (staged, markClosed) => spaceStore.run(async () => {
-        if (!staged.length || ownerOf(spaceStore.spaces, tabId)?.id !== space.id) return;
-        const eligible = current => current?.windowId === tab.windowId && (current.pendingUrl || current.url) === url;
-        if (await closeCheckedTab(chrome.tabs, tab.windowId, tabId, eligible, true)) markClosed(wanted);
+async function manuallyArchiveTabs(tabIds, windowId, spaceId) {
+    const tabs = await chrome.tabs.query({ windowId });
+    const byId = new Map(tabs.filter(tab => tab.windowId === windowId && !tab.incognito).map(tab => [tab.id, tab]));
+    const spaces = await spaceStore.dispatch({ action: 'get', discoverBookmarks: false });
+    const candidates = [];
+    for (const id of new Set(tabIds)) {
+        const tab = byId.get(id);
+        const url = tab?.pendingUrl || tab?.url;
+        if (!url || ownerOf(spaces, id)?.id !== spaceId) continue;
+        const name = url === tab.url ? tab.title || url : url;
+        candidates.push({ id, url, name, spaceId });
+    }
+    // Stage the whole selection once so later closes cannot evict earlier rows in this batch.
+    let closed = 0;
+    if (candidates.length) await Utils.archiveTabs(candidates, (staged, markClosed) => spaceStore.run(async () => {
+        for (const candidate of staged) {
+            const { id, url } = candidate;
+            if (ownerOf(spaceStore.spaces, id)?.id !== spaceId) continue;
+            const eligible = tab => tab?.windowId === windowId && !tab.incognito && (tab.pendingUrl || tab.url) === url;
+            try {
+                if (await closeCheckedTab(chrome.tabs, windowId, id, eligible, true)) {
+                    markClosed(candidate);
+                    closed++;
+                }
+            } catch (error) {
+                Logger.warn(Logger.context('Could not close an archived tab.'), error);
+            }
+        }
     }));
+    return { success: closed > 0, closed };
 }
 
 function collectArchiveMembership(spaces) {
