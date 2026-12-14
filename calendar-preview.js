@@ -12,6 +12,8 @@ const NOW_VIEWPORT_FRACTION = 0.2;
 const MIN_EVENT_BLOCK_HEIGHT = 4;
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
+const WARM_HOVER_DELAY = 120;
+const FRESH_SCHEDULE_MS = 60_000;
 const LEAVE_DELAY = 200;
 const SCOPE_NOTICE_DELAY = 140;
 const CARD_MOTION_MS = 150;
@@ -31,8 +33,12 @@ function calendarScopeKey(day, { clientId, session, preferences }) {
         preferences.missingRoomEligible, preferences.hideTitles, preferences.showDeclined]);
 }
 
-function matchingSnapshot(snapshot, key, now = Date.now()) {
-    return snapshot?.key === key && snapshot.validUntil > now && Number.isFinite(snapshot.startedAt) &&
+function withinSnapshotLifetime(snapshot, now = Date.now()) {
+    return Number.isFinite(snapshot?.startedAt) && snapshot.startedAt <= now && now < snapshot.validUntil;
+}
+
+function matchingSnapshot(snapshot, key) {
+    return snapshot?.key === key && withinSnapshotLifetime(snapshot) &&
         Array.isArray(snapshot.events) && Array.isArray(snapshot.workingLocations) ? snapshot : null;
 }
 
@@ -320,7 +326,7 @@ export class CalendarPreview {
         this.close();
         this.hoverTimer = setTimeout(() => {
             if (anchor.matches(':hover') && !document.querySelector('.dragging')) this.open(anchor);
-        }, HOVER_DELAY);
+        }, withinSnapshotLifetime(this.cache) ? WARM_HOVER_DELAY : HOVER_DELAY);
     }
 
     leave() {
@@ -402,7 +408,7 @@ export class CalendarPreview {
             // Most local scope checks finish before the first frame. Keep the status available
             // if they take longer, without exposing any cached events before verification.
             this.scopeNoticeTimer = setTimeout(() => this.setLoadState('checking'), SCOPE_NOTICE_DELAY);
-            this.load();
+            this.load({ opening: true });
         }
         this.clock = setInterval(() => this.tick(), 15_000);
     }
@@ -517,7 +523,7 @@ export class CalendarPreview {
     }
 
     keepTodayCache(snapshot, revision) {
-        if (this.cache?.startedAt === snapshot.startedAt && this.cache.revision === revision) return;
+        if (this.cache === snapshot) return;
         const scrollTop = this.cache?.scrollTop;
         this.clearCache();
         this.cache = { ...snapshot, revision, scrollTop };
@@ -950,7 +956,7 @@ export class CalendarPreview {
         return day === this.day;
     }
 
-    async load({ allowFetch = true, changedState = 'access-changed', rejectedId } = {}) {
+    async load({ opening = false, allowFetch = true, changedState = 'access-changed', rejectedId } = {}) {
         if (!this.anchor || this.connecting) return;
         this.cancelLoad();
         this.syncToday();
@@ -958,7 +964,7 @@ export class CalendarPreview {
         const abort = this.loadAbort = new AbortController();
         const isCurrent = () => this.loadAbort === abort;
         const prepare = restoredAccount => navigator.locks.request(CALENDAR_STATE_LOCK, { signal: abort.signal }, () =>
-            this.prepareLoad({ day, abort, isCurrent, allowFetch, changedState, rejectedId, restoredAccount }));
+            this.prepareLoad({ day, abort, isCurrent, opening, allowFetch, changedState, rejectedId, restoredAccount }));
         try {
             let prepared = await prepare();
             if (!prepared || !isCurrent()) return;
@@ -1001,10 +1007,10 @@ export class CalendarPreview {
         }
     }
 
-    async prepareLoad({ day, abort, isCurrent, allowFetch, changedState, rejectedId, restoredAccount }) {
+    async prepareLoad({ day, abort, isCurrent, opening, allowFetch, changedState, rejectedId, restoredAccount }) {
         let scope = await readCalendarPreviewScope();
         if (!isCurrent()) return;
-        if (scope.cache?.snapshot?.validUntil <= Date.now()) {
+        if (scope.cache?.snapshot && !withinSnapshotLifetime(scope.cache.snapshot)) {
             // No background work is needed to retire an idle snapshot. Drop it
             // on the next read even if renewal or the network request fails.
             await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision() }).catch(() => {});
@@ -1033,8 +1039,19 @@ export class CalendarPreview {
         }
         if (!isCurrent()) return;
 
+        // Use wall time across sidebars and laptop sleep. A backwards clock
+        // change makes future snapshots ineligible in matchingSnapshot.
+        const startedAt = Date.now();
+        // Only a passive reopen can reuse a recent, complete schedule. Refresh
+        // and date navigation still request events even after a cache hit.
+        if (opening && cached && !cached.partial && !cached.needsRefresh &&
+            startedAt >= cached.startedAt &&
+            startedAt - cached.startedAt < FRESH_SCHEDULE_MS) return;
+
+        // Keep retry intent local until a successful response replaces this
+        // copy, including when closing the preview cancels a manual refresh.
+        if (cached) cached.needsRefresh = true;
         this.setFetching(true, !!cached);
-        const startedAt = performance.timeOrigin + performance.now();
         // The response settles outside the lock. Only the decision to disclose
         // fields and start the request needs to be ordered with Settings writes.
         const request = listCalendarEvents(session.token, day, abort.signal, preferences)
@@ -1081,15 +1098,22 @@ export class CalendarPreview {
         this.rememberTodayScroll();
         const cached = this.cachedToday(current);
         if (!result) {
-            if (!this.dayOffset && cached) this.showResults({ ...cached, hideTitles }, 'Could not refresh. Showing the last loaded schedule.');
-            else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
+            if (!this.dayOffset && cached) {
+                if (cached.startedAt <= startedAt) cached.needsRefresh = true;
+                this.showResults({ ...cached, hideTitles }, 'Could not refresh. Showing the last loaded schedule.');
+            } else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
             return;
         }
 
-        let snapshot = { ...result, key, startedAt, validUntil: Math.min(+day.end, current.session.expiresAt) };
+        const finishedAt = Date.now();
+        let snapshot = { ...result, key, startedAt: Math.min(startedAt, finishedAt),
+            validUntil: Math.min(+day.end, current.session.expiresAt) };
         let saving;
         if (!this.dayOffset) {
-            if (cached && cached.startedAt > startedAt) snapshot = cached;
+            // Only a schedule published by another request while we were
+            // fetching can supersede us, even if the wall clock went back.
+            const publishedDuringFetch = cached && cached.startedAt !== scope.cache?.snapshot?.startedAt;
+            if (publishedDuringFetch && (cached.startedAt > startedAt || finishedAt < startedAt)) snapshot = cached;
             else {
                 // Storage quota or temporary storage failures do not discard loaded events.
                 saving = chrome.storage.session.set({

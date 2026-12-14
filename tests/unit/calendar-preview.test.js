@@ -668,7 +668,7 @@ for (const source of ['cache hit', 'late response']) {
                 preview.showResults.mock.resetCalls();
                 prime = false;
             }
-            const loading = preview.load();
+            const loading = preview.load({ opening: true });
             await waitForLoadGate(gate.promise, loading);
             assert.equal(fetch.mock.callCount(), 1);
             assert.equal(preview.day, day);
@@ -684,6 +684,96 @@ for (const source of ['cache hit', 'late response']) {
         });
     }
 }
+
+test('Opening reuses a complete Today result across sidebars for one minute from request start', async t => {
+    const start = new Date(2026, 10, 18, 12);
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    t.mock.method(performance, 'now', () => 0); // Simulate suspend with a paused monotonic clock.
+    const { preview, createPreview, day } = previewLoadFixture(t);
+    const fetch = t.mock.method(globalThis, 'fetch', async () => {
+        if (+start === Date.now()) t.mock.timers.setTime(+start + 500);
+        return fixtureCalendarResponse(day, 'Current schedule');
+    });
+    await preview.load({ opening: true });
+    t.mock.timers.setTime(+start + 59_999);
+    const recreated = createPreview();
+    await recreated.load({ opening: true });
+    assert.equal(recreated.showResults.mock.calls[0].arguments[0].events[0].title, 'Current schedule');
+    assert.ok(recreated.setFetching.mock.calls.every(call => !call.arguments[0]));
+    assert.equal(fetch.mock.callCount(), 1);
+
+    t.mock.timers.setTime(+start + 60_000);
+    await recreated.load({ opening: true });
+    assert.equal(fetch.mock.callCount(), 2);
+    await recreated.load();
+    assert.equal(fetch.mock.callCount(), 3, 'explicit Refresh bypasses freshness');
+});
+
+test('A partial schedule retries on open, and future snapshots cannot mask a new result', async t => {
+    const start = new Date(2026, 10, 18, 12);
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    const { preview, createPreview, day } = previewLoadFixture(t);
+    let pages = 0;
+    const fetch = t.mock.method(globalThis, 'fetch', async () => {
+        if (++pages <= 5) return Response.json({ items: [], nextPageToken: String(pages) });
+        return fixtureCalendarResponse(day, pages === 6 ? 'Recovered' : 'New schedule');
+    });
+    await preview.load();
+    assert.equal(preview.cache.partial, true);
+    t.mock.timers.setTime(+start + 1);
+    await preview.load({ opening: true });
+    assert.equal(preview.cache.events[0].title, 'Recovered');
+
+    t.mock.timers.setTime(+start);
+    const recreated = createPreview();
+    await recreated.load({ opening: true });
+    assert.deepEqual(recreated.showResults.mock.calls.map(call => call.arguments[0].events[0].title), ['New schedule']);
+    assert.equal(fetch.mock.callCount(), 7);
+});
+
+test('A clock correction cannot make an old shared schedule supersede a fresh response', async t => {
+    const start = new Date(2026, 10, 18, 12);
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    const { preview, createPreview, day } = previewLoadFixture(t);
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+        if (++calls === 2) t.mock.timers.setTime(+start + 200);
+        if (calls === 3) t.mock.timers.setTime(+start - 200);
+        return fixtureCalendarResponse(day, 'Schedule ' + calls);
+    });
+    await preview.load();
+    t.mock.timers.setTime(+start - 800);
+    const reopened = createPreview();
+    await reopened.load({ opening: true });
+    assert.equal(reopened.cache.events[0].title, 'Schedule 2');
+    await reopened.load();
+    const another = createPreview();
+    await another.load({ opening: true });
+    assert.equal(another.cache.events[0].title, 'Schedule 3');
+    assert.equal(calls, 3);
+});
+
+test('A cancelled manual refresh retries on the next open even with a recent schedule', async t => {
+    const { preview, day } = previewLoadFixture(t);
+    const started = Promise.withResolvers();
+    let requests = 0;
+    const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+        if (++requests !== 2) return fixtureCalendarResponse(day, 'Current schedule');
+        started.resolve();
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    });
+    await preview.load({ opening: true });
+    const manual = preview.load();
+    await waitForLoadGate(started.promise, manual);
+    const anchor = preview.anchor;
+    preview.close();
+    await manual;
+    preview.anchor = anchor;
+    await preview.load({ opening: true });
+    assert.equal(fetch.mock.callCount(), 3);
+    await preview.load({ opening: true });
+    assert.equal(fetch.mock.callCount(), 3);
+});
 
 test('Reopening paints an older same-day cache, starts a fresh request, and ignores a closed request that finishes last', async t => {
     const start = new Date(2026, 10, 18, 12);
@@ -709,7 +799,7 @@ test('Reopening paints an older same-day cache, starts a fresh request, and igno
     preview.close();
     t.mock.timers.setTime(+start + 120_000);
     preview.anchor = anchor;
-    const firstReopen = preview.load();
+    const firstReopen = preview.load({ opening: true });
     const oldSignal = await waitForLoadGate(oldStarted.promise, firstReopen);
     assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, cached.events[0].title);
     assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [true, true]);
@@ -718,7 +808,7 @@ test('Reopening paints an older same-day cache, starts a fresh request, and igno
     assert.equal(oldSignal.aborted, true);
     assert.deepEqual(preview.setFetching.mock.calls.at(-1).arguments, [false]);
     preview.anchor = anchor;
-    const secondReopen = preview.load();
+    const secondReopen = preview.load({ opening: true });
     await waitForLoadGate(newStarted.promise, secondReopen);
     assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, cached.events[0].title);
     newest.resolve(fixtureCalendarResponse(day, 'New schedule'));
@@ -752,7 +842,7 @@ for (const changed of ['session', 'client', 'titles', 'declined']) {
         }
         if (changed === 'titles') settings[CALENDAR_HIDE_TITLES_KEY] = true;
         if (changed === 'declined') settings[CALENDAR_SHOW_DECLINED_KEY] = false;
-        const loading = preview.load();
+        const loading = preview.load({ opening: true });
         await waitForLoadGate(started.promise, loading);
         assert.equal(preview.showResults.mock.callCount(), 0);
         assert.equal(preview.cache, null);
@@ -795,7 +885,7 @@ test('An older Calendar request cannot restore the cache after title privacy cha
     assert.deepEqual(recreated.showResults.mock.calls.map(call => call.arguments[0].events[0].title), ['Schedule after privacy change']);
 });
 
-test('An earlier Calendar request finishing last cannot replace a later sidebar’s shared snapshot', { timeout: 5000 }, async t => {
+for (const delta of [100, -100]) test(`An earlier Calendar request finishing last preserves a later sidebar’s snapshot (clock ${delta} ms)`, { timeout: 5000 }, async t => {
     const start = new Date(2026, 10, 18, 12);
     t.mock.timers.enable({ apis: ['Date'], now: start });
     const { preview, day, createPreview } = previewLoadFixture(t);
@@ -811,7 +901,7 @@ test('An earlier Calendar request finishing last cannot replace a later sidebar�
     });
     const earlier = preview.load();
     await waitForLoadGate(earlierStarted.promise, earlier);
-    t.mock.timers.setTime(+start + 100);
+    t.mock.timers.setTime(+start + delta);
     const later = createPreview();
     await later.load();
     earlierResponse.resolve(fixtureCalendarResponse(day, 'Earlier schedule'));
@@ -866,7 +956,7 @@ test('A transient refresh failure preserves only a verified cache; authorization
     assert.equal(preview.cache, cached);
     assert.match(preview.showResults.mock.calls.at(-1).arguments[1], /could not refresh/i);
     changePreference = true;
-    await preview.load();
+    await preview.load({ opening: true });
     assert.equal(preview.cache, null);
     assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'declined-changed');
     changePreference = false;
