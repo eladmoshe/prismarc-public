@@ -20,13 +20,14 @@ const labels = { tab: 'Open tab', bookmark: 'Bookmark', history: 'History' };
 let contextReady, sendInline, fullscreenSurface;
 let context, filtered = [], selected = 0, version = 0, timer, activating = false, deleting = false, deleteFeedback = null;
 let nativeRefreshPending = false;
-let routeRefresh;
+let routeRefresh, pendingGoogleQuery;
 let selectionExplicit = false;
 let confirmingHistory = false;
 let pointer = { x: -1, y: -1 };
 let historyExit, pendingDeletion;
 
 function closePicker() {
+    pendingGoogleQuery = null;
     routeRefresh = null;
     if (sendInline) {
         document.documentElement.removeAttribute('data-picker-ready');
@@ -151,6 +152,7 @@ async function activate(index, newTab = false) {
         if (routeRefresh) routeRefresh.choice = { item, newTab };
         return;
     }
+    pendingGoogleQuery = null;
     activating = true;
     ++version;
     clearTimeout(timer);
@@ -500,6 +502,7 @@ function requestSearch(delay = 120, preserveSelection = false, routeOnly = false
     const started = results.hasAttribute('aria-busy');
     results.setAttribute('aria-busy', 'true');
     if (!preserveSelection) {
+        pendingGoogleQuery = null;
         const retained = retainMatchingRows(query);
         clearHistoryExit();
         renderRows(orderedResults(query, retained));
@@ -532,13 +535,19 @@ function requestSearch(delay = 120, preserveSelection = false, routeOnly = false
             routeRefresh = null;
             render(response, query, preserveNativeSelection);
             clearHistoryExit();
-            if (choice && query === input.value) {
+            const searchGoogle = pendingGoogleQuery === query;
+            pendingGoogleQuery = null;
+            if (searchGoogle && query === input.value && !response.unavailable.length &&
+                filtered.length === 1 && filtered[0].source === 'google') {
+                activate(0);
+            } else if (choice && query === input.value) {
                 const index = filtered.findIndex(item => item.id === choice.item.id &&
                     item.url === choice.item.url && item.tabId === choice.item.tabId);
                 if (index >= 0) activate(index, choice.newTab);
             }
         } catch {
             if (request !== version || activating) return;
+            pendingGoogleQuery = null;
             if (historyExit || results.hasAttribute('data-typing')) {
                 // The retained rows were either removed or could not be confirmed.
                 const previous = filtered[selected];
@@ -623,7 +632,12 @@ function startPicker(windowId, inlineClient, incognito = false, deletion, surfac
             }
         } else if (event.key === 'Enter' && event.target !== document.getElementById('close')) {
             event.preventDefault();
-            if (!event.repeat && !event.altKey && !event.shiftKey) activate(selected, event.metaKey || event.ctrlKey);
+            if (event.repeat || event.altKey || event.shiftKey || activating || deleting) return;
+            // Remember Enter through debounce, but never send the query if a local match arrives.
+            if (selected < 0 && results.hasAttribute('data-typing') &&
+                filtered.length === 1 && filtered[0].source === 'google') {
+                pendingGoogleQuery = input.value;
+            } else activate(selected, event.metaKey || event.ctrlKey);
         }
     });
     const refresh = () => { if (!deleting) requestSearch(160, true); };
