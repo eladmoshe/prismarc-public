@@ -1,7 +1,7 @@
 import {
     BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
     CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY,
-    CALENDAR_SHOW_DECLINED_KEY, CALENDAR_STATE_LOCK, getCalendarDefaultColor, newCalendarCacheRevision
+    CALENDAR_SHOW_DECLINED_KEY, CALENDAR_STATE_LOCK, getCalendarDefaultColor, newCalendarCacheRevision, recordCalendarOpen
 } from './calendar-config.js';
 import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, handleCalendarPermissionRemoval,
     readCalendarPreviewScope } from './calendar-auth.js';
@@ -1046,7 +1046,16 @@ export class CalendarPreview {
         // and date navigation still request events even after a cache hit.
         if (opening && cached && !cached.partial && !cached.needsRefresh &&
             startedAt >= cached.startedAt &&
-            startedAt - cached.startedAt < FRESH_SCHEDULE_MS) return;
+            startedAt - cached.startedAt < FRESH_SCHEDULE_MS) {
+            recordCalendarOpen('hit').catch(() => {});
+            return;
+        }
+
+        if (opening) {
+            const outcome = restoredAccount ? 'renewed' : !cached ? 'cold' :
+                cached.partial || cached.needsRefresh ? 'retry' : 'refresh';
+            recordCalendarOpen(outcome).catch(() => {});
+        }
 
         // Keep retry intent local until a successful response replaces this
         // copy, including when closing the preview cancels a manual refresh.

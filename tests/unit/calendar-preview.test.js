@@ -5,7 +5,7 @@ import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalenda
     calendarEmailMatchesDomain } from '../../calendar-auth.js';
 import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
     CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
-    saveCalendarEventPreference } from '../../calendar-config.js';
+    readCalendarMetrics, saveCalendarEventPreference } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
 import { HOUR, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
@@ -729,6 +729,81 @@ test('Calendar opens every two minutes reuse Today without spinning between chec
     t.diagnostic(`10 opens, ${fetch.mock.callCount()} requests, ${spinnerMinutes.length} spinner starts`);
     assert.deepEqual(spinnerMinutes, [0, 10]);
     assert.equal(fetch.mock.callCount(), 2);
+});
+
+function measuredPreview(t) {
+    const start = new Date(2026, 10, 18, 12);
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    const fixture = previewLoadFixture(t);
+    globalThis.__PRISMARC_DEVELOPER_DIAGNOSTICS__ = true;
+    t.after(() => { delete globalThis.__PRISMARC_DEVELOPER_DIAGNOSTICS__; });
+    chrome.extension = { inIncognitoContext: false };
+    chrome.management = { getSelf: async () => ({ installType: 'development' }) };
+    const fetch = t.mock.method(globalThis, 'fetch', async () => fixtureCalendarResponse(fixture.day));
+    const drain = () => navigator.locks.request('calendarOpenMetrics', () => {});
+    return { ...fixture, fetch, start, drain };
+}
+
+test('Calendar diagnostics count passive decisions across sidebars without saving event details or manual actions', async t => {
+    const { preview, createPreview, fetch, start, drain } = measuredPreview(t);
+    await preview.load({ opening: true });
+    await Promise.all([preview, createPreview()].map(view => view.load({ opening: true })));
+    t.mock.timers.setTime(+start + 600_000);
+    await preview.load({ opening: true });
+    fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+    await preview.load(); // Failed manual Refresh is excluded, but the next passive retry counts.
+    await preview.load({ opening: true });
+    await drain();
+    const counts = [{ day: start.toISOString().slice(0, 10), cold: 1, hit: 2, refresh: 1, retry: 1, renewed: 0 }];
+    assert.deepEqual(await readCalendarMetrics(), counts);
+    assert.deepEqual(await chrome.storage.local.get('calendarOpenMetrics'), { calendarOpenMetrics: counts });
+    assert.equal(fetch.mock.callCount(), 4);
+});
+
+test('A passive open after silent renewal counts once and prunes old UTC totals', async t => {
+    const { preview, fetch, drain, start } = measuredPreview(t);
+    const subject = 'chosen-fixture';
+    const previous = new Date(+start - 7 * 24 * HOUR).toISOString().slice(0, 10);
+    await chrome.storage.local.set({
+        [CALENDAR_ACCOUNT_KEY]: { clientId, id: 'fixture-account', subject },
+        calendarOpenMetrics: [{ day: previous, cold: 1, hit: 4, refresh: 1, retry: 0, renewed: 0 }]
+    });
+    await chrome.storage.session.remove(CALENDAR_SESSION_KEY);
+    chrome.runtime = { id: new URL(callback).hostname.split('.')[0] };
+    chrome.identity = {
+        getRedirectURL: () => callback,
+        launchWebAuthFlow: async ({ url }) => `${callback}#${fragment({ state: new URL(url).searchParams.get('state') })}`
+    };
+    fetch.mock.mockImplementationOnce(async () => Response.json({ sub: subject }));
+    await preview.load({ opening: true });
+    await drain();
+    assert.equal(preview.showResults.mock.callCount(), 1);
+    assert.deepEqual((await chrome.storage.local.get('calendarOpenMetrics')).calendarOpenMetrics,
+        [{ day: start.toISOString().slice(0, 10), cold: 0, hit: 0, refresh: 0, retry: 0, renewed: 1 }]);
+});
+
+test('Calendar diagnostics skip disabled, private, unknown and packaged contexts and tolerate unavailable storage', async t => {
+    const { preview, drain } = measuredPreview(t);
+    globalThis.__PRISMARC_DEVELOPER_DIAGNOSTICS__ = false;
+    await preview.load({ opening: true });
+    globalThis.__PRISMARC_DEVELOPER_DIAGNOSTICS__ = true;
+    for (const value of [true, undefined]) {
+        chrome.extension.inIncognitoContext = value;
+        await preview.load({ opening: true });
+    }
+    await drain();
+    chrome.extension.inIncognitoContext = false;
+    chrome.management.getSelf = async () => ({ installType: 'normal' });
+    await preview.load({ opening: true });
+    await drain();
+    assert.deepEqual(await chrome.storage.local.get('calendarOpenMetrics'), {});
+    chrome.management.getSelf = async () => ({ installType: 'development' });
+    const write = t.mock.method(chrome.storage.local, 'set', async () => { throw new Error('Storage unavailable'); });
+    preview.showResults.mock.resetCalls();
+    await preview.load({ opening: true });
+    await drain();
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal(preview.showResults.mock.calls[0].arguments[0].events[0].title, 'Obsolete title');
 });
 
 test('A partial schedule retries on open, and future snapshots cannot mask a new result', async t => {

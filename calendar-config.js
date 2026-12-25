@@ -66,3 +66,47 @@ export function calendarFavoriteUrl(value) {
 export function isCalendarClientId(value) {
     return typeof value === 'string' && /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/i.test(value);
 }
+
+// Only aggregate passive opens. Never persist schedule or account fields here.
+const METRICS_KEY = 'calendarOpenMetrics';
+const METRIC_FIELDS = ['hit', 'refresh', 'retry', 'cold', 'renewed'];
+const utcDate = time => new Date(time).toISOString().slice(0, 10);
+
+async function metricDays(now) {
+    const stored = (await chrome.storage.local.get(METRICS_KEY))[METRICS_KEY];
+    const days = [];
+    for (let offset = 0; offset < 7; offset++) {
+        const day = utcDate(now - offset * 86_400_000);
+        const row = Array.isArray(stored) && stored.find(item => item?.day === day);
+        if (row || !offset) {
+            const counts = { day };
+            for (const field of METRIC_FIELDS) {
+                const value = row?.[field];
+                counts[field] = Number.isSafeInteger(value) && value >= 0 ? value : 0;
+            }
+            days.push(counts);
+        }
+    }
+    return days;
+}
+
+function diagnosticsEnabled() {
+    return typeof __PRISMARC_DEVELOPER_DIAGNOSTICS__ !== 'undefined' && __PRISMARC_DEVELOPER_DIAGNOSTICS__ &&
+        chrome.extension?.inIncognitoContext === false;
+}
+
+export async function readCalendarMetrics() {
+    if (!diagnosticsEnabled() || (await chrome.management.getSelf()).installType !== 'development') return [];
+    return metricDays(Date.now());
+}
+
+export async function recordCalendarOpen(outcome) {
+    if (!diagnosticsEnabled() || !METRIC_FIELDS.includes(outcome)) return;
+    // Separate from the account lock so disk writes never delay rendering.
+    await navigator.locks.request(METRICS_KEY, async () => {
+        const days = await readCalendarMetrics();
+        if (!days.length) return;
+        days[0][outcome]++;
+        await chrome.storage.local.set({ [METRICS_KEY]: days });
+    });
+}

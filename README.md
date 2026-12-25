@@ -84,6 +84,8 @@ npm run build:local
 
 To update, pull the latest source, run the install and build commands again, then click **Reload** on the PrismArc card in `chrome://extensions`.
 
+In an unpacked diagnostics build, open Calendar settings to see the last seven UTC dates of local cache hits and spinner starts. Manual Refresh and date navigation are excluded. Reload settings to update the totals.
+
 On macOS, developers can record why Recent Tabs or Quick Switcher opened a separate window. After building, run `python3 scripts/fork/install-developer-diagnostics.py dist`, rebuild with `npm run build:local`, then reload the unpacked extension. The helper registers only that unpacked directory. Read recent events with `tail -n 60 ~/Library/Logs/PrismArc/developer-diagnostics.jsonl`. Events from one invocation share a trace ID. A regular local build on an unconfigured machine and every Chrome Web Store build omit the log writer. To build without it on a configured Mac, run `PRISMARC_DEVELOPER_DIAGNOSTICS=0 npm run build:local` and reload.
 
 ## First steps

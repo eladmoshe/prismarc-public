@@ -3,7 +3,7 @@ import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendar
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
     CALENDAR_ACCOUNT_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY,
     CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId,
-    saveCalendarEventPreference } from './calendar-config.js';
+    readCalendarMetrics, saveCalendarEventPreference } from './calendar-config.js';
 
 watchAppearance();
 
@@ -293,3 +293,33 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 loadDefaultColorPreference();
 load();
+
+async function showCalendarMetrics() {
+    const days = await readCalendarMetrics();
+    if (!days.length) return;
+    const sum = field => days.reduce((total, row) => total + row[field], 0);
+    const hits = sum('hit');
+    const refreshes = sum('refresh');
+    const retries = sum('retry');
+    const cold = sum('cold');
+    const renewed = sum('renewed');
+    const checks = refreshes + retries + cold + renewed;
+    const opens = hits + checks;
+    const section = document.createElement('section');
+    section.className = 'calendar-settings-preferences';
+    const title = document.createElement('h2');
+    title.className = 'options-section-title';
+    title.textContent = 'Calendar diagnostics';
+    const summary = document.createElement('p');
+    summary.id = 'calendarOpenSummary';
+    summary.textContent = opens
+        ? `Last 7 days (UTC) · Opens ${opens} · Cache hits ${hits} (${Math.round(100 * hits / opens)}%) · Spinner starts ${checks}. ` +
+          `${refreshes} stale schedules, ${retries} retries, ${cold} cold loads, ${renewed} access renewals.`
+        : 'No measured opens in the last 7 days (UTC).';
+    section.append(title, summary);
+    document.querySelector('main').append(section);
+}
+
+if (typeof __PRISMARC_DEVELOPER_DIAGNOSTICS__ !== 'undefined' && __PRISMARC_DEVELOPER_DIAGNOSTICS__) {
+    showCalendarMetrics().catch(() => {});
+}
