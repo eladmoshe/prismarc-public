@@ -547,7 +547,7 @@ function storageAreaFixture(values = {}) {
     };
 }
 
-function previewLoadFixture(t, { expiresAt = Date.now() + 600_000, readPreferences = async () => ({}) } = {}) {
+function previewLoadFixture(t, { expiresAt = Date.now() + HOUR, readPreferences = async () => ({}) } = {}) {
     const day = getLocalCalendarDay();
     const sessionValues = { [CALENDAR_SESSION_KEY]: { id: 'fixture-session', clientId, token, expiresAt } };
     const localValues = { [CALENDAR_CLIENT_KEY]: clientId };
@@ -685,7 +685,7 @@ for (const source of ['cache hit', 'late response']) {
     }
 }
 
-test('Opening reuses a complete Today result across sidebars for one minute from request start', async t => {
+test('Opening reuses a complete Today result across sidebars for ten minutes from request start', async t => {
     const start = new Date(2026, 10, 18, 12);
     t.mock.timers.enable({ apis: ['Date'], now: start });
     t.mock.method(performance, 'now', () => 0); // Simulate suspend with a paused monotonic clock.
@@ -695,18 +695,40 @@ test('Opening reuses a complete Today result across sidebars for one minute from
         return fixtureCalendarResponse(day, 'Current schedule');
     });
     await preview.load({ opening: true });
-    t.mock.timers.setTime(+start + 59_999);
+    t.mock.timers.setTime(+start + 599_999);
     const recreated = createPreview();
     await recreated.load({ opening: true });
     assert.equal(recreated.showResults.mock.calls[0].arguments[0].events[0].title, 'Current schedule');
     assert.ok(recreated.setFetching.mock.calls.every(call => !call.arguments[0]));
     assert.equal(fetch.mock.callCount(), 1);
 
-    t.mock.timers.setTime(+start + 60_000);
+    t.mock.timers.setTime(+start + 600_000);
     await recreated.load({ opening: true });
     assert.equal(fetch.mock.callCount(), 2);
     await recreated.load();
     assert.equal(fetch.mock.callCount(), 3, 'explicit Refresh bypasses freshness');
+});
+
+test('Calendar opens every two minutes reuse Today without spinning between checks', async t => {
+    const start = new Date(2026, 10, 18, 12);
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    const { preview, day } = previewLoadFixture(t);
+    const fetch = t.mock.method(globalThis, 'fetch', async () => fixtureCalendarResponse(day, 'Schedule'));
+    const spinnerMinutes = [];
+    const anchor = preview.anchor;
+    for (let minute = 0; minute < 20; minute += 2) {
+        t.mock.timers.setTime(+start + minute * 60_000);
+        preview.anchor = anchor;
+        preview.setFetching.mock.resetCalls();
+        preview.showResults.mock.resetCalls();
+        await preview.load({ opening: true });
+        assert.equal(preview.showResults.mock.calls[0].arguments[0].events[0].title, 'Schedule');
+        if (preview.setFetching.mock.calls.some(call => call.arguments[0])) spinnerMinutes.push(minute);
+        preview.close();
+    }
+    t.diagnostic(`10 opens, ${fetch.mock.callCount()} requests, ${spinnerMinutes.length} spinner starts`);
+    assert.deepEqual(spinnerMinutes, [0, 10]);
+    assert.equal(fetch.mock.callCount(), 2);
 });
 
 test('A partial schedule retries on open, and future snapshots cannot mask a new result', async t => {
@@ -797,7 +819,7 @@ test('Reopening paints an older same-day cache, starts a fresh request, and igno
     const cached = preview.cache;
     const anchor = preview.anchor;
     preview.close();
-    t.mock.timers.setTime(+start + 120_000);
+    t.mock.timers.setTime(+start + 720_000);
     preview.anchor = anchor;
     const firstReopen = preview.load({ opening: true });
     const oldSignal = await waitForLoadGate(oldStarted.promise, firstReopen);
