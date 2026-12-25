@@ -36,7 +36,9 @@ Pin Google Calendar in Favorites, then hover over its tile or focus it with the 
 
 Some local builds support room warnings for a configured email domain. When your Google Calendar working location is **Office**, a crossed-out door on a meeting means it has no physical room assigned. It stays visible without hovering. Meetings you declined and titles containing the word “launch” are excluded. **Hide event titles** also hides room warnings.
 
-Every open shows today’s matching cached schedule immediately, regardless of age, and checks Google in the background. Changes appear as soon as they arrive. Use **Refresh** for another check. PrismArc keeps that schedule in browser-session memory and checks your sign-in and visibility settings before showing it. The first open after a browser restart or an expired sign-in needs a fresh load. The preview can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
+Every open shows today’s matching cached schedule immediately, regardless of age, and checks Google in the background. Changes appear as soon as they arrive. Use **Refresh** for another check. PrismArc keeps that schedule in browser-session memory and checks your sign-in and visibility settings before showing it. The first open after a browser restart or an expired sign-in needs a fresh load.
+
+Unanswered invitations have an empty center and a colored outline. Accepted meetings stay filled. Diagonal stripes mean Maybe, and a crossed-out title means Declined. Hover over an invitation or focus it and press Tab to reach **✓ Accept**. This changes your response for that occurrence only. Google may ask for permission to edit events on calendars you own. **Hide event titles** also hides responses and Accept. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
 
 ### Reopen a Favorite
 

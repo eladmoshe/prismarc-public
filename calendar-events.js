@@ -111,9 +111,21 @@ export function getCurrentWorkingLocation(workingLocations = [], now = Date.now(
     return current && { type: current.type, label: current.label };
 }
 
-function isDeclinedBySelf(event) {
-    return Array.isArray(event.attendees) &&
-        event.attendees.some(attendee => attendee?.self === true && attendee.responseStatus === 'declined');
+function ownAttendee(event) {
+    if (!Array.isArray(event?.attendees)) return;
+    const matches = event.attendees.filter(attendee => attendee?.self === true);
+    if (matches.length === 1) return matches[0];
+}
+
+function canAccept({ id, etag, rsvp }) {
+    // Expanded recurring instances have an underscore and a date suffix.
+    return ['needsAction', 'tentative', 'declined'].includes(rsvp) &&
+        typeof id === 'string' && /^[a-zA-Z0-9_-]{1,1100}$/.test(id) &&
+        typeof etag === 'string' && /^"[!#-~]{1,256}"$/.test(etag);
+}
+
+function isInvitation(event) {
+    return event.organizer?.self !== true && (!event.eventType || event.eventType === 'default');
 }
 
 function isVirtualLocationUrl(value, conferenceUris) {
@@ -146,7 +158,7 @@ function hasMissingRoomLocation(event) {
 function isRoomWarningCandidate(event, preview) {
     if ((event.eventType && event.eventType !== 'default') || (!preview.allDay && preview.end <= preview.start) ||
         (typeof event.summary === 'string' && LAUNCH_WORD.test(event.summary)) ||
-        event.attendeesOmitted === true || isDeclinedBySelf(event) || !hasMissingRoomLocation(event)) return false;
+        event.attendeesOmitted === true || ownAttendee(event)?.responseStatus === 'declined' || !hasMissingRoomLocation(event)) return false;
 
     const attendees = Array.isArray(event.attendees) ? event.attendees : [];
     if (attendees.some(attendee => attendee?.resource === true && attendee.responseStatus !== 'declined')) return false;
@@ -171,9 +183,15 @@ function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     if (!event || event.status === 'cancelled') return null;
     // Even with maxAttendees=1, Google includes the participant representing this calendar.
     // Missing or unknown RSVP information is not evidence of a decline.
-    if (!showDeclined && isDeclinedBySelf(event)) return null;
+    const rsvp = ownAttendee(event)?.responseStatus;
+    if (!showDeclined && rsvp === 'declined') return null;
     const preview = { title: 'Busy' };
     if (!hideTitles) {
+        if (isInvitation(event) && ['needsAction', 'accepted', 'tentative', 'declined'].includes(rsvp)) {
+            preview.rsvp = rsvp;
+            const { id, etag } = event;
+            if (canAccept({ id, etag, rsvp })) Object.assign(preview, { id, etag });
+        }
         preview.title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
         const location = cleanLocationLabel(event.location);
         if (location) preview.location = location;
@@ -259,16 +277,60 @@ async function readCalendarPage(response) {
     return page;
 }
 
+// Read the address only after an explicit Accept. Never put it in the schedule.
+export async function acceptCalendarEvent(token, { id, etag, rsvp }, withWrite) {
+    if (!canAccept({ id, etag, rsvp })) throw new CalendarAccessError('changed');
+    const url = new URL(`${CALENDAR_EVENTS_ENDPOINT}/${id}`);
+    url.searchParams.set('maxAttendees', '1');
+    url.searchParams.set('fields', 'id,etag,status,eventType,recurrence,organizer(self),attendees(self,email,responseStatus,comment,additionalGuests,optional)');
+    const options = {
+        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+        signal: AbortSignal.timeout(12_000)
+    };
+    const response = await fetch(url, options);
+    if (!response.ok) throw new CalendarAccessError('unavailable');
+    const current = await readCalendarJson(response, 16384);
+    const self = ownAttendee(current);
+    if (current?.id !== id || current.etag !== etag || current.status === 'cancelled' || current.recurrence ||
+        !isInvitation(current) || self?.responseStatus !== rsvp || typeof self.email !== 'string' ||
+        self.email.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(self.email)) throw new CalendarAccessError('changed');
+
+    // Preserve this participant’s existing RSVP details without forwarding other fields.
+    const participant = { email: self.email, responseStatus: 'accepted' };
+    if (typeof self.comment === 'string') participant.comment = self.comment;
+    if (Number.isSafeInteger(self.additionalGuests) && self.additionalGuests >= 0) participant.additionalGuests = self.additionalGuests;
+    if (typeof self.optional === 'boolean') participant.optional = self.optional;
+
+    // A conditional update of only our response, never a replacement guest list.
+    return withWrite(async () => {
+        options.signal.throwIfAborted();
+        const target = new URL(url);
+        target.searchParams.set('fields', 'id,attendees(self,responseStatus)');
+        const result = await fetch(target, {
+            ...options, method: 'PATCH',
+            headers: { ...options.headers, 'Content-Type': 'application/json', 'If-Match': etag },
+            body: JSON.stringify({ attendeesOmitted: true, attendees: [participant] })
+        });
+        if (!result.ok) throw new CalendarAccessError(result.status === 412 ? 'changed' : 'unavailable');
+        const updated = await readCalendarJson(result, 16384);
+        if (updated?.id !== id || ownAttendee(updated)?.responseStatus !== 'accepted') {
+            throw new CalendarAccessError('unavailable');
+        }
+    });
+}
+
 export async function listCalendarEvents(token, day, signal, {
     hideTitles = false, showDeclined = true, missingRoomEligible = false
 } = {}) {
     const url = new URL(CALENDAR_EVENTS_ENDPOINT);
     const fields = ['eventType', 'start(date,dateTime)', 'end(date,dateTime)', 'status'];
     if (!hideTitles) fields.push('summary', 'colorId', 'location', 'conferenceData(entryPoints(entryPointType,uri))',
-        'workingLocationProperties(type,officeLocation(label),customLocation(label))', 'recurringEventId', 'created');
+        'workingLocationProperties(type,officeLocation(label),customLocation(label))', 'recurringEventId', 'created',
+        'id', 'etag', 'organizer(self)');
     const roomWarnings = missingRoomEligible === true && !hideTitles;
-    if (roomWarnings) fields.push('attendees(self,responseStatus,resource)', 'attendeesOmitted', 'organizer(self)');
-    else if (!showDeclined) fields.push('attendees(self,responseStatus)');
+    if (roomWarnings) fields.push('attendees(self,responseStatus,resource)', 'attendeesOmitted');
+    else if (!hideTitles || !showDeclined) fields.push('attendees(self,responseStatus)');
     url.search = new URLSearchParams({
         timeMin: day.start.toISOString(),
         timeMax: day.end.toISOString(),
@@ -278,7 +340,7 @@ export async function listCalendarEvents(token, day, signal, {
         maxResults: '250'
     });
 
-    if (!showDeclined && !roomWarnings) url.searchParams.set('maxAttendees', '1');
+    if (!roomWarnings && (!hideTitles || !showDeclined)) url.searchParams.set('maxAttendees', '1');
 
     const events = [];
     const workingLocations = [];

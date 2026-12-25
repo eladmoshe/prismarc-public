@@ -40,10 +40,10 @@ test('manifest denies outside messaging and confines the optional embedding to t
         assert.equal(manifest.permissions.includes(permission), false);
     }
     const csp = manifest.content_security_policy.extension_pages;
-    for (const directive of [`connect-src ${CALENDAR_EVENTS_ENDPOINT} ${CALENDAR_REVOKE_ENDPOINT} ${CALENDAR_ACCOUNT_ENDPOINT}`, "script-src 'self'", "img-src 'self' data:", "font-src 'self'", "object-src 'none'", "form-action 'none'"]) {
+    for (const directive of [`connect-src ${CALENDAR_EVENTS_ENDPOINT} ${CALENDAR_EVENTS_ENDPOINT}/ ${CALENDAR_REVOKE_ENDPOINT} ${CALENDAR_ACCOUNT_ENDPOINT}`, "script-src 'self'", "img-src 'self' data:", "font-src 'self'", "object-src 'none'", "form-action 'none'"]) {
         assert.ok(csp.split(';').map(value => value.trim()).includes(directive));
     }
-    assert.doesNotMatch(csp.replace(CALENDAR_EVENTS_ENDPOINT, '').replace(CALENDAR_REVOKE_ENDPOINT, '').replace(CALENDAR_ACCOUNT_ENDPOINT, ''), /https?:|script-src[^;]*(unsafe-inline|unsafe-eval)/);
+    assert.doesNotMatch(csp.replaceAll(CALENDAR_EVENTS_ENDPOINT, '').replace(CALENDAR_REVOKE_ENDPOINT, '').replace(CALENDAR_ACCOUNT_ENDPOINT, ''), /https?:|script-src[^;]*(unsafe-inline|unsafe-eval)/);
 });
 
 test('preferences read and write local storage even if synced data differs', async () => {

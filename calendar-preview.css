@@ -145,7 +145,7 @@
     cursor: pointer;
 }
 .calendar-preview button:hover { background: var(--calendar-hover); }
-.calendar-preview .calendar-preview-zoom {
+.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept) {
     position: absolute;
     inset-block-start: min(4px, 10%);
     inset-inline-end: min(4px, 8%);
@@ -166,14 +166,14 @@
     font: 650 11px/1 system-ui, sans-serif;
 }
 
-.calendar-preview :is(:hover, :focus-within) > .calendar-preview-zoom { visibility: visible; }
-.calendar-preview .calendar-preview-zoom:hover {
+.calendar-preview :is(:hover, :focus-within) > :is(.calendar-preview-zoom, .calendar-preview-accept) { visibility: visible; }
+.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):hover {
     background: var(--calendar-zoom-hover);
     color: var(--calendar-zoom-hover-ink);
     box-shadow: none;
 }
-.calendar-preview .calendar-preview-zoom:active { background: var(--calendar-zoom-active); }
-.calendar-preview .calendar-preview-zoom:focus-visible { outline-color: currentColor; }
+.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):active { background: var(--calendar-zoom-active); }
+.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):focus-visible { outline-color: currentColor; }
 
 .calendar-preview-zoom::before {
     content: '';
@@ -237,7 +237,7 @@
     .calendar-preview-refresh[data-fetching]:not([data-quiet]) svg { animation: calendar-preview-refresh-spin .9s linear infinite; }
     .calendar-preview-event { transition: left 160ms ease-out, width 160ms ease-out; }
     .calendar-preview-tooltip:not([hidden]) { animation: calendar-preview-tooltip-reveal 110ms ease-out; }
-    .calendar-preview .calendar-preview-zoom { transition: background-color 120ms ease, color 120ms ease; }
+    .calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept) { transition: background-color 120ms ease, color 120ms ease; }
 }
 @keyframes calendar-preview-refresh-spin { to { transform: rotate(1turn); } }
 @keyframes calendar-preview-tooltip-reveal { from { opacity: 0; } }
@@ -363,6 +363,15 @@
     position: absolute;
     container-type: size;
     font: 400 16px/1.2 system-ui, sans-serif;
+}
+.calendar-preview [data-rsvp="needsAction"],
+.calendar-preview [data-rsvp="declined"] {
+    background: var(--calendar-surface);
+    box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--calendar-block-color) 78%, var(--calendar-text));
+}
+.calendar-preview [data-rsvp="declined"] > span:first-child { text-decoration: line-through; }
+.calendar-preview [data-rsvp="tentative"] {
+    background-image: repeating-linear-gradient(135deg, transparent 0 5px, var(--calendar-surface) 5px 9px);
 }
 .calendar-preview-event-finished { opacity: .88; }
 .calendar-preview-event-title,
@@ -526,6 +535,31 @@
     }
 }
 
+.calendar-preview-accept::before { content: '✓'; font-size: 14px; }
+.calendar-preview-accept > span { display: none; }
+.calendar-preview-accept[aria-disabled="true"]::before { content: '…'; }
+.calendar-preview :has(> .calendar-preview-accept) > .calendar-preview-zoom {
+    inline-size: min(24px, 40%);
+}
+.calendar-preview-accept + .calendar-preview-zoom .calendar-preview-zoom-label { display: none; }
+.calendar-preview .calendar-preview-accept:has(+ .calendar-preview-zoom) {
+    inset-inline-end: min(31px, 51%);
+    inline-size: min(24px, 40%);
+}
+.calendar-preview-all-day li:has(> .calendar-preview-accept) { padding-inline-end: 31px; }
+.calendar-preview-all-day li:has(> .calendar-preview-accept + .calendar-preview-zoom) { padding-inline-end: 58px; }
+.calendar-preview-event:has(> .calendar-preview-accept):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
+    margin-inline-end: min(var(--accept-space, 31px), 94%);
+}
+.calendar-preview-event:has(> .calendar-preview-accept + .calendar-preview-zoom) { --accept-space: 58px; }
+@container (min-width: 148px) and (min-height: 36px) {
+    .calendar-preview .calendar-preview-event > .calendar-preview-accept { inline-size: 62px; }
+    .calendar-preview-event .calendar-preview-accept > span { display: inline; }
+    .calendar-preview-event:has(> .calendar-preview-accept):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
+        margin-inline-end: calc(var(--accept-space, 31px) + 38px);
+    }
+}
+
 .calendar-preview-all-day li:has(> .calendar-preview-missing-room) {
     padding-inline-start: 29px;
 }
@@ -609,6 +643,8 @@
     font-size: 14px;
     line-height: 1.35;
 }
+
+.calendar-preview-tooltip-accept { display: block; font-size: 12px; }
 
 .calendar-preview-tooltip-detail svg {
     width: 16px;
@@ -701,13 +737,13 @@
     .calendar-preview-tooltip, .calendar-preview-tooltip::before { border-color: CanvasText; }
     .calendar-preview-tooltip::after { border-color: Highlight; }
     .calendar-preview-event-finished { opacity: 1; }
-    .calendar-preview .calendar-preview-zoom {
+    .calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept) {
         forced-color-adjust: none;
         background: ButtonFace;
         color: ButtonText;
         box-shadow: inset 0 0 0 1px ButtonText;
     }
-    .calendar-preview .calendar-preview-zoom:is(:hover, :active) {
+    .calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):is(:hover, :active) {
         background: Highlight;
         color: HighlightText;
     }

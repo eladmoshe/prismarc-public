@@ -7,7 +7,7 @@ import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, C
     CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
     readCalendarMetrics, saveCalendarEventPreference } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
-import { HOUR, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
+import { HOUR, acceptCalendarEvent, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
 const callback = calendarRedirectUrl('abcdefghijklmnopabcdefghijklmnop');
 const state = 'local-fixture-state';
@@ -158,7 +158,7 @@ test('Calendar blocks clip across midnight and use separate columns for overlaps
     ]);
 });
 
-test('Calendar events query requests only the selected local date and keeps events regardless of unsolicited attendee status', async t => {
+test('Calendar events query requests only the selected local date and includes declined events by default', async t => {
     const day = getLocalCalendarDay(new Date(2026, 10, 16, 12), 2);
     const requests = [];
     t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -179,7 +179,7 @@ test('Calendar events query requests only the selected local date and keeps even
     });
     const result = await listCalendarEvents(token, day, new AbortController().signal);
     assert.deepEqual(result, { events: [
-        { title: 'Declined but still shown', color: '#3f51b5', allDay: true },
+        { title: 'Declined but still shown', rsvp: 'declined', color: '#3f51b5', allDay: true },
         { title: 'All day', allDay: true },
         { title: 'Timed', color: '#e67c73', location: 'Room <b>fixture</b> east', start: +day.start, end: +day.start + HOUR }
     ], workingLocations: [], partial: false });
@@ -198,6 +198,102 @@ test('Calendar events query requests only the selected local date and keeps even
         assert.equal(options.referrerPolicy, 'no-referrer');
     }
     assert.equal(requests[1].url.searchParams.get('pageToken'), 'next synthetic page');
+});
+
+test('Only visible invitations expose the self response and actionable instance identifiers', async t => {
+    const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
+    const instance = { id: 'example_20261118T093000Z', etag: '"123"' };
+    const self = responseStatus => ({ self: true, responseStatus, email: 'fixture@example.test' });
+    const rows = [
+        ...['needsAction', 'tentative', 'declined', 'accepted', 'unknown'].map(status => ({
+            attendees: [{ responseStatus: 'accepted' }, self(status)]
+        })),
+        { attendees: [{ responseStatus: 'needsAction' }] },
+        { attendees: [self('needsAction'), self('tentative')] },
+        { attendees: [self('needsAction')], organizer: { self: true } },
+        { attendees: [self('needsAction')], id: '../other' },
+        { attendees: [self('needsAction')], etag: '*' }
+    ];
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ items: rows.map(row => ({
+        ...instance, ...row, summary: 'Invitation', start: { date: day.date }, end: { date: '2026-11-19' }
+    })) }));
+    const read = async hideTitles => (await listCalendarEvents(token, day, new AbortController().signal, { hideTitles })).events;
+    const base = { allDay: true, title: 'Invitation' };
+    assert.deepEqual(await read(false), [
+        ...['needsAction', 'tentative', 'declined'].map(rsvp => ({ ...base, ...instance, rsvp })),
+        { ...base, rsvp: 'accepted' }, base, base, base, base,
+        { ...base, rsvp: 'needsAction' }, { ...base, rsvp: 'needsAction' }
+    ]);
+    assert.deepEqual(await read(true), rows.map(() => ({ allDay: true, title: 'Busy' })));
+});
+
+test('Accept sends only the verified self response for the selected occurrence under the write guard', async t => {
+    const event = { id: 'instance_20261118T093000Z', etag: '"123"', rsvp: 'tentative' };
+    const email = 'guest@example.test';
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push(options.method ?? 'GET');
+        assert.equal(url.origin + url.pathname, CALENDAR_EVENTS_ENDPOINT + '/' + event.id);
+        assert.equal(url.searchParams.get('maxAttendees'), '1');
+        assert.equal(options.headers.Authorization, 'Bearer ' + token);
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.redirect, 'error');
+        assert.equal(options.cache, 'no-store');
+        assert.equal(options.referrerPolicy, 'no-referrer');
+        assert.ok(options.signal instanceof AbortSignal);
+        if (calls.length === 1) {
+            assert.match(url.searchParams.get('fields'), /attendees\(self,email,responseStatus,comment,additionalGuests,optional\)/);
+            return Response.json({ id: event.id, etag: event.etag, attendees: [
+                { email: 'other@example.test' }, { self: true, email, responseStatus: event.rsvp, comment: 'Note', additionalGuests: 1, optional: true }
+            ] });
+        }
+        assert.equal(url.searchParams.get('fields'), 'id,attendees(self,responseStatus)');
+        assert.equal(options.headers['If-Match'], event.etag);
+        assert.equal(options.headers['Content-Type'], 'application/json');
+        assert.deepEqual(JSON.parse(options.body), { attendeesOmitted: true, attendees: [{ email, responseStatus: 'accepted', comment: 'Note', additionalGuests: 1, optional: true }] });
+        return Response.json({ id: event.id, attendees: [{ self: true, responseStatus: 'accepted' }] });
+    });
+    await acceptCalendarEvent(token, event, async write => {
+        calls.push('guard');
+        await write();
+        calls.push('done');
+    });
+    assert.deepEqual(calls, ['GET', 'guard', 'PATCH', 'done']);
+});
+
+test('Accept rejects unsafe targets, changed invitations, revoked access and unconfirmed writes without retry', async t => {
+    const event = { id: 'invitation', etag: '"123"', rsvp: 'needsAction' };
+    const attendee = { self: true, email: 'guest@example.test', responseStatus: event.rsvp };
+    const valid = { id: event.id, etag: event.etag, attendees: [attendee] };
+    let current = valid;
+    let result;
+    let writes = 0;
+    const fetch = t.mock.method(globalThis, 'fetch', async (_, options) => {
+        if (options.method !== 'PATCH') return Response.json(current);
+        writes++;
+        return result;
+    });
+    const accept = (changes, guard = write => write()) => acceptCalendarEvent(token, { ...event, ...changes }, guard);
+    for (const changes of [{ id: '..' }, { id: 'bad?path' }, { etag: '*' }, { etag: '"123", "456"' }, { rsvp: 'accepted' }]) {
+        await assert.rejects(accept(changes), { code: 'changed' });
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+    for (const changes of [
+        { id: 'different' }, { etag: '"456"' }, { status: 'cancelled' }, { organizer: { self: true } },
+        { recurrence: ['RRULE:FREQ=WEEKLY'] }, { attendees: [{ ...attendee, self: false }] },
+        { attendees: [attendee, attendee] }, { attendees: [{ ...attendee, responseStatus: 'accepted' }] }
+    ]) {
+        current = { ...valid, ...changes };
+        await assert.rejects(accept(), { code: 'changed' });
+    }
+    current = valid;
+    await assert.rejects(accept({}, () => { throw new Error('Disconnected'); }), /Disconnected/);
+    assert.equal(writes, 0);
+    result = new Response(null, { status: 412 });
+    await assert.rejects(accept(), { code: 'changed' });
+    result = Response.json({ id: event.id, attendees: [{ responseStatus: 'accepted' }] });
+    await assert.rejects(accept(), { code: 'unavailable' });
+    assert.equal(writes, 2);
 });
 
 test('Only direct Zoom meetings survive projection, with video preferred over location', async t => {
@@ -226,9 +322,10 @@ function assertCalendarFields(url, { hideTitles, showDeclined = true }) {
     const fields = url.searchParams.get('fields');
     const base = 'eventType,start(date,dateTime),end(date,dateTime),status';
     const details = 'summary,colorId,location,conferenceData(entryPoints(entryPointType,uri)),' +
-        'workingLocationProperties(type,officeLocation(label),customLocation(label)),recurringEventId,created';
-    assert.equal(fields, `nextPageToken,items(${base}${hideTitles ? '' : `,${details}`}${showDeclined ? '' : ',attendees(self,responseStatus)'})`);
-    assert.equal(url.searchParams.get('maxAttendees'), showDeclined ? null : '1');
+        'workingLocationProperties(type,officeLocation(label),customLocation(label)),recurringEventId,created,id,etag,organizer(self)';
+    const omitAttendees = hideTitles && showDeclined;
+    assert.equal(fields, `nextPageToken,items(${base}${hideTitles ? '' : `,${details}`}${omitAttendees ? '' : ',attendees(self,responseStatus)'})`);
+    assert.equal(url.searchParams.get('maxAttendees'), omitAttendees ? null : '1');
 }
 
 for (const hideTitles of [false, true]) {
@@ -256,7 +353,7 @@ for (const hideTitles of [false, true]) {
         const timedPreview = { start: +day.start, end: +day.start + HOUR };
         const events = hideTitles
             ? [{ title: 'Busy', allDay: true }, { title: 'Busy', ...timedPreview }, { title: 'Busy', ...timedPreview }]
-            : [{ title: 'Missing RSVP', allDay: true }, { title: 'Another attendee declined', location: '<img src=fixture>', ...timedPreview },
+            : [{ title: 'Missing RSVP', allDay: true }, { title: 'Another attendee declined', rsvp: 'accepted', location: '<img src=fixture>', ...timedPreview },
                 { title: 'Unverified decline', location: 'x'.repeat(300), ...timedPreview }];
         assert.deepEqual(await listCalendarEvents(token, day, new AbortController().signal, { hideTitles, showDeclined: false }),
             { events, workingLocations: [], partial: false });
@@ -613,6 +710,17 @@ async function waitForLoadGate(gate, loading) {
     assert.notEqual(value, completed, 'Preview returned before reaching the test gate');
     return value;
 }
+
+test('An RSVP in another window supersedes an older schedule without reporting lost access', async t => {
+    const { preview, day } = previewLoadFixture(t);
+    t.mock.method(globalThis, 'fetch', async () => {
+        await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: { revision: 'updated' } });
+        return fixtureCalendarResponse(day);
+    });
+    await preview.load();
+    assert.equal(preview.showResults.mock.callCount(), 0);
+    assert.match(preview.setLoadState.mock.calls.at(-1).arguments[1], /updated elsewhere.*Refresh/);
+});
 
 test('Preview drops a titled result if the local mode changed before the storage notification', async t => {
     t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 10, 18, 12) });
@@ -1280,4 +1388,68 @@ test('Remember only the verified account, silently renew it, and reject mismatch
     await renew();
     assert.equal(requests.length, count);
     assert.equal(permission.mock.callCount(), 1);
+});
+
+test('Accept requires a separate verified owned-events grant and a matching visible session through dispatch', async t => {
+    const { acceptCalendarInvitation } = await import('../../calendar-auth.js');
+    const account = { clientId, id: 'account', subject: 'chosen-subject' };
+    const session = { clientId, id: 'read-session', accountId: account.id, token, expiresAt: Date.now() + HOUR };
+    const local = { [CALENDAR_CLIENT_KEY]: clientId, [CALENDAR_ACCOUNT_KEY]: account };
+    const memory = { [CALENDAR_SESSION_KEY]: session, [CALENDAR_PREVIEW_CACHE_KEY]: { revision: 'before' } };
+    const event = { id: 'instance', etag: '"version"', rsvp: 'needsAction' };
+    const scope = 'openid https://www.googleapis.com/auth/calendar.events.owned';
+    let granted = CALENDAR_AUTH_SCOPES, subject = account.subject, onRead, writes = 0;
+    const locks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+        request: async (_key, ...args) => args.at(-1)({})
+    } });
+    t.after(() => {
+        if (locks) Object.defineProperty(navigator, 'locks', locks);
+        else delete navigator.locks;
+        delete globalThis.chrome;
+    });
+    globalThis.chrome = {
+        runtime: { id: new URL(callback).hostname.split('.')[0] },
+        storage: { session: storageAreaFixture(memory), local: storageAreaFixture(local) },
+        permissions: { contains: async () => true },
+        identity: { getRedirectURL: () => callback, launchWebAuthFlow: async ({ url, interactive }) => {
+            const params = new URL(url).searchParams;
+            assert.equal(interactive, true);
+            assert.equal(params.get('scope'), scope);
+            assert.equal(params.get('login_hint'), account.subject);
+            return `${callback}#${fragment({ state: params.get('state'), scope: granted, access_token: 'action-only' })}`;
+        } }
+    };
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(options.headers.Authorization, 'Bearer action-only');
+        if (url === CALENDAR_ACCOUNT_ENDPOINT) return Response.json({ sub: subject });
+        if (options.method === 'PATCH') {
+            writes++;
+            assert.notEqual(memory[CALENDAR_PREVIEW_CACHE_KEY].revision, 'before');
+            return Response.json({ id: event.id, attendees: [{ self: true, responseStatus: 'accepted' }] });
+        }
+        onRead?.();
+        return Response.json({ ...event, status: 'confirmed', attendees: [
+            { self: true, email: 'me@example.test', responseStatus: event.rsvp }
+        ] });
+    });
+    const accept = () => acceptCalendarInvitation(event, session.id);
+    await assert.rejects(acceptCalendarInvitation(event, 'old-session'), /Refresh/);
+    await assert.rejects(accept(), /Invalid Calendar sign-in/);
+    granted = scope;
+    subject = 'different';
+    await assert.rejects(accept(), /account did not match/);
+    subject = account.subject;
+    onRead = () => { local[CALENDAR_HIDE_TITLES_KEY] = true; };
+    await assert.rejects(accept(), /Refresh/);
+    local[CALENDAR_HIDE_TITLES_KEY] = false;
+    onRead = () => { delete local[CALENDAR_ACCOUNT_KEY]; };
+    await assert.rejects(accept(), /Refresh/);
+    assert.equal(writes, 0);
+    local[CALENDAR_ACCOUNT_KEY] = account;
+    onRead = () => { session.expiresAt = Date.now() - 1; };
+    await accept();
+    assert.equal(writes, 1);
+    assert.equal(memory[CALENDAR_SESSION_KEY].token, token);
+    assert.doesNotMatch(JSON.stringify([local, memory]), /action-only|me@example/);
 });

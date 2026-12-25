@@ -22,7 +22,7 @@ const states = {
     },
     cloud: {
         title: 'Set up Google Cloud',
-        description: 'Enable the Calendar API and add the OpenID and Calendar Events Owned read-only scopes.' +
+        description: 'Enable the Calendar API and add the OpenID and Calendar Events Owned read-only scopes. Add Calendar Events Owned for invitation acceptance.' +
             (CALENDAR_MISSING_ROOM_DOMAIN_SHA256 ? ' Add the optional userinfo.email scope for room warnings.' : '') +
             ' In Clients, create a Web application and add the copied address under Authorized redirect URIs. Then return here.',
         action: 'Open Google Cloud'
