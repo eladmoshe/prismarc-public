@@ -36,7 +36,7 @@ Pin Google Calendar in Favorites, then hover over its tile or focus it with the 
 
 Some local builds support room warnings for a configured email domain. When your Google Calendar working location is **Office**, a crossed-out door on a meeting means it has no physical room assigned. It stays visible without hovering. Meetings you declined and titles containing the word “launch” are excluded. **Hide event titles** also hides room warnings.
 
-A complete schedule for today can be reused across windows for ten minutes from the start of the request. Recent edits may wait until the next check. Older schedules appear while Google checks for updates. Use **Refresh** to check immediately. PrismArc keeps that schedule in browser-session memory and checks your sign-in and visibility settings before showing it. The first open after a browser restart or an expired sign-in needs a fresh load. The preview can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
+Every open shows today’s matching cached schedule immediately, regardless of age, and checks Google in the background. Changes appear as soon as they arrive. Use **Refresh** for another check. PrismArc keeps that schedule in browser-session memory and checks your sign-in and visibility settings before showing it. The first open after a browser restart or an expired sign-in needs a fresh load. The preview can’t create or edit events or respond to invitations. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
 
 ### Reopen a Favorite
 
@@ -84,7 +84,7 @@ npm run build:local
 
 To update, pull the latest source, run the install and build commands again, then click **Reload** on the PrismArc card in `chrome://extensions`.
 
-In an unpacked diagnostics build, open Calendar settings to see the last seven UTC dates of local cache hits and spinner starts. Manual Refresh and date navigation are excluded. Reload settings to update the totals.
+In an unpacked diagnostics build, open Calendar settings to see the last seven UTC dates of opens that showed cached results first or needed a loading screen. Manual Refresh and date navigation are excluded. Reload settings to update the totals.
 
 On macOS, developers can record why Recent Tabs or Quick Switcher opened a separate window. After building, run `python3 scripts/fork/install-developer-diagnostics.py dist`, rebuild with `npm run build:local`, then reload the unpacked extension. The helper registers only that unpacked directory. Read recent events with `tail -n 60 ~/Library/Logs/PrismArc/developer-diagnostics.jsonl`. Events from one invocation share a trace ID. A regular local build on an unconfigured machine and every Chrome Web Store build omit the log writer. To build without it on a configured Mac, run `PRISMARC_DEVELOPER_DIAGNOSTICS=0 npm run build:local` and reload.
 

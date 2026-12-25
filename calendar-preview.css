@@ -223,7 +223,7 @@
     cursor: default;
 }
 
-.calendar-preview-refresh[data-fetching] { cursor: progress; }
+.calendar-preview-refresh[data-fetching]:not([data-quiet]) { cursor: progress; }
 .calendar-preview-refresh-status {
     position: absolute;
     width: 1px;
@@ -234,7 +234,8 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-    .calendar-preview-refresh[data-fetching] svg { animation: calendar-preview-refresh-spin .9s linear infinite; }
+    .calendar-preview-refresh[data-fetching]:not([data-quiet]) svg { animation: calendar-preview-refresh-spin .9s linear infinite; }
+    .calendar-preview-event { transition: left 160ms ease-out, width 160ms ease-out; }
     .calendar-preview-tooltip:not([hidden]) { animation: calendar-preview-tooltip-reveal 110ms ease-out; }
     .calendar-preview .calendar-preview-zoom { transition: background-color 120ms ease, color 120ms ease; }
 }

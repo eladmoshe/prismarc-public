@@ -298,13 +298,11 @@ async function showCalendarMetrics() {
     const days = await readCalendarMetrics();
     if (!days.length) return;
     const sum = field => days.reduce((total, row) => total + row[field], 0);
-    const hits = sum('hit');
-    const refreshes = sum('refresh');
-    const retries = sum('retry');
-    const cold = sum('cold');
+    // Earlier builds split cached displays by whether they also requested events.
+    const cached = sum('hit') + sum('refresh') + sum('retry');
     const renewed = sum('renewed');
-    const checks = refreshes + retries + cold + renewed;
-    const opens = hits + checks;
+    const loading = sum('cold') + renewed;
+    const opens = cached + loading;
     const section = document.createElement('section');
     section.className = 'calendar-settings-preferences';
     const title = document.createElement('h2');
@@ -313,8 +311,8 @@ async function showCalendarMetrics() {
     const summary = document.createElement('p');
     summary.id = 'calendarOpenSummary';
     summary.textContent = opens
-        ? `Last 7 days (UTC) · Opens ${opens} · Cache hits ${hits} (${Math.round(100 * hits / opens)}%) · Spinner starts ${checks}. ` +
-          `${refreshes} stale schedules, ${retries} retries, ${cold} cold loads, ${renewed} access renewals.`
+        ? `Last 7 days (UTC) · Opens ${opens} · Cached first ${cached} (${Math.round(100 * cached / opens)}%) · Loading first ${loading}. ` +
+          `Loading after access renewal ${renewed}.`
         : 'No measured opens in the last 7 days (UTC).';
     section.append(title, summary);
     document.querySelector('main').append(section);

@@ -13,7 +13,6 @@ const MIN_EVENT_BLOCK_HEIGHT = 4;
 const PREVIEW_SELECTOR = '.pinned-favicon[data-calendar-favorite]';
 const HOVER_DELAY = 380;
 const WARM_HOVER_DELAY = 120;
-const FRESH_SCHEDULE_MS = 10 * 60_000;
 const LEAVE_DELAY = 200;
 const SCOPE_NOTICE_DELAY = 140;
 const CARD_MOTION_MS = 150;
@@ -206,7 +205,8 @@ export class CalendarPreview {
         this.settings.addEventListener('click', () => this.openSettings());
         this.signIn.addEventListener('click', () => this.connect());
         this.refresh.addEventListener('click', () => {
-            if (!this.refresh.hasAttribute('data-fetching')) this.load();
+            if (this.refresh.hasAttribute('data-quiet')) this.setFetching(true, true);
+            else if (!this.refresh.hasAttribute('data-fetching')) this.load();
         });
         this.previousDay.addEventListener('click', () => this.selectCalendarDay(this.dayOffset - 1));
         this.nextDay.addEventListener('click', () => this.selectCalendarDay(this.dayOffset + 1));
@@ -510,11 +510,13 @@ export class CalendarPreview {
         this.setFetching(false);
     }
 
-    setFetching(fetching, cached = false) {
+    setFetching(fetching, cached = false, opening = false) {
+        const quiet = opening && cached;
+        this.refresh.toggleAttribute('data-quiet', fetching && quiet);
         this.refresh.toggleAttribute('data-fetching', fetching);
-        this.refresh.setAttribute('aria-disabled', String(fetching));
-        this.schedule.setAttribute('aria-busy', String(fetching));
-        this.refreshStatus.textContent = fetching && cached ? 'Refreshing events…' : '';
+        this.refresh.setAttribute('aria-disabled', String(fetching && !quiet));
+        this.schedule.setAttribute('aria-busy', String(fetching && !quiet));
+        this.refreshStatus.textContent = fetching && cached && !quiet ? 'Refreshing events…' : '';
     }
 
     clearCache() {
@@ -613,8 +615,9 @@ export class CalendarPreview {
             slot.append(label);
             rows.push(slot);
         }
-        this.hours.replaceChildren(...rows, this.events);
+        // Move focus off a departing meeting before replacing the hour grid.
         this.renderEvents();
+        this.hours.replaceChildren(...rows, this.events);
         this.updateNow();
         this.schedulePositioned = false;
     }
@@ -652,29 +655,71 @@ export class CalendarPreview {
         if (request === this.defaultColorRequest) applyEventColor(this.card, color);
     }
 
-    renderEvents(events = [], hideTitles = true) {
+    animateContent(item) {
+        if (canAnimate(item)) item.animate([
+            { opacity: .65, transform: 'translateY(3px)' },
+            { transform: 'translateY(0)' }
+        ], { duration: 160, easing: CARD_MOTION_EASING });
+    }
+
+    // Match the full displayed content and actions, without requesting Google IDs.
+    // A list per key keeps identical meetings distinct, including hidden titles.
+    reconcileEvents(parent, events, create, hideTitles, animate) {
+        const available = new Map();
+        for (const item of parent.children) {
+            if (item === this.nowMarker) continue;
+            const { key } = this.eventDetails.get(item);
+            if (!available.has(key)) available.set(key, []);
+            available.get(key).push(item);
+        }
+        const items = events.map(event => {
+            const key = JSON.stringify([hideTitles, event.title, event.start, event.end, event.color,
+                event.location, event.zoomUrl, event.missingRoom]);
+            const existing = available.get(key)?.shift();
+            if (existing) return existing;
+            const item = create(event);
+            this.eventDetails.get(item).key = key;
+            if (this.showEventColors && event.color) applyEventColor(item, event.color);
+            return item;
+        });
+        for (const unused of available.values()) {
+            for (const item of unused) {
+                if (item === this.hoveredEvent || item === this.tooltipTarget) this.clearEventTooltip();
+                item.remove();
+            }
+        }
+        items.forEach((item, index) => {
+            const before = parent.children[index] ?? null;
+            if (before === item) return;
+            const added = !item.parentNode;
+            if (!added && parent.moveBefore) parent.moveBefore(item, before);
+            else parent.insertBefore(item, before);
+            if (added && animate) this.animateContent(item);
+        });
+        return items;
+    }
+
+    renderEvents(events = [], hideTitles = true, animate = false) {
         const active = document.activeElement;
         const eventHadFocus = this.allDay.contains(active) || this.events.contains(active);
-        this.clearEventTooltip();
-        this.workingLocations = [];
-        this.updateWorkingLocation();
-        this.eventDetails = new WeakMap();
+        if (!animate) {
+            this.workingLocations = [];
+            this.updateWorkingLocation();
+        }
         this.displayedEvents = events;
         this.showEventColors = events.length > 0 && !hideTitles;
         this.updateDefaultColor();
 
-        const allDay = [];
-        for (const event of events.filter(item => item.allDay)) {
+        this.reconcileEvents(this.allDay, events.filter(item => item.allDay), event => {
             const item = document.createElement('li');
             item.textContent = event.title;
             this.bindEventTooltip(item, event, 'All day', hideTitles);
-            if (this.showEventColors && event.color) applyEventColor(item, event.color);
-            allDay.push(item);
-        }
-        this.allDay.replaceChildren(...allDay);
+            return item;
+        }, hideTitles, animate);
 
         const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-        this.timedBlocks = placeCalendarEvents(events, this.day).map(event => {
+        const placed = placeCalendarEvents(events, this.day);
+        const blocks = this.reconcileEvents(this.events, placed, event => {
             const block = document.createElement('div');
             block.className = 'calendar-preview-event';
             block.setAttribute('role', 'listitem');
@@ -685,6 +730,11 @@ export class CalendarPreview {
             range.className = 'calendar-preview-event-time';
             range.textContent = time.formatRange(event.start, event.end);
             block.append(title, range);
+            this.bindEventTooltip(block, event, range.textContent, hideTitles);
+            return block;
+        }, hideTitles, animate);
+        this.timedBlocks = placed.map((event, index) => {
+            const block = blocks[index];
             const laneWidth = 100 / event.columns;
             const laneInset = `min(5px, ${laneWidth * .14}%)`;
             // Day-end clipping can leave less time than the visual spacing around a block.
@@ -692,13 +742,15 @@ export class CalendarPreview {
             block.style.height = `max(${MIN_EVENT_BLOCK_HEIGHT}px, calc(var(--calendar-hour) * ${event.height} - 5px))`;
             block.style.left = `calc(${laneWidth * event.column}% + ${laneInset})`;
             block.style.width = `calc(${laneWidth}% - ${laneInset})`;
-            this.bindEventTooltip(block, event, range.textContent, hideTitles);
-            if (this.showEventColors && event.color) applyEventColor(block, event.color);
             return { block, end: event.end };
         });
-        this.events.replaceChildren(...this.timedBlocks.map(({ block }) => block), this.nowMarker);
+        if (!this.nowMarker.parentNode) this.events.append(this.nowMarker);
         this.updateFinishedEvents();
-        if (eventHadFocus && !this.card.hidden) (this.schedule.hidden ? this.card : this.schedule).focus({ preventScroll: true });
+        if (eventHadFocus && document.activeElement !== active && !this.card.hidden) {
+            // insertBefore can blur a moved item on browsers without moveBefore.
+            const fallback = this.schedule.hidden ? this.card : this.schedule;
+            (active.isConnected ? active : fallback).focus({ preventScroll: true });
+        }
     }
 
     bindEventTooltip(item, event, time, hideTitles) {
@@ -1039,28 +1091,10 @@ export class CalendarPreview {
         }
         if (!isCurrent()) return;
 
-        // Use wall time across sidebars and laptop sleep. A backwards clock
-        // change makes future snapshots ineligible in matchingSnapshot.
+        // Cache availability controls the first paint, never whether to check Google.
+        if (opening) recordCalendarOpen(cached ? 'hit' : restoredAccount ? 'renewed' : 'cold').catch(() => {});
         const startedAt = Date.now();
-        // Only a passive reopen can reuse a recent, complete schedule. Refresh
-        // and date navigation still request events even after a cache hit.
-        if (opening && cached && !cached.partial && !cached.needsRefresh &&
-            startedAt >= cached.startedAt &&
-            startedAt - cached.startedAt < FRESH_SCHEDULE_MS) {
-            recordCalendarOpen('hit').catch(() => {});
-            return;
-        }
-
-        if (opening) {
-            const outcome = restoredAccount ? 'renewed' : !cached ? 'cold' :
-                cached.partial || cached.needsRefresh ? 'retry' : 'refresh';
-            recordCalendarOpen(outcome).catch(() => {});
-        }
-
-        // Keep retry intent local until a successful response replaces this
-        // copy, including when closing the preview cancels a manual refresh.
-        if (cached) cached.needsRefresh = true;
-        this.setFetching(true, !!cached);
+        this.setFetching(true, !!cached, opening);
         // The response settles outside the lock. Only the decision to disclose
         // fields and start the request needs to be ordered with Settings writes.
         const request = listCalendarEvents(session.token, day, abort.signal, preferences)
@@ -1108,7 +1142,6 @@ export class CalendarPreview {
         const cached = this.cachedToday(current);
         if (!result) {
             if (!this.dayOffset && cached) {
-                if (cached.startedAt <= startedAt) cached.needsRefresh = true;
                 this.showResults({ ...cached, hideTitles }, 'Could not refresh. Showing the last loaded schedule.');
             } else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
             return;
@@ -1168,6 +1201,8 @@ export class CalendarPreview {
         const previousWorkingLocationHeight = resizing ? this.workingLocationRow.offsetHeight : 0;
         const previousAllDayHeight = resizing ? this.allDayRow.offsetHeight : 0;
         const previousStatusHeight = resizing ? this.status.offsetHeight : 0;
+        const updating = !this.card.hidden && ['connected', 'empty', 'partial'].includes(this.loadState);
+        const oldLocation = this.currentWorkingLocation;
         // An unchanged refresh should not remove a focused event or dismiss its tooltip.
         const displayed = this.displayedEvents;
         if (displayed?.length !== events.length || !events.every((event, index) => {
@@ -1175,10 +1210,14 @@ export class CalendarPreview {
             return old.title === event.title && old.allDay === event.allDay && old.color === event.color &&
                 old.start === event.start && old.end === event.end && old.location === event.location &&
                 old.zoomUrl === event.zoomUrl && old.missingRoom === event.missingRoom;
-        }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles);
+        }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles, updating);
         this.workingLocations = hideTitles || (this.dayOffset && partial) ? [] : workingLocations;
         this.updateWorkingLocation();
+        if (updating && this.currentWorkingLocation && oldLocation !== this.currentWorkingLocation) {
+            this.animateContent(this.workingLocationValue);
+        }
         if (!events.length) {
+            if (updating && displayed?.length) this.animateContent(this.statusRegion);
             this.setLoadState(partial ? 'partial' : 'empty', message);
             return;
         }
