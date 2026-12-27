@@ -422,17 +422,20 @@ export function showTabContextMenu(session, x, y, tab, isPinned, isBookmarkOnly,
         });
         contextMenu.appendChild(pinInSpaceOption);
 
-        // Arc-like: allow updating the underlying space bookmark URL to the current tab URL.
-        if (!bulkActions && isPinned && typeof onReplaceBookmarkUrlWithCurrent === 'function') {
-            const replaceBookmarkUrlOption = document.createElement('div');
+        if (!bulkActions && isPinned && !tab.incognito && tabElement.dataset.bookmarkId &&
+            typeof onReplaceBookmarkUrlWithCurrent === 'function') {
+            const replaceBookmarkUrlOption = document.createElement('button');
+            replaceBookmarkUrlOption.type = 'button';
             replaceBookmarkUrlOption.className = 'context-menu-item';
-            replaceBookmarkUrlOption.textContent = 'Replace Bookmark URL with Current URL';
+            replaceBookmarkUrlOption.textContent = 'Update to Current URL';
             replaceBookmarkUrlOption.addEventListener('click', async () => {
                 session.close();
                 try {
                     await onReplaceBookmarkUrlWithCurrent(tab, tabElement);
+                    showUrlToast('Saved URL updated');
                 } catch (e) {
-                    Logger.warn('[ContextMenu] Failed to replace bookmark URL with current URL:', e);
+                    Logger.warn('[ContextMenu] Could not update the saved URL:', e);
+                    alert('Could not update the saved URL. Check that the tab is still open and try again.');
                 }
             });
             contextMenu.appendChild(replaceBookmarkUrlOption);
@@ -697,8 +700,7 @@ export async function showArchivedTabsPopup(popup) {
     }
 }
 
-// Toast notification for URL copy success
-export function showUrlCopyToast() {
+export function showUrlToast(message = 'Copied current URL') {
     const toast = document.getElementById('urlCopyToast');
     if (!toast) return;
 
@@ -707,7 +709,7 @@ export function showUrlCopyToast() {
         clearTimeout(toast.hideTimeout);
     }
 
-    // Show the toast
+    toast.textContent = message;
     toast.classList.add('show');
 
     // Hide the toast after 2 seconds
@@ -776,7 +778,7 @@ export function setupQuickPinListener(moveTabToSpace, moveTabToPinned, moveTabTo
             if (navigator.clipboard && request.url) {
                 navigator.clipboard.writeText(request.url).then(() => {
                     Logger.log(`[URLCopy] Sidebar fallback succeeded: ${request.url}`);
-                    showUrlCopyToast(); // Show success toast
+                    showUrlToast(); // Show success toast
                     sendResponse({ success: true });
                 }).catch(err => {
                     Logger.error("[URLCopy] Sidebar fallback failed:", err);
@@ -790,7 +792,7 @@ export function setupQuickPinListener(moveTabToSpace, moveTabToPinned, moveTabTo
         } else if (request.action === "urlCopySuccess") {
             // Show toast when URL copy succeeds in the offscreen document
             Logger.log("[URLCopy] Received success message from background script");
-            showUrlCopyToast();
+            showUrlToast();
             sendResponse({ success: true });
             return false; // Synchronous response
         } else if (request.action === "activatePinnedTab") {

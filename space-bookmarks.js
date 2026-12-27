@@ -105,6 +105,33 @@ export function editSpacePin(space, bookmarkId, update) {
     });
 }
 
+// Hold the same binding lock as Unpin. A saved row can have a live tab in
+// several windows, but only the tab whose menu was opened supplies the URL.
+export function updateSpacePinUrl(space, bookmarkId, tabId, windowId) {
+    return Utils.withPinnedTabStates(async () => {
+        const bindings = await Utils.getPinnedTabStates();
+        if (!bookmarkId || !space?.spaceBookmarks.includes(tabId) || bindings[tabId]?.bookmarkId !== bookmarkId) {
+            throw new Error('This tab is no longer bound to the saved bookmark.');
+        }
+        const tab = await chrome.tabs.get(tabId);
+        const { url, title } = tab;
+        if (!url || tab.windowId !== windowId || tab.pinned || tab.incognito || (tab.pendingUrl && tab.pendingUrl !== url)) {
+            throw new Error('The tab is no longer available or is still navigating.');
+        }
+        await editSpacePin(space, bookmarkId, (_bookmark, original) => ({
+            changes: { url, ...(original === null && title && { title }) },
+            nameDefault: original === null ? null : title || original,
+        }));
+        for (const binding of Object.values(bindings)) {
+            if (binding.bookmarkId === bookmarkId) binding.pinnedUrl = url;
+        }
+        // The native bookmark has committed. A failed fallback cache write
+        // must not report the edit as rejected or prevent a sidebar refresh.
+        await Utils.savePinnedTabStates(bindings)
+            .catch(error => Logger.warn('Could not cache the updated bookmark URL.', error));
+    });
+}
+
 export async function restoreSpacePin({ parentId, index, title, url, nameDefault }) {
     const siblings = await chrome.bookmarks.getChildren(parentId);
     const bookmark = await chrome.bookmarks.create({ parentId, title, url, index: Math.min(index, siblings.length) });

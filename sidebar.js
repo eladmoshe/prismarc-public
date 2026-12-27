@@ -4,7 +4,7 @@ import { SidebarRemovalMotion } from './sidebar-removal-motion.js';
 import { updateTabAudioIndicator, updateWindowTabAudio, isAudioOnlyTabChange, TabAudioEvents } from './tab-audio.js';
 import { TabDragPreview } from './tab-drag-preview.js';
 import { TabPointerDrag, addDragListener, dispatchPointerDrag } from './tab-pointer-drag.js';
-import { bookmarkPageForTab, editSpacePin, getSpacePinNameDefaults, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
+import { bookmarkPageForTab, editSpacePin, updateSpacePinUrl, getSpacePinNameDefaults, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
     isFolderInBookmarkRoot, removeSpacePin, restoreSpacePinBatch, SPACE_PIN_NAME_DEFAULTS, withSpacePinMoves } from './space-bookmarks.js';
 import { initSidebarTour } from './sidebar-tour.js';
 import { setupInlineOffer } from './tab-switcher-inline-offer.js';
@@ -69,6 +69,7 @@ import {
     showDropIndicator,
     getDropPosition,
     handleEmptyContainerDrop,
+    showUrlToast,
     showUndoToast
 } from './domManager.js';
 import { BookmarkUtils } from './bookmark-utils.js';
@@ -288,69 +289,10 @@ async function savePinAlias(tab, tabElement, name) {
         .catch(error => Logger.warn('Could not clear the tab’s previous title override.', error));
 }
 
-
 async function replaceBookmarkUrlWithCurrentUrl(tab, tabElement) {
-    if (!tab?.id) return;
-
-    // Always prefer the live tab URL (the `tab` object captured by the UI can be stale).
-    let liveTab = null;
-    try {
-        liveTab = await chrome.tabs.get(tab.id);
-    } catch (e) {
-        // We'll fall back to dataset/tab url below.
-    }
-
-    const newUrl = liveTab?.url || tabElement?.dataset?.url || tab?.url || null;
-    if (!newUrl) {
-        Logger.warn('[Arcify] Replace bookmark URL failed: missing current tab URL', { tabId: tab.id });
-        return;
-    }
-    const newTitle = liveTab?.title || tab?.title || null;
-
-    const stored = await Utils.getPinnedTabState(tab.id);
-    const bookmarkId = tabElement?.dataset?.bookmarkId || stored?.bookmarkId;
-    const pinnedUrl = tabElement?.dataset?.pinnedUrl || stored?.pinnedUrl;
-
-    const resolvedBookmarkId = bookmarkId;
-
-    if (!resolvedBookmarkId) {
-        Logger.warn('[Arcify] Cannot replace bookmark URL: missing bookmarkId and unable to resolve.', {
-            tabId: tab.id,
-            pinnedUrl,
-            dataset: tabElement?.dataset
-        });
-        return;
-    }
-
-    let alias;
-    try {
-        const space = ownerOf(spaces, tab.id);
-        alias = await editSpacePin(space, resolvedBookmarkId, (_bookmark, original) => ({
-            changes: { url: newUrl, ...(original === null && newTitle && { title: newTitle }) },
-            nameDefault: original === null ? null : newTitle || original,
-        }));
-    } catch (e) {
-        Logger.error('[Arcify] chrome.bookmarks.update failed', { bookmarkId: resolvedBookmarkId, newUrl, error: e });
-        return;
-    }
-
-    await Utils.setPinnedTabState(tab.id, { bookmarkId: resolvedBookmarkId, pinnedUrl: newUrl });
-    if (tabElement) {
-        tabElement.dataset.pinnedUrl = newUrl;
-        tabElement.dataset.url = newUrl;
-        tabElement.dataset.pinAlias = alias;
-        if (!alias && newTitle) tabElement.dataset.pinTitle = newTitle;
-        // Tab is now pinned to current URL; "back to pinned" should no longer be available.
-        const favicon = tabElement.querySelector('.tab-favicon') || tabElement.querySelector('img');
-        if (favicon) {
-            favicon.classList.remove('pinned-back');
-            favicon.title = '';
-        }
-        const slash = tabElement.querySelector('.tab-url-changed-slash');
-        if (slash) slash.classList.remove('visible');
-
-        renderLiveTabLabel(tabElement, { url: newUrl, title: newTitle || tab.title });
-    }
+    const space = ownerOf(spaces, tab.id);
+    await updateSpacePinUrl(space, tabElement.dataset.bookmarkId, tab.id, currentWindow.id);
+    scheduleBookmarkRefresh();
 }
 
 function visibleFavoritesSpaceId() {
@@ -376,6 +318,7 @@ async function toggleFavoriteMute(button, tabId) {
 async function runFavoriteAction(action, spaceId, payload) {
     try {
         await requestFavorite(action, spaceId, payload);
+        if (action === 'updateUrl') showUrlToast('Saved URL updated');
         if (action === 'move' && activeSpaceId === spaceId) {
             await setActiveSpace(payload.targetSpaceId, false);
         }
@@ -434,12 +377,14 @@ function openFavoriteContextMenu(event, button, spaceId, favoriteId, removeFavor
     }
     const tabId = Number(button.dataset.tabId);
     if (tabId) {
-        addItem('Close Tab', () => {
-            session.close(true);
-            if (favoriteTileIsCurrent(button, spaceId) && Number(button.dataset.tabId) === tabId) {
-                runFavoriteAction('close', spaceId, { favoriteId, tabId });
-            }
-        });
+        for (const [label, action] of [['Update to Current URL', 'updateUrl'], ['Close Tab', 'close']]) {
+            addItem(label, () => {
+                session.close(true);
+                if (favoriteTileIsCurrent(button, spaceId) && Number(button.dataset.tabId) === tabId) {
+                    runFavoriteAction(action, spaceId, { favoriteId, tabId });
+                }
+            });
+        }
     }
     addItem('Remove from Favorites', () => {
         session.close(true);

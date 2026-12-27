@@ -40,6 +40,10 @@ Every open shows today’s matching cached schedule immediately, regardless of a
 
 Unanswered invitations have an empty center and a colored outline. Accepted meetings stay filled. Diagonal stripes mean Maybe, and a crossed-out title means Declined. Hover over an invitation or focus it and press Tab to reach **✓ Accept**. This changes your response for that occurrence only. Google may ask for permission to edit events on calendars you own. **Hide event titles** also hides responses and Accept. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
 
+### Update a saved address
+
+Navigate in an open tile or saved row, then right-click that item and choose **Update to Current URL**. PrismArc saves that tab’s exact address, including the query and fragment, and keeps any custom row name. To return to the updated address later, double-click the tile, click the row’s favicon, or reopen the closed item. Browsing alone leaves the saved address unchanged.
+
 ### Reopen a Favorite
 
 To reopen the same saved Favorite after closing its tab, click its original tile in the sidebar. This opens the saved address without restoring the tab’s back and forward history.

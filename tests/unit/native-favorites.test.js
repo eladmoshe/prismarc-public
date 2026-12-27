@@ -228,6 +228,83 @@ test('scoped close and mute reject stale cards after a move and retain the saved
     assert.equal(local.nativeFavoriteSnapshot[0].audible, undefined);
 });
 
+test('updating a Favorite saves its committed URL and title across reload without changing copies or navigating', async () => {
+    const store = scopedStore();
+    const [favorite, sibling] = await store.dispatch({ ...scope, action: 'pin', tabIds: [1, 2] });
+    const selection = { ...scope, favoriteId: favorite.favoriteId, tabId: favorite.id };
+    await store.dispatch({ ...selection, action: 'copy', targetSpaceId: 'work' });
+    const url = 'https://site.test/current?new=2#section';
+    // Navigation finishes between listing the tiles and checking the clicked tab.
+    const readTab = chrome.tabs.get;
+    chrome.tabs.get = async id => {
+        Object.assign(tabs[0], { url, title: 'Current page' });
+        chrome.tabs.get = readTab;
+        return readTab(id);
+    };
+    updates.length = 0;
+    const updated = await store.dispatch({ ...selection, action: 'updateUrl', url: 'https://site.test/ignored' });
+    assert.deepEqual(idsOf(updated), idsOf([favorite, sibling]));
+    assert.equal(updated[0].baseUrl, url);
+    assert.equal(updated[0].title, 'Current page');
+    assert.equal(updated[1].baseUrl, sibling.baseUrl);
+    assert.deepEqual(updates, []);
+    const reloaded = scopedStore();
+    assert.equal((await get(reloaded, 'work'))[0].baseUrl, favorite.baseUrl);
+    tabs[0].url = 'https://site.test/away';
+    await reloaded.dispatch({ ...selection, action: 'reset' });
+    assert.equal(tabs[0].url, url);
+});
+
+test('updating a Favorite requires the exact live tile and a committed URL', async () => {
+    const store = scopedStore();
+    const [favorite] = await store.dispatch({ ...scope, action: 'pin', tabIds: [1, 2] });
+    const selection = { ...scope, action: 'updateUrl', favoriteId: favorite.favoriteId, tabId: favorite.id };
+    tabs[0].url = 'https://site.test/away';
+    for (const stale of [{ favoriteId: undefined }, { tabId: 2 }, { spaceId: 'work' }, { windowId: 2 },
+        { windowId: undefined }, { spaceId: undefined }]) {
+        await assert.rejects(store.dispatch({ ...selection, ...stale }), /changed|no longer/);
+    }
+    tabs[0].pendingUrl = 'https://site.test/pending';
+    await assert.rejects(store.dispatch(selection), /URL/);
+    tabs[0].url = '';
+    await assert.rejects(store.dispatch(selection), /URL/);
+    await store.dispatch({ ...selection, action: 'close' });
+    await assert.rejects(store.dispatch(selection), /changed/);
+    assert.equal((await get(store))[0].baseUrl, favorite.baseUrl);
+});
+
+test('a failed Favorite URL save leaves the previous reset address and title intact', async () => {
+    const store = scopedStore();
+    const [favorite] = await store.dispatch({ ...scope, action: 'pin', tabIds: [1] });
+    Object.assign(tabs[0], { url: 'https://site.test/away', title: 'Away' });
+    await get(store);
+    const save = chrome.storage.local.set;
+    chrome.storage.local.set = async () => {
+        chrome.storage.local.set = save;
+        throw new Error('Write failed');
+    };
+    await assert.rejects(store.dispatch({ ...scope, action: 'updateUrl', favoriteId: favorite.favoriteId, tabId: 1 }), /Write failed/);
+    for (const worker of [store, scopedStore()]) {
+        const [saved] = await get(worker);
+        assert.equal(saved.baseUrl, favorite.baseUrl);
+        assert.equal(saved.title, favorite.title);
+    }
+});
+
+test('a private Favorite can update its live reset URL without persisting the address or title', async () => {
+    const store = scopedStore();
+    Object.assign(tabs[0], { windowId: 2, incognito: true });
+    const [favorite] = await store.dispatch({ ...scope, windowId: 2, action: 'pin', tabIds: [1] });
+    const selection = { ...scope, windowId: 2, favoriteId: favorite.favoriteId, tabId: 1 };
+    const url = 'https://private-fixture.test/current';
+    Object.assign(tabs[0], { url, title: 'Private title' });
+    await store.dispatch({ ...selection, action: 'updateUrl' });
+    tabs[0].url = 'https://private-fixture.test/away';
+    await store.dispatch({ ...selection, action: 'reset' });
+    assert.equal(tabs[0].url, url);
+    assert.doesNotMatch(JSON.stringify([local, session]), /private-fixture|Private title/);
+});
+
 test('a native unpin that wakes the worker removes legacy memberships without unpinning other tabs', async () => {
     const original = scopedStore();
     tabs[0].pinned = true;

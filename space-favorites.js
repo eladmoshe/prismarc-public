@@ -198,11 +198,23 @@ export class SpaceFavorites {
             await this.native.changeFavorite({ action: 'open', windowId, favoriteId });
         } else if (action === 'reset') {
             await chrome.tabs.update(item.id, { url: item.baseUrl, active: true });
-        } else if (action === 'close' || action === 'toggleMute') {
+        } else if (action === 'close' || action === 'toggleMute' || action === 'updateUrl') {
             if (item.closed || item.id !== message.tabId) throw new Error('This Favorite changed. Try again.');
             const tab = await chrome.tabs.get(item.id);
             if (!tab.pinned || tab.windowId !== windowId) throw new Error('This Favorite changed. Try again.');
-            if (action === 'close') {
+            if (action === 'updateUrl') {
+                if (!tab.url || (tab.pendingUrl && tab.pendingUrl !== tab.url)) {
+                    throw new Error('Wait for the page to load before updating the URL.');
+                }
+                if (tab.incognito && group) throw new Error('This Favorite changed. Try again.');
+                const record = this.native.records.get(tab.id);
+                this.native.records.set(tab.id, { ...record, baseUrl: tab.url, title: tab.title || tab.url });
+                if (group) {
+                    // Roll back before dispatch's final persist can retry a failed edit.
+                    try { await this.native.persistLocal(); }
+                    catch (error) { this.native.records.set(tab.id, record); throw error; }
+                }
+            } else if (action === 'close') {
                 await chrome.tabs.remove(tab.id);
                 if (group) this.native.rememberClosed(this.native.records.get(tab.id));
                 else {
@@ -221,6 +233,9 @@ export class SpaceFavorites {
         return this.native.run(async () => {
             const { action, targetSpaceId } = message;
             let { windowId, spaceId } = message;
+            if (action === 'updateUrl' && (!Number.isInteger(windowId) || !spaceId || !message.favoriteId)) {
+                throw new Error('This Favorite changed. Try again.');
+            }
             if (!Number.isInteger(windowId) && action === 'pin' && Number.isInteger(message.tabIds?.[0])) {
                 windowId = (await chrome.tabs.get(message.tabIds[0])).windowId;
             }

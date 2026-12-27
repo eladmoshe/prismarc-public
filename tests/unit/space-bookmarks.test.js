@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bookmarkPageForTab, editSpacePin, forgetRemovedSpacePinNames, getSpaceBookmarkById, getSpaceBookmarkFolder, getSpaceBookmarkTree,
-    removeSpacePin, restoreSpacePin, restoreSpacePinBatch } from '../../space-bookmarks.js';
+    removeSpacePin, restoreSpacePin, restoreSpacePinBatch, updateSpacePinUrl } from '../../space-bookmarks.js';
 import { BookmarkUtils } from '../../bookmark-utils.js';
 import { Utils } from '../../utils.js';
 function mock() {
@@ -27,6 +27,54 @@ test('unpin removes the bound nested bookmark after navigation, preserving URL t
     await removeSpacePin(space, { id: 1, url: 'https://navigated.test/' });
     assert.deepEqual(removed, ['bound']);
 });
+test('the new URL follows the exact nested bookmark across windows and preserves its alias and URL twin', async () => {
+    const { tree, local } = mock();
+    const space = { bookmarkFolderId: 'space', spaceBookmarks: [1, 2, 3] };
+    const url = 'https://saved.test/?new=1#target';
+    local.spacePinNameDefaults = { bound: 'Original title' };
+    local.pinnedTabStatesById[2] = { ...local.pinnedTabStatesById[1] };
+    local.pinnedTabStatesById[3] = { ...local.pinnedTabStatesById[1], bookmarkId: 'first' };
+    chrome.tabs.get = async id => ({ id, windowId: 4, url, title: 'New page' });
+    chrome.bookmarks.update = async (id, changes) => Object.assign(tree.folder.find(node => node.id === id), changes);
+    await updateSpacePinUrl(space, 'bound', 1, 4);
+    assert.deepEqual(tree.folder[1], { id: 'bound', url, title: 'Saved' });
+    assert.equal(local.spacePinNameDefaults.bound, 'New page');
+    assert.equal(tree.folder[0].url, 'https://saved.test/');
+    assert.deepEqual(Object.values(local.pinnedTabStatesById).map(state => state.pinnedUrl), [url, url, tree.folder[0].url]);
+});
+
+test('an updated native bookmark remains the saved destination if caching its URL fails', async () => {
+    const { tree } = mock();
+    const space = { bookmarkFolderId: 'space', spaceBookmarks: [1] };
+    const url = 'https://new.test/#saved';
+    chrome.tabs.get = async id => ({ id, windowId: 4, url, title: 'New page' });
+    chrome.bookmarks.update = async (id, changes) => Object.assign(tree.folder.find(node => node.id === id), changes);
+    let attempted;
+    chrome.storage.local.set = async changes => {
+        attempted = changes.pinnedTabStatesById;
+        throw new Error('Storage unavailable');
+    };
+    await updateSpacePinUrl(space, 'bound', 1, 4);
+    assert.equal(attempted[1].pinnedUrl, url);
+    assert.equal((await getSpaceBookmarkById(space, 'bound')).url, url);
+});
+
+test('a stale, private, or navigating row cannot replace a saved bookmark', async () => {
+    const { local } = mock();
+    const space = { bookmarkFolderId: 'space', spaceBookmarks: [1] };
+    const read = { id: 1, windowId: 4, url: 'https://new.test/' };
+    chrome.bookmarks.update = async () => assert.fail('unexpected bookmark update');
+    for (const change of [{ windowId: 5 }, { pinned: true }, { incognito: true }, { url: '' }, { pendingUrl: 'https://next.test/' }]) {
+        chrome.tabs.get = async () => ({ ...read, ...change });
+        await assert.rejects(updateSpacePinUrl(space, 'bound', 1, 4), /no longer available/);
+    }
+    chrome.tabs.get = async () => read;
+    await assert.rejects(updateSpacePinUrl(space, 'first', 1, 4), /no longer bound/);
+    chrome.tabs.get = async () => { throw new Error('Tab closed'); };
+    await assert.rejects(updateSpacePinUrl(space, 'bound', 1, 4), /Tab closed/);
+    assert.equal(local.pinnedTabStatesById[1].pinnedUrl, 'https://saved.test/');
+});
+
 test('startup bookmark binding preserves navigated pins and does not steal their URL twin', async () => {
     mock();
     const bindings = [];
