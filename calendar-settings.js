@@ -3,7 +3,7 @@ import { calendarRedirectUrl, disconnectCalendar, getCalendarClient, getCalendar
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
     CALENDAR_ACCOUNT_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY,
     CALENDAR_SHOW_DECLINED_KEY, getCalendarDefaultColor, getCalendarEventPreferences, isCalendarClientId,
-    readCalendarMetrics, saveCalendarEventPreference } from './calendar-config.js';
+    readCalendarMetrics, readCalendarOpenTraces, saveCalendarEventPreference } from './calendar-config.js';
 
 watchAppearance();
 
@@ -294,6 +294,57 @@ chrome.storage.onChanged.addListener((changes, area) => {
 loadDefaultColorPreference();
 load();
 
+function describeOpenTimes(traces) {
+    const ready = traces.filter(row => Number.isFinite(row.firstMs)).sort((a, b) => a.firstMs - b.firstMs);
+    const summary = `Schedule ready in ${ready.length} of ${traces.length} recent opens.`;
+    if (!ready.length) return summary;
+    const median = rows => Math.round((rows[Math.floor((rows.length - 1) / 2)].firstMs + rows[Math.floor(rows.length / 2)].firstMs) / 2);
+    const p95 = ready[Math.ceil(ready.length * 0.95) - 1].firstMs;
+    const cached = row => row.cache === 'sidebar' || row.cache === 'session';
+    const hits = ready.filter(cached);
+    const misses = ready.filter(row => !cached(row));
+    const split = hits.length && misses.length
+        ? ` Median with cache ${median(hits)} ms, without cache ${median(misses)} ms.` : '';
+    return `${summary} From hover or keyboard focus, median ${median(ready)} ms · p95 ${p95} ms.${split}`;
+}
+
+function showOpenTraces(section, traces) {
+    if (!traces.length) return;
+    const summary = document.createElement('p');
+    summary.id = 'calendarTraceSummary';
+    summary.className = 'options-description';
+    summary.textContent = describeOpenTimes(traces);
+    const controls = document.createElement('div');
+    controls.className = 'calendar-settings-actions';
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.id = 'calendarCopyTraces';
+    copy.textContent = 'Copy opening diagnostics';
+    const feedback = document.createElement('p');
+    feedback.setAttribute('role', 'status');
+    const data = document.createElement('textarea');
+    data.id = 'calendarTraceData';
+    data.className = 'options-input';
+    data.setAttribute('aria-label', 'Calendar opening diagnostics');
+    data.hidden = data.readOnly = true;
+    copy.addEventListener('click', async () => {
+        const sample = JSON.stringify(traces);
+        try {
+            await navigator.clipboard.writeText(sample);
+            data.hidden = true;
+            feedback.textContent = 'Opening diagnostics copied.';
+        } catch {
+            feedback.textContent = 'Copy the selected diagnostics manually.';
+            data.value = sample;
+            data.hidden = false;
+            data.focus();
+            data.select();
+        }
+    });
+    controls.append(copy);
+    section.append(summary, controls, feedback, data);
+}
+
 async function showCalendarMetrics() {
     const days = await readCalendarMetrics();
     if (!days.length) return;
@@ -316,6 +367,7 @@ async function showCalendarMetrics() {
         : 'No measured opens in the last 7 days (UTC).';
     section.append(title, summary);
     document.querySelector('main').append(section);
+    showOpenTraces(section, await readCalendarOpenTraces());
 }
 
 if (typeof __PRISMARC_DEVELOPER_DIAGNOSTICS__ !== 'undefined' && __PRISMARC_DEVELOPER_DIAGNOSTICS__) {

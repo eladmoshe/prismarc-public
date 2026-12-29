@@ -67,7 +67,7 @@ export function isCalendarClientId(value) {
     return typeof value === 'string' && /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/i.test(value);
 }
 
-// Only aggregate passive opens. Never persist schedule or account fields here.
+// Only measure passive opens. Never persist schedule or account fields here.
 const METRICS_KEY = 'calendarOpenMetrics';
 const METRIC_FIELDS = ['hit', 'refresh', 'retry', 'cold', 'renewed'];
 const utcDate = time => new Date(time).toISOString().slice(0, 10);
@@ -109,4 +109,108 @@ export async function recordCalendarOpen(outcome) {
         days[0][outcome]++;
         await chrome.storage.local.set({ [METRICS_KEY]: days });
     });
+}
+
+// Keep one row per actual open, including interrupted loads. Only copy known
+// fields, even when reading old or malformed data for the Settings clipboard.
+const TRACES_KEY = 'calendarOpenTraces';
+const TRACE_LIMIT = 100;
+const TRACE_LABELS = {
+    trigger: ['hover', 'keyboard'],
+    cache: ['unchecked', 'sidebar', 'session', 'missing', 'expired', 'mismatch', 'renewal'],
+    renewal: ['missing', 'expired', 'rejected'],
+    phase: ['open', 'wait', 'scope', 'renewal', 'request', 'recheck', 'render'],
+    outcome: ['pending', 'ready', 'closed', 'superseded', 'setup', 'disconnected', 'connecting', 'renewable',
+        'expired', 'forbidden', 'unavailable', 'timeout', 'error', 'stale', 'access-changed', 'privacy-changed', 'declined-changed']
+};
+const TRACE_TIMES = ['delayMs', 'hoverMs', 'revealMs', 'loadingMs', 'firstMs', 'waitMs', 'scopeMs',
+    'renewalMs', 'requestMs', 'recheckMs', 'renderMs', 'totalMs'];
+
+function cleanTrace(row, today, oldest) {
+    if (typeof row?.id !== 'string' || !/^[a-f0-9-]{36}$/.test(row.id) ||
+        typeof row.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(row.day) || row.day < oldest || row.day > today) return;
+    const clean = { id: row.id, day: row.day };
+    for (const [key, allowed] of Object.entries(TRACE_LABELS)) {
+        if (key === 'renewal' && row[key] === undefined) continue;
+        if (!allowed.includes(row[key])) return;
+        clean[key] = row[key];
+    }
+    if (![0, 1, 2].includes(row.requests)) return;
+    clean.requests = row.requests;
+    for (const key of TRACE_TIMES) {
+        if (Number.isSafeInteger(row[key]) && row[key] >= 0 && row[key] <= 86_400_000) clean[key] = row[key];
+    }
+    return clean;
+}
+
+async function openTraces(update) {
+    if (!diagnosticsEnabled() || (await chrome.management.getSelf()).installType !== 'development') return [];
+    const stored = (await chrome.storage.local.get(TRACES_KEY))[TRACES_KEY];
+    const now = Date.now();
+    const today = utcDate(now);
+    const oldest = utcDate(now - 6 * 86_400_000);
+    const rows = Array.isArray(stored) ? stored.slice(0, TRACE_LIMIT).map(row => cleanTrace(row, today, oldest)).filter(Boolean) : [];
+    if (update) {
+        const row = cleanTrace(update, today, oldest);
+        if (!row) return;
+        const index = rows.findIndex(item => item.id === row.id);
+        if (index < 0) rows.unshift(row);
+        else rows[index] = row;
+        await chrome.storage.local.set({ [TRACES_KEY]: rows.slice(0, TRACE_LIMIT) });
+    } else {
+        for (const row of rows) delete row.id;
+        return rows;
+    }
+}
+
+export function readCalendarOpenTraces() {
+    return openTraces();
+}
+
+export function startCalendarOpenTrace({ start = performance.now(), delayMs = 0 } = {}) {
+    if (!diagnosticsEnabled()) return;
+    const elapsed = () => Math.round(performance.now() - start);
+    const row = {
+        id: crypto.randomUUID(), day: utcDate(Date.now()), trigger: delayMs ? 'hover' : 'keyboard',
+        delayMs, hoverMs: delayMs ? elapsed() : 0, cache: 'unchecked', requests: 0, phase: 'open', outcome: 'pending'
+    };
+    let since = elapsed();
+    function checkpoint() {
+        const copy = { ...row };
+        navigator.locks.request(METRICS_KEY, () => openTraces(copy)).catch(() => {});
+    }
+    function endPhase() {
+        const now = elapsed();
+        const key = row.phase + 'Ms';
+        if (row.phase !== 'open') row[key] = (row[key] ?? 0) + now - since;
+        since = now;
+        return now;
+    }
+    function step(phase) {
+        if (row.outcome !== 'pending') return;
+        endPhase();
+        row.phase = phase;
+        if (phase === 'request') row.requests++;
+        if (phase === 'request' || phase === 'renewal') checkpoint();
+    }
+    checkpoint();
+    return {
+        step,
+        mark(key) { if (row.outcome === 'pending') row[key] ??= elapsed(); },
+        cache(source) {
+            if (row.outcome !== 'pending') return;
+            if (!row.requests && (row.cache === 'unchecked' || source === 'sidebar' || source === 'session')) row.cache = source;
+        },
+        renew(reason) {
+            if (row.outcome !== 'pending') return;
+            row.renewal = reason;
+            step('renewal');
+        },
+        finish(outcome) {
+            if (row.outcome !== 'pending') return;
+            row.outcome = TRACE_LABELS.outcome.includes(outcome) ? outcome : 'error';
+            row.totalMs = endPhase();
+            checkpoint();
+        }
+    };
 }

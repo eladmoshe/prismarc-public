@@ -5,7 +5,7 @@ import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalenda
     calendarEmailMatchesDomain } from '../../calendar-auth.js';
 import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
     CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
-    readCalendarMetrics, saveCalendarEventPreference } from '../../calendar-config.js';
+    readCalendarMetrics, readCalendarOpenTraces, saveCalendarEventPreference } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
 import { HOUR, acceptCalendarEvent, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
@@ -855,6 +855,130 @@ function measuredPreview(t) {
     return { ...fixture, fetch, start, drain };
 }
 
+function menuOpener(t, view) {
+    const load = t.mock.method(view, 'load');
+    view.position = () => {};
+    view.setLoadState.mock.mockImplementation(state => { view.loadState = state; });
+    t.after(() => view.close());
+    return gesture => {
+        view.open({ isConnected: true, matches: () => true, setAttribute() {} }, gesture);
+        return load.mock.calls.at(-1).result;
+    };
+}
+
+test('A Calendar menu open keeps the first schedule separate from lock, renewal and retry time', async t => {
+    const { preview, fetch, changeSession, drain, day } = measuredPreview(t);
+    const open = menuOpener(t, preview);
+    let now = 385;
+    t.mock.method(performance, 'now', () => now);
+    const account = { clientId, id: 'fixture-account', subject: 'chosen-fixture' };
+    await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: account });
+    changeSession({ accountId: account.id });
+    chrome.runtime = { id: new URL(callback).hostname.split('.')[0] };
+    chrome.identity = {
+        getRedirectURL: () => callback,
+        launchWebAuthFlow: async ({ url }) => {
+            now += 240;
+            return `${callback}#${fragment({ state: new URL(url).searchParams.get('state') })}`;
+        }
+    };
+    fetch.mock.mockImplementationOnce(async () => { now += 80; return new Response(null, { status: 401 }); }, 0);
+    fetch.mock.mockImplementationOnce(async () => Response.json({ sub: account.subject }), 1);
+    fetch.mock.mockImplementationOnce(async () => { now += 510; return fixtureCalendarResponse(day); }, 2);
+    const loading = open({ start: 0, delayMs: 380 });
+    now += 25;
+    await loading;
+    await drain();
+    const rows = await readCalendarOpenTraces();
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0], {
+        day: new Date().toISOString().slice(0, 10), trigger: 'hover', cache: 'missing', renewal: 'rejected',
+        outcome: 'ready', phase: 'render', requests: 2, delayMs: 380, hoverMs: 385, waitMs: 25, scopeMs: 0,
+        loadingMs: 410, renewalMs: 240, requestMs: 590, recheckMs: 0, renderMs: 0, firstMs: 1240, totalMs: 1240
+    });
+    assert.equal((await readCalendarMetrics())[0].cold, 1);
+});
+
+test('A Calendar open closed before scope and an overlapping sidebar load keep distinct outcomes', async t => {
+    const { preview, createPreview, drain, fetch } = measuredPreview(t);
+    const first = menuOpener(t, preview);
+    const second = menuOpener(t, createPreview());
+    const aborted = first();
+    preview.close();
+    fetch.mock.mockImplementationOnce(async () => { throw new DOMException('Private failure detail', 'TimeoutError'); });
+    await Promise.all([aborted, second()]);
+    await drain();
+    const rows = await readCalendarOpenTraces();
+    assert.deepEqual(rows.map(row => [row.trigger, row.outcome, row.phase, row.requests, row.firstMs]), [
+        ['keyboard', 'timeout', 'render', 1, undefined], ['keyboard', 'closed', 'wait', 0, undefined]
+    ]);
+    assert.doesNotMatch(JSON.stringify(rows), /Private failure detail/);
+    assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('Closing during Calendar card reveal preserves the final phase and never starts renewal', async t => {
+    const { preview, drain, fetch } = measuredPreview(t);
+    const open = menuOpener(t, preview);
+    await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { clientId, id: 'fixture-account', subject: 'chosen-fixture' } });
+    await chrome.storage.session.remove(CALENDAR_SESSION_KEY);
+    preview.setLoadState.mock.mockImplementation(state => {
+        if (state === 'checking') preview.close();
+    });
+    await open();
+    await drain();
+    const rows = await readCalendarOpenTraces();
+    assert.deepEqual(rows.map(row => [row.outcome, row.phase, row.renewal, row.requests]), [['closed', 'scope', undefined, 0]]);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('An expired sidebar snapshot and renewable session are distinct Calendar diagnostics', async t => {
+    const { preview, drain, start, changeSession, fetch, day } = measuredPreview(t);
+    const open = menuOpener(t, preview);
+    await open();
+    await chrome.storage.session.remove(CALENDAR_PREVIEW_CACHE_KEY);
+    t.mock.timers.setTime(+start + HOUR);
+    await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { clientId, id: 'fixture-account', subject: 'chosen-fixture' } });
+    changeSession({ expiresAt: +start + 2 * HOUR, accountId: 'fixture-account' });
+    const gate = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    fetch.mock.mockImplementationOnce(() => { gate.resolve(); return reply.promise; });
+    const loading = open();
+    await waitForLoadGate(gate.promise, loading);
+    t.mock.timers.setTime(+start + 2 * HOUR);
+    preview.updateNow = () => {};
+    preview.tick();
+    reply.resolve(fixtureCalendarResponse(day));
+    await loading;
+    await drain();
+    const [sample] = await readCalendarOpenTraces();
+    assert.equal(sample.cache, 'expired');
+    assert.equal(sample.outcome, 'renewable');
+    assert.equal(sample.phase, 'request');
+});
+
+test('Calendar samples expire, cap at 100 and exclude unexpected storage fields from readback and writes', async t => {
+    const { preview, start, drain, setClient } = measuredPreview(t);
+    const open = menuOpener(t, preview);
+    setClient('');
+    await open();
+    await drain();
+    const [sample] = (await chrome.storage.local.get('calendarOpenTraces')).calendarOpenTraces;
+    assert.equal(sample.outcome, 'setup');
+    const old = new Date(+start - 7 * 24 * HOUR).toISOString().slice(0, 10);
+    const rows = Array.from({ length: 100 }, (_, index) => ({ ...sample, id: crypto.randomUUID(), totalMs: index, title: 'Never copy' }));
+    await chrome.storage.local.set({ calendarOpenTraces: [{ ...sample, day: old }, { ...sample, outcome: 'Never copy' }, ...rows] });
+    const safe = await readCalendarOpenTraces();
+    assert.equal(safe.length, 98);
+    assert.doesNotMatch(JSON.stringify(safe), /Never copy|"id"/);
+    await chrome.storage.local.set({ calendarOpenTraces: rows });
+    await open();
+    await drain();
+    const saved = (await chrome.storage.local.get('calendarOpenTraces')).calendarOpenTraces;
+    assert.equal(saved.length, 100);
+    assert.equal(saved.at(-1).totalMs, 98);
+    assert.doesNotMatch(JSON.stringify(saved), /Never copy/);
+});
+
 test('Calendar diagnostics count passive decisions across sidebars without saving event details or manual actions', async t => {
     const { preview, createPreview, fetch, start, drain } = measuredPreview(t);
     await preview.load({ opening: true });
@@ -895,25 +1019,26 @@ test('A passive open after silent renewal counts once and prunes old UTC totals'
 
 test('Calendar diagnostics skip disabled, private, unknown and packaged contexts and tolerate unavailable storage', async t => {
     const { preview, drain } = measuredPreview(t);
+    const open = menuOpener(t, preview);
     globalThis.__PRISMARC_DEVELOPER_DIAGNOSTICS__ = false;
-    await preview.load({ opening: true });
+    await open();
     globalThis.__PRISMARC_DEVELOPER_DIAGNOSTICS__ = true;
     for (const value of [true, undefined]) {
         chrome.extension.inIncognitoContext = value;
-        await preview.load({ opening: true });
+        await open();
     }
     await drain();
     chrome.extension.inIncognitoContext = false;
     chrome.management.getSelf = async () => ({ installType: 'normal' });
-    await preview.load({ opening: true });
+    await open();
     await drain();
-    assert.deepEqual(await chrome.storage.local.get('calendarOpenMetrics'), {});
+    assert.deepEqual(await chrome.storage.local.get(['calendarOpenMetrics', 'calendarOpenTraces']), {});
     chrome.management.getSelf = async () => ({ installType: 'development' });
     const write = t.mock.method(chrome.storage.local, 'set', async () => { throw new Error('Storage unavailable'); });
     preview.showResults.mock.resetCalls();
-    await preview.load({ opening: true });
+    await open();
     await drain();
-    assert.equal(write.mock.callCount(), 1);
+    assert.ok(write.mock.callCount() > 0);
     assert.equal(preview.showResults.mock.calls[0].arguments[0].events[0].title, 'Obsolete title');
 });
 

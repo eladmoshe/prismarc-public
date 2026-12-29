@@ -1,7 +1,8 @@
 import {
     BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_HIDE_TITLES_KEY,
     CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_ROOM_WARNINGS_DISCLOSURE, CALENDAR_SESSION_KEY,
-    CALENDAR_SHOW_DECLINED_KEY, CALENDAR_STATE_LOCK, getCalendarDefaultColor, newCalendarCacheRevision, recordCalendarOpen
+    CALENDAR_SHOW_DECLINED_KEY, CALENDAR_STATE_LOCK, getCalendarDefaultColor, newCalendarCacheRevision, recordCalendarOpen,
+    startCalendarOpenTrace
 } from './calendar-config.js';
 import { acceptCalendarInvitation, connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, handleCalendarPermissionRemoval,
     readCalendarPreviewScope } from './calendar-auth.js';
@@ -310,7 +311,7 @@ export class CalendarPreview {
     }
 
     invalidate(changedState) {
-        this.cancelLoad();
+        this.cancelLoad(changedState);
         this.clearCache();
         this.expiresAt = null;
         if (this.anchor) {
@@ -331,10 +332,12 @@ export class CalendarPreview {
         clearTimeout(this.leaveTimer);
         if (this.anchor === anchor) return;
         if (this.anchor && this.card.contains(document.activeElement)) return;
+        const start = performance.now();
         this.close();
+        const delayMs = withinSnapshotLifetime(this.cache) ? WARM_HOVER_DELAY : HOVER_DELAY;
         this.hoverTimer = setTimeout(() => {
-            if (anchor.matches(':hover') && !document.querySelector('.dragging')) this.open(anchor);
-        }, withinSnapshotLifetime(this.cache) ? WARM_HOVER_DELAY : HOVER_DELAY);
+            if (anchor.matches(':hover') && !document.querySelector('.dragging')) this.open(anchor, { start, delayMs });
+        }, delayMs);
     }
 
     leave() {
@@ -402,21 +405,25 @@ export class CalendarPreview {
         this.selectCalendarDay(this.dayOffset + (event.key === 'ArrowLeft' ? -1 : 1));
     }
 
-    open(anchor) {
+    open(anchor, gesture) {
         if (!anchor.isConnected || !anchor.matches(PREVIEW_SELECTOR)) return;
         this.close();
+        const trace = startCalendarOpenTrace(gesture);
         this.anchor = anchor;
         this.position();
-        if (!this.anchor) return;
+        if (!this.anchor) return trace?.finish('closed');
         this.today = getLocalCalendarDay(new Date(Date.now()));
         this.jumpToNow = false;
         this.renderDay(this.today);
-        if (this.connecting) this.setLoadState('connecting');
-        else {
+        if (this.connecting) {
+            this.setLoadState('connecting');
+            trace?.mark('revealMs');
+            trace?.finish('connecting');
+        } else {
             // Most local scope checks finish before the first frame. Keep the status available
             // if they take longer, without exposing any cached events before verification.
             this.scopeNoticeTimer = setTimeout(() => this.setLoadState('checking'), SCOPE_NOTICE_DELAY);
-            this.load({ opening: true });
+            this.load({ opening: true, trace });
         }
         this.clock = setInterval(() => this.tick(), 15_000);
     }
@@ -426,7 +433,7 @@ export class CalendarPreview {
         if (this.expiresAt && this.expiresAt <= now) this.showExpiredSession(this.sessionId);
         if (this.syncToday(now)) {
             const hadAccess = this.expiresAt || this.loadAbort;
-            this.cancelLoad();
+            this.cancelLoad('stale');
             if (hadAccess) this.setLoadState('stale');
         } else {
             this.updateNow(now);
@@ -446,7 +453,7 @@ export class CalendarPreview {
         this.rememberTodayScroll();
         const animateExit = animate && !this.card.hidden && !document.hidden && canAnimate(this.card) &&
             Date.now() + CARD_EXIT_DEADLINE_MS < Math.min(this.today ? +this.today.end : Infinity, this.expiresAt ?? Infinity);
-        this.cancelLoad();
+        this.cancelLoad('closed');
         this.anchor.setAttribute('aria-expanded', 'false');
         this.anchor = null;
         this.expiresAt = null;
@@ -487,6 +494,7 @@ export class CalendarPreview {
         this.position();
         if (!this.anchor) return;
         this.anchor.setAttribute('aria-expanded', 'true');
+        this.openTrace?.mark('revealMs');
         if (canAnimate(this.card)) this.animateCard(true);
         const focus = this.focusOnReveal && document.activeElement === this.anchor;
         this.focusOnReveal = false;
@@ -511,8 +519,10 @@ export class CalendarPreview {
         return this.cardMotion;
     }
 
-    cancelLoad() {
+    cancelLoad(outcome = 'superseded') {
         if (!this.loadAbort) return;
+        this.openTrace?.finish(outcome);
+        this.openTrace = null;
         this.loadAbort.abort();
         this.loadAbort = null;
         this.setFetching(false);
@@ -1032,7 +1042,7 @@ export class CalendarPreview {
 
     showExpiredSession(id, canRenew = this.canRenew) {
         this.expiresAt = null;
-        this.cancelLoad();
+        this.cancelLoad(canRenew ? 'renewable' : 'expired');
         this.clearCache();
         this.renderEvents();
         this.setLoadState(canRenew ? 'renewable' : 'expired');
@@ -1063,15 +1073,21 @@ export class CalendarPreview {
         return day === this.day;
     }
 
-    async load({ opening = false, allowFetch = true, changedState = 'access-changed', rejectedId } = {}) {
+    async load({ opening = false, allowFetch = true, changedState = 'access-changed', rejectedId, trace } = {}) {
         if (!this.anchor || this.connecting) return;
         this.cancelLoad();
+        this.openTrace = trace;
         this.syncToday();
         const day = this.day;
         const abort = this.loadAbort = new AbortController();
         const isCurrent = () => this.loadAbort === abort;
-        const prepare = restoredAccount => navigator.locks.request(CALENDAR_STATE_LOCK, { signal: abort.signal }, () =>
-            this.prepareLoad({ day, abort, isCurrent, opening, allowFetch, changedState, rejectedId, restoredAccount }));
+        const prepare = restoredAccount => {
+            trace?.step('wait');
+            return navigator.locks.request(CALENDAR_STATE_LOCK, { signal: abort.signal }, () => {
+                trace?.step('scope');
+                return this.prepareLoad({ day, abort, isCurrent, opening, allowFetch, changedState, rejectedId, restoredAccount, trace });
+            });
+        };
         try {
             let prepared = await prepare();
             if (!prepared || !isCurrent()) return;
@@ -1081,7 +1097,10 @@ export class CalendarPreview {
                 this.clearCache();
                 this.renderEvents();
                 this.setLoadState('checking');
+                // Revealing the card can synchronously dismiss an offscreen Favorite.
+                if (!isCurrent()) return;
                 this.restoringAccount = accountId;
+                trace?.renew(rejectedId ? 'rejected' : prepared.scope.session.token ? 'expired' : 'missing');
                 try {
                     await restoreCalendar(clientId, accountId, abort.signal, rejectedId);
                 } catch {
@@ -1101,23 +1120,34 @@ export class CalendarPreview {
             const { result, error } = await request;
             if (!isCurrent()) return;
 
-            const retryId = await navigator.locks.request(CALENDAR_STATE_LOCK, { signal: abort.signal }, () =>
-                this.finishLoad({ scope, day, key, startedAt, result, error, canRetry: !restored && !rejectedId, isCurrent }));
-            if (retryId && isCurrent()) return this.load({ rejectedId: retryId });
+            trace?.step('wait');
+            const retryId = await navigator.locks.request(CALENDAR_STATE_LOCK, { signal: abort.signal }, () => {
+                trace?.step('recheck');
+                return this.finishLoad({ scope, day, key, startedAt, result, error, canRetry: !restored && !rejectedId, isCurrent, trace });
+            });
+            if (retryId && isCurrent()) {
+                // A rejected token retries within this same open. Detach before
+                // the replacement load cancels the old controller.
+                this.openTrace = null;
+                return this.load({ rejectedId: retryId, trace });
+            }
         } catch {
             if (isCurrent()) this.showLoadError();
         } finally {
             if (isCurrent()) {
+                trace?.finish(this.loadState);
+                this.openTrace = null;
                 this.loadAbort = null;
                 this.setFetching(false);
             }
         }
     }
 
-    async prepareLoad({ day, abort, isCurrent, opening, allowFetch, changedState, rejectedId, restoredAccount }) {
+    async prepareLoad({ day, abort, isCurrent, opening, allowFetch, changedState, rejectedId, restoredAccount, trace }) {
         let scope = await readCalendarPreviewScope();
         if (!isCurrent()) return;
         if (scope.cache?.snapshot && !withinSnapshotLifetime(scope.cache.snapshot)) {
+            trace?.cache('expired');
             // No background work is needed to retire an idle snapshot. Drop it
             // on the next read even if renewal or the network request fails.
             await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision() }).catch(() => {});
@@ -1137,12 +1167,20 @@ export class CalendarPreview {
             return;
         }
 
+        const local = this.cache;
         const todaySnapshot = this.cachedToday(scope);
         const cached = !this.dayOffset ? todaySnapshot : null;
-        if (cached) this.showResults({ ...cached, hideTitles: preferences.hideTitles });
-        else {
+        trace?.step('render');
+        if (cached) {
+            trace?.cache(local === cached ? 'sidebar' : 'session');
+            this.showResults({ ...cached, hideTitles: preferences.hideTitles });
+            trace?.mark('firstMs');
+        } else {
+            if (local && !withinSnapshotLifetime(local)) trace?.cache('expired');
+            trace?.cache(restoredAccount ? 'renewal' : local || scope.cache?.snapshot ? 'mismatch' : 'missing');
             this.renderEvents();
             this.setLoadState('loading');
+            trace?.mark('loadingMs');
         }
         if (!isCurrent()) return;
 
@@ -1150,6 +1188,7 @@ export class CalendarPreview {
         if (opening) recordCalendarOpen(cached ? 'hit' : restoredAccount ? 'renewed' : 'cold').catch(() => {});
         const startedAt = Date.now();
         this.setFetching(true, !!cached, opening);
+        trace?.step('request');
         // The response settles outside the lock. Only the decision to disclose
         // fields and start the request needs to be ordered with Settings writes.
         const request = listCalendarEvents(session.token, day, abort.signal, preferences)
@@ -1157,7 +1196,7 @@ export class CalendarPreview {
         return { scope, key: calendarScopeKey(day, scope), startedAt, request };
     }
 
-    async finishLoad({ scope, day, key, startedAt, result, error, canRetry, isCurrent }) {
+    async finishLoad({ scope, day, key, startedAt, result, error, canRetry, isCurrent, trace }) {
         // Check state and publish under the same lock used for access and
         // preference changes. A late response cannot undo an invalidation.
         const current = await readCalendarPreviewScope();
@@ -1191,18 +1230,23 @@ export class CalendarPreview {
                 await chrome.storage.session.set(change).catch(() => {});
             }
             if (!isCurrent()) return;
-            if (error.code === 'forbidden') this.showLoadError('Google denied access. Check your account and try again.');
-            else if (scope.session.accountId && canRetry) return scope.session.id;
+            if (error.code === 'forbidden') {
+                this.showLoadError('Google denied access. Check your account and try again.');
+                trace?.finish('forbidden');
+            } else if (scope.session.accountId && canRetry) return scope.session.id;
             else this.showExpiredSession(scope.session.id, false);
             return;
         }
 
         this.rememberTodayScroll();
         const cached = this.cachedToday(current);
+        trace?.step('render');
         if (!result) {
             if (!this.dayOffset && cached) {
                 this.showResults({ ...cached, hideTitles }, 'Could not refresh. Showing the last loaded schedule.');
+                trace?.mark('firstMs');
             } else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
+            trace?.finish(error?.name === 'TimeoutError' ? 'timeout' : 'unavailable');
             return;
         }
 
@@ -1225,6 +1269,8 @@ export class CalendarPreview {
             snapshot = this.cache;
         }
         this.showResults({ ...snapshot, hideTitles });
+        trace?.mark('firstMs');
+        trace?.finish('ready');
         // Keep the commit ordered with other writers while allowing this frame to paint.
         await saving;
     }
