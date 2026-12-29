@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import { TAB_FOCUS_TIMES } from '../../tab-switcher-tabs.js';
 import { parsePreviewDomains, TAB_SWITCHER_EXCLUDED_DOMAINS, TabSwitcherPreviews, TAB_SWITCHER_CAPTURE_ON_VISIT, TAB_SWITCHER_PAGE_PREVIEWS, TAB_SWITCHER_PREVIEW_CACHE } from '../../tab-switcher-previews.js';
 
 const reducedImage = 'data:image/jpeg;base64,Zml4dHVyZQ==';
@@ -69,6 +70,9 @@ function fixture(settings = {}, session = {}) {
         grant: value => { allSites = value; },
         select: props => {
             active = { ...webTab, ...props };
+            for (const [id, tab] of live) {
+                if (tab.windowId === active.windowId && tab.active) live.set(id, { ...tab, active: false });
+            }
             live.set(active.id, active);
         },
     };
@@ -260,6 +264,80 @@ test('opted-in normal visits supply up to five images before the shortcut is use
     assert.deepEqual(await previews.get([8]), { 8: reducedImage });
 });
 
+test('overflow retains briefly revisited tabs across windows and worker sleep without extending shortcut expiry', async () => {
+    const f = fixture();
+    const service = f.worker();
+    for (let id = 1; id <= 5; id++) {
+        f.select({ id, lastAccessed: 100_000 + id, windowId: id === 2 ? 9 : 4 });
+        const capture = await service.capture(f.active);
+        await capture.preview;
+        f.advance(1100);
+    }
+    const original = f.session[TAB_SWITCHER_PREVIEW_CACHE];
+    // A short visit and a window switch change picker order without refreshing either image.
+    f.live.get(1).lastAccessed = 106_000;
+    f.session[TAB_FOCUS_TIMES] = { 2: 107_000 };
+    f.advance(3000);
+    f.select({ id: 6, lastAccessed: 108_000 });
+    const sixth = await service.capture(f.active);
+    await sixth.preview;
+    const restarted = f.worker();
+    assert.deepEqual(Object.keys(await restarted.get([1, 2, 3, 4, 5, 6])), ['1', '2', '4', '5', '6']);
+    const retained = f.session[TAB_SWITCHER_PREVIEW_CACHE];
+    assert.deepEqual(retained[1], original[1]);
+    assert.deepEqual(retained[2], original[2]);
+    assert.equal(f.session[original[3].ref], undefined);
+    f.advance(original[1].expiresAt - retained[6].capturedAt);
+    assert.deepEqual(await restarted.get([1, 2]), { 2: reducedImage });
+});
+
+test('without native access times, overflow matches the picker’s active tab, window focus and ID order', async () => {
+    const f = fixture();
+    const service = f.worker();
+    f.session[TAB_FOCUS_TIMES] = { 1: 100_000 };
+    for (const id of [1, 2, 3, 4, 5, 0]) {
+        f.select({ id });
+        const capture = await service.capture(f.active);
+        await capture.preview;
+        f.advance(1100);
+    }
+    assert.deepEqual(Object.keys(await service.get([0, 1, 2, 3, 4, 5])), ['0', '1', '3', '4', '5']);
+});
+
+test('an unavailable recent tab cannot displace a live thumbnail after a missed close event', async () => {
+    const f = fixture();
+    const service = f.worker();
+    for (let id = 1; id <= 6; id++) {
+        if (id === 6) f.live.delete(5);
+        f.select({ id, lastAccessed: 100_000 + id });
+        const capture = await service.capture(f.active);
+        await capture.preview;
+        f.advance(1100);
+    }
+    assert.deepEqual(Object.keys(await service.get([1, 2, 3, 4, 5, 6])), ['1', '2', '3', '4', '6']);
+});
+
+test('failed ciphertext cleanup cannot restore a pre-navigation image after worker sleep', async () => {
+    const f = fixture({ [TAB_SWITCHER_CAPTURE_ON_VISIT]: true });
+    f.grant(true);
+    const service = f.worker();
+    await service.cacheWork;
+    const capture = await service.capture(f.active, true);
+    await capture.preview;
+    const ref = f.session[TAB_SWITCHER_PREVIEW_CACHE][1].ref;
+    const remove = f.chrome.storage.local.remove;
+    f.chrome.storage.local.remove = async () => { throw new Error('Temporary storage failure'); };
+    f.select({ url: 'https://example.test/new' });
+    f.emit('updated', 1, { url: f.active.url }, f.active);
+    await service.cacheWork;
+    service.stopQueuedVisit();
+    f.chrome.storage.local.remove = remove;
+    const restarted = f.worker();
+    assert.deepEqual(await restarted.get([1]), {});
+    assert.equal(f.local[ref], undefined);
+    restarted.stopQueuedVisit();
+});
+
 test('enabling ordinary previews schedules the current web tab without another visit', async () => {
     for (const grantFirst of [false, true]) {
         const f = fixture();
@@ -320,6 +398,31 @@ test('an active same-document URL update can settle in the dwell window without 
     await wait(260);
     assert.deepEqual(await service.get([1]), { 1: reducedImage });
     assert.equal(f.calls.length, 2);
+});
+
+test('a delayed route can settle after the dwell without another event, but a different tab cannot inherit its retry', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const drain = () => new Promise(resolve => setImmediate(resolve));
+    for (const switchAway of [false, true]) {
+        const f = fixture({ [TAB_SWITCHER_CAPTURE_ON_VISIT]: true });
+        f.grant(true);
+        const service = f.worker();
+        await service.cacheWork;
+        await drain();
+        const url = 'http://example.test/slow-route';
+        f.select({ url, pendingUrl: url });
+        f.emit('updated', 1, { url }, f.active);
+        await drain();
+        t.mock.timers.tick(200);
+        await drain();
+        assert.equal(f.calls.length, 0);
+        f.select({ id: switchAway ? 2 : 1, url });
+        f.advance(1000);
+        t.mock.timers.tick(1000);
+        await drain();
+        assert.deepEqual(await service.get([1, 2]), switchAway ? {} : { 1: reducedImage });
+        assert.equal(f.calls.length, switchAway ? 0 : 1);
+    }
 });
 
 test('a transient refresh failure keeps the last frame, while a browser denial evicts it', async () => {
@@ -591,6 +694,25 @@ test('decryption is limited to requested, eligible cards and navigation discards
     gate.resolve();
     assert.deepEqual(await pending, {});
     assert.equal(reads.length, 1);
+});
+
+test('one temporary storage failure leaves other cards visible and the missed image readable next time', async () => {
+    const f = fixture();
+    const service = f.worker();
+    for (const id of [1, 2]) {
+        f.select({ id });
+        const capture = await service.capture(f.active);
+        await capture.preview;
+    }
+    const ref = f.session[TAB_SWITCHER_PREVIEW_CACHE][1].ref;
+    const read = f.chrome.storage.session.get;
+    f.chrome.storage.session.get = async key => {
+        if (key === ref) throw new Error('Storage unavailable');
+        return read(key);
+    };
+    assert.deepEqual(await service.get([1, 2]), { 2: reducedImage });
+    f.chrome.storage.session.get = read;
+    assert.deepEqual(await service.get([1, 2]), { 1: reducedImage, 2: reducedImage });
 });
 
 test('a shortcut capture submitted before opt-in stays in session memory through a later grant', async () => {

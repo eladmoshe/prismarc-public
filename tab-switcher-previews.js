@@ -1,4 +1,5 @@
 import { previewStorageMode, TabSwitcherPreviewStore } from './tab-switcher-preview-store.js';
+import { recentTabOrder, TAB_FOCUS_TIMES } from './tab-switcher-tabs.js';
 
 export const TAB_SWITCHER_PAGE_PREVIEWS = 'tabSwitcherPagePreviews';
 export const TAB_SWITCHER_PREVIEW_CACHE = 'tabSwitcherPreviewCache';
@@ -253,7 +254,16 @@ export class TabSwitcherPreviews {
     async captureVisit(windowId, tabId, version, mayRetry) {
         if (version !== this.visitVersion || !this.canCaptureVisit()) return;
         const tab = await this.foregroundTab(windowId, tabId);
-        if (version !== this.visitVersion || !validSource(tab) || !this.canCaptureVisit() || !this.allowsUrl(tab.url)) return;
+        if (version !== this.visitVersion || !tab || !this.canCaptureVisit()) return;
+        // A pending route can settle without a second onUpdated event. Spend
+        // the visit's single retry on the same tab, never on a background page.
+        if (!validSource(tab)) {
+            if (mayRetry && !tab.discarded && (tab.pendingUrl || tab.status === 'loading')) {
+                this.waitForVisit(windowId, tab.id, version, CAPTURE_WINDOW_MS, false);
+            }
+            return;
+        }
+        if (!this.allowsUrl(tab.url)) return;
         if (this.hasFreshVisit(tab.id)) return;
         const delay = this.captureDelay();
         if (delay > 0) {
@@ -344,16 +354,40 @@ export class TabSwitcherPreviews {
         this.updateCache(() => this.forget(tabId) || removed);
     }
 
+    async trimToRecentTabs() {
+        // A brief revisit can change the picker order without taking a new
+        // screenshot. Rank only cached tabs and leave capture/expiry times alone.
+        const [window, stored, tabs] = await Promise.all([
+            this.chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null),
+            this.chrome.storage.session.get(TAB_FOCUS_TIMES).catch(() => ({})),
+            Promise.all([...this.previews.keys()].map(id => this.chrome.tabs.get(id).catch(() => null))),
+        ]);
+        const eligible = tabs.filter(tab => eligiblePage(tab) && this.previews.has(tab.id) && this.allowsUrl(tab.url));
+        const source = eligible.find(tab => tab.windowId === window?.id && tab.active);
+        eligible.sort(recentTabOrder(source?.id, stored[TAB_FOCUS_TIMES]));
+        const keep = new Set(eligible.slice(0, PREVIEW_LIMIT).map(tab => tab.id));
+        // Prefer removing unavailable entries. A concurrent close or navigation
+        // might already have freed the slot while the lookups were in flight.
+        for (const id of this.previews.keys()) {
+            if (this.previews.size <= PREVIEW_LIMIT) break;
+            if (!keep.has(id)) this.forget(id);
+        }
+    }
+
     async persistCache() {
         for (const [id, preview] of this.previews) {
             if (!this.recordAllowed(preview)) this.forget(id);
         }
-        const oldest = [...this.previews].sort((a, b) => a[1].capturedAt - b[1].capturedAt);
-        for (const [id] of oldest.slice(0, Math.max(0, oldest.length - PREVIEW_LIMIT))) this.forget(id);
+        if (this.previews.size > PREVIEW_LIMIT) await this.trimToRecentTabs();
         if (this.retired.size) {
             const discarded = [...this.retired];
-            await this.store.delete(discarded);
-            for (const ref of discarded) this.retired.delete(ref);
+            try {
+                await this.store.delete(discarded);
+                for (const ref of discarded) this.retired.delete(ref);
+            } catch {
+                // Still publish the invalidation. Retry orphan cleanup on the
+                // next write or when the worker reconciles the session index.
+            }
         }
         if (this.previews.size) {
             await this.chrome.storage.session.set({ [TAB_SWITCHER_PREVIEW_CACHE]: Object.fromEntries(this.previews) });
@@ -495,7 +529,14 @@ export class TabSwitcherPreviews {
             const tab = await this.chrome.tabs.get(id).catch(() => null);
             const current = () => this.previews.get(id) === record && this.recordAllowed(record);
             if (!current() || tab?.id !== id || !eligiblePage(tab) || !this.allowsUrl(tab.url)) return;
-            const data = await this.store.read(record.ref);
+            let data;
+            try {
+                data = await this.store.read(record.ref);
+            } catch {
+                // A storage error affects only this read. Keep the reference
+                // for next time, unlike a missing or invalid encrypted record.
+                return;
+            }
             if (!current()) return;
             if (isSmallJpeg(data)) return { id, record, data };
             await this.updateCache(() => this.previews.get(id) === record && this.forget(id));

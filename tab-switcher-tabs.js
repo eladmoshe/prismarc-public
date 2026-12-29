@@ -11,6 +11,12 @@ export function tabLastViewed(tab, focusTimes) {
     return Math.max(0, native, Number.isFinite(focused) ? focused : 0);
 }
 
+export function recentTabOrder(sourceId, focusTimes) {
+    return (left, right) => Number(right.id === sourceId) - Number(left.id === sourceId) ||
+        tabLastViewed(right, focusTimes) - tabLastViewed(left, focusTimes) ||
+        right.id - left.id;
+}
+
 export async function recentOpenTabs(chromeApi, sourceTab, focusTimes = {}) {
     const [windows, times] = await Promise.all([
         chromeApi.windows.getAll({ windowTypes: ['normal'], populate: true }), focusTimes,
@@ -20,9 +26,7 @@ export async function recentOpenTabs(chromeApi, sourceTab, focusTimes = {}) {
         .filter(window => window.type === 'normal' && Boolean(window.incognito) === incognito)
         .flatMap(window => window.tabs ?? [])
         .filter(tab => Number.isInteger(tab.id) && tab.id >= 0 && Boolean(tab.incognito) === incognito)
-        .sort((left, right) => Number(right.id === sourceTab.id) - Number(left.id === sourceTab.id) ||
-            tabLastViewed(right, times) - tabLastViewed(left, times) ||
-            right.id - left.id);
+        .sort(recentTabOrder(sourceTab.id, times));
 }
 
 export async function focusOpenTab(chromeApi, tabId) {
