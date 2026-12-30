@@ -11,6 +11,7 @@ export default [
         chrome: 'readonly',
         __PRISMARC_CALENDAR_CLIENT_ID__: 'readonly',
         __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__: 'readonly',
+        __PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__: 'readonly',
         __PRISMARC_DEVELOPER_DIAGNOSTICS__: 'readonly',
         __PRISMARC_INCLUDE_CALENDAR__: 'readonly',
       },

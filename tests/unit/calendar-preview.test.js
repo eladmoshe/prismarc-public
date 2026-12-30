@@ -7,7 +7,7 @@ import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, C
     CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
     readCalendarMetrics, readCalendarOpenTraces, saveCalendarEventPreference } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
-import { HOUR, acceptCalendarEvent, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
+import { HOUR, acceptCalendarEvent, inviteRoomFinder, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
 const callback = calendarRedirectUrl('abcdefghijklmnopabcdefghijklmnop');
 const state = 'local-fixture-state';
@@ -452,6 +452,137 @@ test('Missing-room checks use the working location at each meeting start and dis
     const hidden = await read({ hideTitles: true, missingRoomEligible: true });
     assert.ok(hidden.every(event => event.title === 'Busy' && !Object.hasOwn(event, 'missingRoom')));
     requests.forEach(request => assertCalendarFields(request, { hideTitles: true }));
+});
+
+test('Only a domain-configured local Calendar build accepts a fixed room resource', async t => {
+    const { createArcifyConfig } = await import('../../vite-plugins/vite-plugin-arcify-extension.js');
+    const domain = 'PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256';
+    const resource = 'PRISMARC_CALENDAR_ROOM_FINDER_EMAIL';
+    for (const key of [domain, resource]) {
+        const previous = process.env[key];
+        t.after(() => {
+            if (previous === undefined) delete process.env[key];
+            else process.env[key] = previous;
+        });
+    }
+    const recipient = options => JSON.parse(createArcifyConfig(options).define.__PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__);
+    process.env[domain] = '';
+    process.env[resource] = 'FINDER@resource.calendar.google.com';
+    assert.equal(recipient(), '');
+    process.env[domain] = createHash('sha256').update('office.example.test').digest('hex');
+    assert.equal(recipient(), 'finder@resource.calendar.google.com');
+    assert.equal(recipient({ isStore: true }), '');
+    process.env[resource] = 'finder@resource.calendar.google.com.example.test';
+    assert.throws(() => recipient(), /Google Calendar resource address/);
+    delete process.env[resource];
+    assert.equal(recipient(), '');
+});
+
+test('Office room status follows resource responses across refreshes without caching attendee data', async t => {
+    const day = getLocalCalendarDay();
+    const dates = { start: { date: day.date }, end: { date: getLocalCalendarDay(day.start, 1).date } };
+    const office = { ...dates, eventType: 'workingLocation', workingLocationProperties: { type: 'officeLocation' } };
+    const instance = { id: 'teamreview', etag: '"1"' };
+    const self = { self: true, responseStatus: 'accepted' };
+    const other = { email: 'guest@example.test', displayName: 'Room Finder' };
+    const finder = { resource: true, email: 'FINDER@resource.calendar.google.com', displayName: 'Office-0-Room Finder (1)' };
+    const room = { resource: true, email: 'room@resource.calendar.google.com' };
+    const meeting = { ...dates, ...instance, organizer: { self: true }, attendees: [self, other] };
+    globalThis.__PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__ = finder.email.toLowerCase();
+    t.after(() => { delete globalThis.__PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__; });
+    let item, fields, partial = false, page = 0;
+    t.mock.method(globalThis, 'fetch', async url => {
+        fields = url.searchParams.get('fields');
+        return Response.json({ items: [office, item], ...(partial && { nextPageToken: String(++page) }) });
+    });
+    const read = async (resources, changes = {}, preferences = {}) => {
+        item = { ...meeting, attendees: [...meeting.attendees, ...resources], ...changes };
+        const { events } = await listCalendarEvents(token, day, new AbortController().signal, {
+            missingRoomEligible: true, ...preferences
+        });
+        return events[0];
+    };
+    const base = { allDay: true, title: 'Untitled event' };
+    const missing = { ...base, ...instance, missingRoom: true, canAddRoomFinder: true };
+    assert.deepEqual(await read([]), missing);
+    assert.match(fields, /attendees\(self,responseStatus,resource,email\)/);
+    assert.doesNotMatch(fields, /displayName|comment/);
+    for (const responseStatus of ['declined', 'tentative', 'needsAction', undefined]) {
+        assert.deepEqual(await read([{ ...room, responseStatus }], { location: 'Office-2-Room' }), { ...missing, location: 'Office-2-Room' });
+    }
+    for (const responseStatus of ['accepted', 'declined', 'tentative', 'needsAction', undefined]) {
+        const assigned = { ...finder, responseStatus, displayName: undefined };
+        assert.deepEqual(await read([assigned], { location: 'Room Finder' }), { ...base, location: 'Room Finder', roomFinder: true });
+        assert.deepEqual(await read([assigned, { ...room, responseStatus: 'accepted' }]), base);
+    }
+    assert.deepEqual(await read([{ ...room, displayName: 'Room Finder', responseStatus: 'accepted' }]), base);
+    assert.deepEqual(await read([finder], { attendeesOmitted: true }), base);
+    assert.deepEqual(await read([finder], {}, { hideTitles: true }), { title: 'Busy', allDay: true });
+    assert.doesNotMatch(fields, /attendees|email|displayName|guestsCan/);
+    assert.deepEqual(await read([finder], {}, { missingRoomEligible: false }), base);
+    assert.doesNotMatch(fields, /resource|email|displayName|guestsCan/);
+    assert.deepEqual(await read([], { locked: true }), { ...base, missingRoom: true });
+    // A partial organizer(self) projection can leave only our attendee record on an invitation.
+    assert.deepEqual(await read([], { organizer: undefined, attendees: [self] }), { ...missing, rsvp: 'accepted' });
+    assert.deepEqual(await read([], { organizer: undefined, attendees: [self, finder] }), { ...base, rsvp: 'accepted', roomFinder: true });
+    assert.deepEqual(await read([], { attendees: [self] }), base);
+    assert.deepEqual(await read([], { organizer: {}, guestsCanInviteOthers: false }), { ...base, missingRoom: true, rsvp: 'accepted' });
+    assert.deepEqual(await read([], { organizer: {}, guestsCanSeeOtherGuests: false }), { ...base, missingRoom: true, rsvp: 'accepted' });
+    partial = true;
+    assert.deepEqual(await read([finder]), base);
+});
+
+test('Room Finder refuses stale or unsafe writes and preserves all guests on a conditional occurrence edit', async t => {
+    const event = { id: 'teamreview_20261230T123000Z', etag: '"123"', missingRoom: true, canAddRoomFinder: true };
+    const guest = { email: 'guest@example.test', displayName: 'Guest', responseStatus: 'declined', optional: true, comment: 'Away', additionalGuests: 2 };
+    const room = { resource: true, responseStatus: 'declined', email: 'room@resource.calendar.google.com' };
+    const finder = { resource: true, email: 'finder@resource.calendar.google.com' };
+    const valid = { id: event.id, etag: event.etag, organizer: { self: true }, attendees: [guest, room] };
+    let current = valid;
+    let response, writes = 0;
+    const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(url.origin + url.pathname, CALENDAR_EVENTS_ENDPOINT + '/' + event.id);
+        assert.equal(url.searchParams.has('maxAttendees'), false);
+        assert.equal(options.headers.Authorization, 'Bearer ' + token);
+        assert.equal(options.redirect, 'error');
+        assert.equal(options.credentials, 'omit');
+        if (options.method !== 'PATCH') return Response.json(current);
+        writes++;
+        assert.equal(options.headers['If-Match'], event.etag);
+        assert.deepEqual(JSON.parse(options.body), { attendees: [guest, room, finder] });
+        return response;
+    });
+    const invite = (changes = {}, guard = write => write()) =>
+        inviteRoomFinder(token, { ...event, ...changes }, guard);
+    await assert.rejects(invite(), { code: 'changed' });
+    globalThis.__PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__ = finder.email;
+    t.after(() => { delete globalThis.__PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__; });
+    for (const changes of [{ id: '../other' }, { etag: '*' }, { roomFinder: true }, { missingRoom: false }, { canAddRoomFinder: false }]) {
+        await assert.rejects(invite(changes), { code: 'changed' });
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+    for (const changes of [
+        { id: 'different' }, { etag: '"456"' }, { status: 'cancelled' }, { locked: true }, { privateCopy: true },
+        { eventType: 'focusTime' }, { recurrence: ['RRULE:FREQ=WEEKLY'] }, { attendeesOmitted: true },
+        { summary: 'Launch review' }, { location: 'Physical room', attendees: [guest] },
+        { attendees: [guest, {}] }, { attendees: [{ ...guest, asyncOperation: 'inProgress' }] },
+        { attendees: [guest, { ...room, responseStatus: 'accepted' }] },
+        { attendees: [guest, { ...finder, email: finder.email.toUpperCase(), responseStatus: 'declined' }] },
+        { organizer: {}, guestsCanInviteOthers: false, attendees: [guest, { self: true, email: 'me@example.test' }] }
+    ]) {
+        current = { ...valid, ...changes };
+        await assert.rejects(invite(), { code: 'changed' });
+    }
+    current = valid;
+    await assert.rejects(invite({}, () => { throw new Error('Disconnected'); }), /Disconnected/);
+    assert.equal(writes, 0);
+    response = new Response(null, { status: 412 });
+    await assert.rejects(invite(), { code: 'changed' });
+    response = Response.json(valid);
+    await assert.rejects(invite(), { code: 'unavailable' });
+    response = Response.json({ ...valid, attendees: [guest, room, { ...finder, responseStatus: 'declined' }] });
+    await invite({ roomFinderEmail: 'other@resource.calendar.google.com' });
+    assert.equal(writes, 3);
 });
 
 test('Calendar separates working locations from events and keeps only their display and priority fields', async t => {

@@ -1,9 +1,9 @@
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_AUTH_SCOPES,
     CALENDAR_CLIENT_KEY, CALENDAR_HIDE_TITLES_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_PREVIEW_CACHE_KEY,
     CALENDAR_READ_SCOPE, CALENDAR_REVOKE_ENDPOINT, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY,
-    CALENDAR_STATE_LOCK, calendarEventPreferences, isCalendarClientId, newCalendarCacheRevision } from './calendar-config.js';
+    CALENDAR_STATE_LOCK, calendarEventPreferences, calendarRoomFinderEmail, isCalendarClientId, newCalendarCacheRevision } from './calendar-config.js';
 
-import { acceptCalendarEvent, readCalendarJson } from './calendar-events.js';
+import { acceptCalendarEvent, inviteRoomFinder, readCalendarJson } from './calendar-events.js';
 
 const OWNED_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.events.owned';
 const CALLBACK_PATH = 'google-calendar';
@@ -17,21 +17,21 @@ export function calendarRedirectUrl(extensionId) {
     return `https://${extensionId}.chromiumapp.org/${CALLBACK_PATH}`;
 }
 
-export function createCalendarAuthUrl(clientId, redirectUrl, state, subject, { requestEmail = false, interactive = !subject, accept = false } = {}) {
-    if (accept && !validSubject(subject)) throw new Error('Missing Calendar account.');
+export function createCalendarAuthUrl(clientId, redirectUrl, state, subject, { requestEmail = false, interactive = !subject, edit = false } = {}) {
+    if (edit && !validSubject(subject)) throw new Error('Missing Calendar account.');
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     url.search = new URLSearchParams({
         client_id: clientId,
         redirect_uri: redirectUrl,
         response_type: 'token',
-        scope: accept ? `openid ${OWNED_EVENTS_SCOPE}` : requestEmail ? `${CALENDAR_AUTH_SCOPES} email` : CALENDAR_AUTH_SCOPES,
+        scope: edit ? `openid ${OWNED_EVENTS_SCOPE}` : requestEmail ? `${CALENDAR_AUTH_SCOPES} email` : CALENDAR_AUTH_SCOPES,
         state,
-        ...(accept ? { login_hint: subject } : subject ? { prompt: interactive ? 'consent' : 'none', login_hint: subject } : { prompt: 'select_account' })
+        ...(edit ? { login_hint: subject } : subject ? { prompt: interactive ? 'consent' : 'none', login_hint: subject } : { prompt: 'select_account' })
     });
     return url.href;
 }
 
-export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedState, now = Date.now(), requestedEmail = false, accept = false) {
+export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedState, now = Date.now(), requestedEmail = false, edit = false) {
     const response = new URL(responseUrl);
     const actual = new URL(response);
     actual.hash = '';
@@ -52,7 +52,7 @@ export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedStat
     const expiresIn = Number(expiry);
     if (params.has('error') || params.getAll('access_token').length !== 1 || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token) ||
         token.length > 4096 || params.get('token_type')?.toLowerCase() !== 'bearer' ||
-        scopes.length !== 2 + grantedEmailAliases.length || !scopes.includes('openid') || !scopes.includes(accept ? OWNED_EVENTS_SCOPE : CALENDAR_READ_SCOPE) ||
+        scopes.length !== 2 + grantedEmailAliases.length || !scopes.includes('openid') || !scopes.includes(edit ? OWNED_EVENTS_SCOPE : CALENDAR_READ_SCOPE) ||
         !/^\d{1,6}$/.test(expiry) || expiresIn < 1) {
         throw new Error('Invalid Calendar sign-in response.');
     }
@@ -140,7 +140,7 @@ function saveCalendarSession(session) {
 }
 
 async function authorize(clientId, account, signal, {
-    interactive = !account, accept = false,
+    interactive = !account, edit = false,
     requestEmail = Boolean(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && (!account || account.emailGranted === true))
 } = {}) {
     const redirectUrl = chrome.identity.getRedirectURL(CALLBACK_PATH);
@@ -148,11 +148,11 @@ async function authorize(clientId, account, signal, {
     const state = crypto.randomUUID();
     signal?.throwIfAborted();
     const responseUrl = await chrome.identity.launchWebAuthFlow({
-        url: createCalendarAuthUrl(clientId, redirectUrl, state, account?.subject, { requestEmail, interactive, accept }),
+        url: createCalendarAuthUrl(clientId, redirectUrl, state, account?.subject, { requestEmail, interactive, edit }),
         interactive,
         ...(!interactive && { abortOnLoadForNonInteractive: false, timeoutMsForNonInteractive: 10000 })
     });
-    const { emailGranted, ...session } = parseCalendarAuthResponse(responseUrl, redirectUrl, state, Date.now(), requestEmail, accept);
+    const { emailGranted, ...session } = parseCalendarAuthResponse(responseUrl, redirectUrl, state, Date.now(), requestEmail, edit);
     // A hint is not proof of identity. Verify the subject of this exact bearer
     // token with Google before committing it or allowing any Calendar request.
     signal?.throwIfAborted();
@@ -176,9 +176,10 @@ async function authorize(clientId, account, signal, {
 }
 
 // Caller holds the state lock. Never carry a click across account or session changes.
-async function invitationAccount(sessionId, { afterConsent = false } = {}) {
+async function editAccount(sessionId, room, afterConsent = false) {
     const { clientId, session, preferences } = await readCalendarPreviewScope();
     if (!session?.accountId || session.id !== sessionId || session.needsReconnect || preferences.hideTitles ||
+        (room && (!calendarRoomFinderEmail() || !preferences.missingRoomEligible)) ||
         (!afterConsent && (!session.token || session.expiresAt <= Date.now()))) throw new Error('Refresh Calendar.');
     const account = await rememberedAccount(clientId);
     if (account?.id !== session.accountId) throw new Error('Refresh Calendar.');
@@ -186,20 +187,29 @@ async function invitationAccount(sessionId, { afterConsent = false } = {}) {
 }
 
 export function acceptCalendarInvitation(event, sessionId) {
+    return editCalendarEvent(event, sessionId, acceptCalendarEvent);
+}
+
+export function addCalendarRoomFinder(event, sessionId) {
+    return editCalendarEvent(event, sessionId, inviteRoomFinder);
+}
+
+function editCalendarEvent(event, sessionId, edit) {
+    const room = edit === inviteRoomFinder;
     return navigator.locks.request(CALENDAR_SESSION_KEY, { ifAvailable: true }, async lock => {
         if (!lock) throw new Error('Calendar is busy.');
-        const account = await navigator.locks.request(CALENDAR_STATE_LOCK, () => invitationAccount(sessionId));
+        const account = await navigator.locks.request(CALENDAR_STATE_LOCK, () => editAccount(sessionId, room));
         // Keep the elevated token local to this one action. Let Google decide if consent is needed.
         const { session } = await authorize(account.clientId, account, undefined, {
-            interactive: true, requestEmail: false, accept: true
+            interactive: true, requestEmail: false, edit: true
         });
         const checkAccount = async () => {
-            const current = await invitationAccount(sessionId, { afterConsent: true });
+            const current = await editAccount(sessionId, room, true);
             if (current.id !== account.id || current.clientId !== account.clientId || current.subject !== account.subject ||
                 session.expiresAt <= Date.now()) throw new Error('Refresh Calendar.');
         };
         await navigator.locks.request(CALENDAR_STATE_LOCK, checkAccount);
-        await acceptCalendarEvent(session.token, event, write => navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
+        await edit(session.token, event, write => navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
             await checkAccount();
             // Invalidate even on an ambiguous network failure. The lock keeps old loads
             // from publishing while the conditional write is in flight.

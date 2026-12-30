@@ -4,7 +4,7 @@ import {
     CALENDAR_SHOW_DECLINED_KEY, CALENDAR_STATE_LOCK, getCalendarDefaultColor, newCalendarCacheRevision, recordCalendarOpen,
     startCalendarOpenTrace
 } from './calendar-config.js';
-import { acceptCalendarInvitation, connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, handleCalendarPermissionRemoval,
+import { acceptCalendarInvitation, addCalendarRoomFinder, connectCalendar, restoreCalendar, expireCalendarSession, getCalendarClient, handleCalendarPermissionRemoval,
     readCalendarPreviewScope } from './calendar-auth.js';
 import { CALENDAR_DAY_LIMIT, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, HOUR, listCalendarEvents, placeCalendarEvents } from './calendar-events.js';
 
@@ -30,6 +30,8 @@ const RSVP_LABELS = new Map([
 ]);
 const ACCEPT_NOTICE = 'Accept this occurrence. Google may ask for permission to edit events on calendars you own.';
 const MISSING_ROOM_LABEL = 'No room assigned';
+const ROOM_FINDER_LABEL = 'Room Finder added. No room has accepted yet.';
+const ROOM_FINDER_NOTICE = 'Invite Room Finder even if it’s busy. It joins the guest list and receives this meeting’s details. Google may ask for edit access.';
 const CONSENT_NOTICE = 'Google’s read-only permission covers events on calendars you own. PrismArc reads the chosen account’s primary calendar one day at a time, within three days of today. The account you choose may differ from the pinned tab’s account. PrismArc remembers your choice on this device until you disconnect.';
 
 function calendarScopeKey(day, { clientId, session, preferences }) {
@@ -165,6 +167,12 @@ export class CalendarPreview {
                         <span class="calendar-preview-tooltip-location" dir="auto"></span>
                     </div>
                     <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-missing-room" hidden></div>
+                    <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-room-finder" hidden>
+                        <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                            <circle cx="6.5" cy="6.5" r="5"/><path d="m10 10 4.5 4.5"/>
+                        </svg>
+                        ${ROOM_FINDER_LABEL}
+                    </div>
                     <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-accept" hidden></div>
                 </div>
             </div>
@@ -204,6 +212,7 @@ export class CalendarPreview {
         this.tooltipAccept = find('.calendar-preview-tooltip-accept');
         this.tooltipAccept.textContent = ACCEPT_NOTICE;
         this.tooltipMissingRoom = find('.calendar-preview-tooltip-missing-room');
+        this.tooltipRoomFinder = find('.calendar-preview-tooltip-room-finder');
         this.eventDetails = new WeakMap();
         this.timedBlocks = [];
         this.nowMarker = document.createElement('div');
@@ -213,7 +222,7 @@ export class CalendarPreview {
         this.settings.addEventListener('click', () => this.openSettings());
         this.signIn.addEventListener('click', () => this.connect());
         this.refresh.addEventListener('click', () => {
-            if (this.accepting) return;
+            if (this.editingEvent) return;
             if (this.refresh.hasAttribute('data-quiet')) this.setFetching(true, true);
             else if (!this.refresh.hasAttribute('data-fetching')) this.load();
         });
@@ -271,10 +280,10 @@ export class CalendarPreview {
         // A page click blurs the native side panel without hiding it. Google's
         // consent window can do either; keep the preview during that handoff.
         window.addEventListener('blur', () => {
-            if (!this.connecting && !this.accepting) this.close({ animate: true });
+            if (!this.connecting && !this.editingEvent) this.close({ animate: true });
         });
         document.addEventListener('visibilitychange', () => {
-            if (document.hidden && ((!this.connecting && !this.accepting) || this.isClosing())) this.close();
+            if (document.hidden && ((!this.connecting && !this.editingEvent) || this.isClosing())) this.close();
         });
         chrome.storage.onChanged.addListener((changes, area) => {
             const titles = area === 'local' && changes[CALENDAR_HIDE_TITLES_KEY];
@@ -344,7 +353,7 @@ export class CalendarPreview {
         clearTimeout(this.hoverTimer);
         clearTimeout(this.leaveTimer);
         this.leaveTimer = setTimeout(() => {
-            if (this.connecting || this.accepting) return;
+            if (this.connecting || this.editingEvent) return;
             const focusKeepsOpen = document.hasFocus() &&
                 (this.anchor?.matches(':focus-visible') || this.card.contains(document.activeElement));
             if (!this.anchor?.matches(':hover') && !this.card.matches(':hover') && !focusKeepsOpen) this.close({ animate: true });
@@ -571,7 +580,7 @@ export class CalendarPreview {
     }
 
     selectCalendarDay(offset, { jumpToNow = false } = {}) {
-        if (!this.anchor || this.connecting || this.accepting || !Number.isInteger(offset) || Math.abs(offset) > CALENDAR_DAY_LIMIT) return;
+        if (!this.anchor || this.connecting || this.editingEvent || !Number.isInteger(offset) || Math.abs(offset) > CALENDAR_DAY_LIMIT) return;
         const rolled = this.syncToday();
         if (offset === this.dayOffset && !rolled) {
             if (jumpToNow && offset === 0) {
@@ -680,7 +689,7 @@ export class CalendarPreview {
         ], { duration: 160, easing: CARD_MOTION_EASING });
     }
 
-    // Match displayed content and the exact invitation bound to the action.
+    // Match displayed content and the exact occurrence bound to each action.
     // A list per key keeps identical meetings distinct, including hidden titles.
     reconcileEvents(parent, events, create, hideTitles, animate) {
         const available = new Map();
@@ -692,7 +701,8 @@ export class CalendarPreview {
         }
         const items = events.map(event => {
             const key = JSON.stringify([hideTitles, event.title, event.start, event.end, event.color,
-                event.location, event.zoomUrl, event.missingRoom, event.rsvp, event.id, event.etag, this.sessionId]);
+                event.location, event.zoomUrl, event.missingRoom, event.roomFinder, event.canAddRoomFinder,
+                event.rsvp, event.id, event.etag, this.sessionId]);
             const existing = available.get(key)?.shift();
             if (existing) return existing;
             const item = create(event);
@@ -778,16 +788,31 @@ export class CalendarPreview {
         const { title } = event;
         const location = hideTitles ? null : event.location;
         const zoomUrl = hideTitles ? null : event.zoomUrl;
-        const missingRoom = !hideTitles && event.missingRoom === true;
+        const roomFinder = !hideTitles && event.roomFinder === true;
+        const missingRoom = !hideTitles && !roomFinder && event.missingRoom === true;
+        const canAddRoomFinder = missingRoom && event.canAddRoomFinder === true && event.id && event.etag && this.canRenew;
         const rsvp = !hideTitles && RSVP_LABELS.get(event.rsvp);
         const canAccept = rsvp && event.rsvp !== 'accepted' && event.id && event.etag && this.canRenew;
         if (rsvp) item.dataset.rsvp = event.rsvp;
         const detail = rsvp ? `${time} · ${rsvp}` : time;
-        this.eventDetails.set(item, { title, time: detail, location, missingRoom, canAccept });
-        if (missingRoom) {
-            const badge = document.createElement('span');
-            badge.className = 'calendar-preview-missing-room';
-            badge.setAttribute('aria-hidden', 'true');
+        this.eventDetails.set(item, { title, time: detail, location, missingRoom, roomFinder, canAddRoomFinder, canAccept });
+        if (roomFinder) {
+            const icon = this.tooltipRoomFinder.querySelector('svg').cloneNode(true);
+            icon.classList.add('calendar-preview-room', 'calendar-preview-room-finder');
+            item.append(icon);
+        } else if (missingRoom) {
+            const badge = document.createElement(canAddRoomFinder ? 'button' : 'span');
+            badge.className = 'calendar-preview-room calendar-preview-missing-room';
+            if (canAddRoomFinder) {
+                badge.type = 'button';
+                badge.title = ROOM_FINDER_NOTICE;
+                badge.setAttribute('aria-label', `Add Room Finder to ${title}`);
+                badge.setAttribute('aria-description', ROOM_FINDER_NOTICE);
+                this.bindEventEdit(badge, event, {
+                    edit: addCalendarRoomFinder, pending: 'Adding Room Finder…',
+                    failure: 'Could not confirm Room Finder. Refresh to check the meeting.'
+                });
+            } else badge.setAttribute('aria-hidden', 'true');
             item.append(badge);
         }
         if (canAccept) this.addAcceptButton(item, event);
@@ -795,7 +820,7 @@ export class CalendarPreview {
         item.tabIndex = 0;
         // Provide the same details to assistive technology without reading the floating copy twice.
         item.setAttribute('aria-label', `${title} · ${time}`);
-        const description = [location && `Location: ${location}`, missingRoom && MISSING_ROOM_LABEL, rsvp].filter(Boolean);
+        const description = [location && `Location: ${location}`, missingRoom && MISSING_ROOM_LABEL, roomFinder && ROOM_FINDER_LABEL, rsvp].filter(Boolean);
         if (description.length) item.setAttribute('aria-description', description.join(' · '));
         item.addEventListener('pointerenter', event => {
             if (event.pointerType === 'touch' || event.buttons) return;
@@ -831,7 +856,6 @@ export class CalendarPreview {
     }
 
     addAcceptButton(item, event) {
-        const sessionId = this.displayedSessionId;
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'calendar-preview-accept';
@@ -841,31 +865,40 @@ export class CalendarPreview {
         const label = document.createElement('span');
         label.textContent = 'Accept';
         button.append(label);
-        button.addEventListener('click', async () => {
-            if (!this.anchor || !button.isConnected || this.connecting || this.accepting || this.sessionId !== sessionId) return;
-            this.accepting = true;
+        this.bindEventEdit(button, event, {
+            edit: acceptCalendarInvitation, pending: 'Accepting invitation…',
+            failure: 'Could not confirm acceptance. Refresh to check your response.'
+        });
+        item.append(button);
+    }
+
+    bindEventEdit(button, event, { edit, pending, failure }) {
+        const sessionId = this.displayedSessionId;
+        button.addEventListener('click', async click => {
+            if (!click.isTrusted || !this.anchor || !button.isConnected || this.connecting || this.editingEvent ||
+                this.sessionId !== sessionId) return;
+            this.editingEvent = true;
             this.cancelLoad();
             this.clearEventTooltip();
             button.setAttribute('aria-disabled', 'true');
-            this.status.textContent = 'Accepting invitation…';
+            this.status.textContent = pending;
             try {
-                await acceptCalendarInvitation(event, sessionId);
+                await edit(event, sessionId);
                 // Reopening during consent may have replaced the original button.
                 if (this.sessionId === sessionId) this.renderEvents();
-            } catch {
+            } catch (error) {
                 if (this.anchor && this.sessionId === sessionId && this.loadState === 'connected') {
-                    this.status.textContent = 'Could not confirm acceptance. Refresh to check your response.';
+                    this.status.textContent = error?.code === 'changed' ? 'This meeting changed. Refresh before trying again.' : failure;
                 }
                 return;
             } finally {
-                this.accepting = false;
+                this.editingEvent = false;
                 if (this.sessionId === sessionId) this.clearCache();
                 if (button.isConnected) button.removeAttribute('aria-disabled');
                 if (this.anchor && (document.hidden || !document.hasFocus())) this.close();
             }
             if (this.anchor && this.sessionId === sessionId) await this.load();
         });
-        item.append(button);
     }
 
     addZoomButton(item, title, url) {
@@ -912,8 +945,10 @@ export class CalendarPreview {
         this.tooltipTime.textContent = details?.time ?? '';
         this.tooltipLocation.textContent = details?.location ?? '';
         this.tooltipLocation.parentElement.hidden = !details?.location;
-        this.tooltipMissingRoom.textContent = details?.missingRoom ? MISSING_ROOM_LABEL : '';
+        this.tooltipMissingRoom.textContent = details?.canAddRoomFinder ? `${MISSING_ROOM_LABEL}. ${ROOM_FINDER_NOTICE}` :
+            details?.missingRoom ? MISSING_ROOM_LABEL : '';
         this.tooltipMissingRoom.hidden = !details?.missingRoom;
+        this.tooltipRoomFinder.hidden = !details?.roomFinder;
         this.tooltipAccept.hidden = !details?.canAccept;
         const color = this.tooltipTarget?.style.getPropertyValue('--calendar-event-color');
         this.tooltip.style.setProperty('--calendar-tooltip-event-color', color || '');
@@ -1315,7 +1350,8 @@ export class CalendarPreview {
             return old.title === event.title && old.allDay === event.allDay && old.color === event.color &&
                 old.start === event.start && old.end === event.end && old.location === event.location &&
                 old.rsvp === event.rsvp && old.id === event.id && old.etag === event.etag &&
-                old.zoomUrl === event.zoomUrl && old.missingRoom === event.missingRoom;
+                old.zoomUrl === event.zoomUrl && old.missingRoom === event.missingRoom &&
+                old.roomFinder === event.roomFinder && old.canAddRoomFinder === event.canAddRoomFinder;
         }) || this.showEventColors !== (events.length > 0 && !hideTitles)) this.renderEvents(events, hideTitles, updating);
         this.workingLocations = hideTitles || (this.dayOffset && partial) ? [] : workingLocations;
         this.updateWorkingLocation();
@@ -1346,7 +1382,7 @@ export class CalendarPreview {
     }
 
     async connect() {
-        if (this.connecting || this.accepting || !this.clientId) return;
+        if (this.connecting || this.editingEvent || !this.clientId) return;
         const clientId = this.clientId;
         this.connecting = true;
         this.setLoadState('connecting');

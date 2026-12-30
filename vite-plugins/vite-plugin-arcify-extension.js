@@ -1,5 +1,6 @@
 import { resolve } from 'path';
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import fs from 'fs-extra';
 import { isCalendarClientId } from '../calendar-config.js';
 import { developerDiagnosticsEnabled, localManifest } from '../scripts/fork/developer-build.js';
@@ -20,6 +21,20 @@ function calendarMissingRoomDomainHash() {
   const hash = value.trim().toLowerCase();
   if (hash && !/^[0-9a-f]{64}$/.test(hash)) throw new Error('PrismArc room warnings require a SHA-256 domain digest.');
   return hash;
+}
+
+function calendarRoomFinderEmail(diagnostics) {
+  // The MacBook package is built from a clean clone. Keep its recipient
+  // outside source control and out of ordinary, Store and fixture builds.
+  const file = resolve(homedir(), 'Library', 'Application Support', 'PrismArc', 'calendar-room-finder.local');
+  const useLocal = diagnostics && process.env.PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256 === undefined;
+  const value = process.env.PRISMARC_CALENDAR_ROOM_FINDER_EMAIL ??
+    (useLocal && fs.existsSync(file) ? readFileSync(file, 'utf8') : '');
+  const email = value.trim().toLowerCase();
+  if (email && !/^[a-z0-9._+-]{1,200}@resource\.calendar\.google\.com$/.test(email)) {
+    throw new Error('Room Finder requires a Google Calendar resource address.');
+  }
+  return email;
 }
 
 /**
@@ -121,6 +136,7 @@ function getExtensionPlugins({ isStore = false, diagnostics = false, outDir }) {
 export function createArcifyConfig(options = {}) {
   const { isDev = false, isStore = false } = options;
   const diagnostics = !isStore && developerDiagnosticsEnabled();
+  const roomDomain = isStore ? '' : calendarMissingRoomDomainHash();
   const outDir = isStore ? storeBuildDirectory : isDev ? 'dist-dev' : 'dist';
 
   const config = {
@@ -128,7 +144,8 @@ export function createArcifyConfig(options = {}) {
       __PRISMARC_DEVELOPER_DIAGNOSTICS__: diagnostics,
       __PRISMARC_INCLUDE_CALENDAR__: !isStore,
       __PRISMARC_CALENDAR_CLIENT_ID__: JSON.stringify(isStore ? '' : calendarBuildClientId()),
-      __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__: JSON.stringify(isStore ? '' : calendarMissingRoomDomainHash()),
+      __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__: JSON.stringify(roomDomain),
+      __PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__: JSON.stringify(roomDomain ? calendarRoomFinderEmail(diagnostics) : ''),
     },
     build: {
       outDir,
