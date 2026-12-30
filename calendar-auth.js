@@ -11,7 +11,14 @@ const PERMISSION = { permissions: ['identity'] };
 const GENERATION_KEY = 'googleCalendarGeneration';
 const GOOGLE_EMAIL_SCOPE = 'https://www.googleapis.com/auth/userinfo.email';
 
-class CalendarConsentError extends Error {}
+class CalendarAuthorizationDenied extends Error {}
+class CalendarConsentError extends CalendarAuthorizationDenied {}
+export class CalendarRenewalUnavailable extends Error {}
+
+function transportFailure(error) {
+    if (error instanceof TypeError || error?.name === 'TimeoutError') throw new CalendarRenewalUnavailable();
+    throw error;
+}
 
 export function calendarRedirectUrl(extensionId) {
     return `https://${extensionId}.chromiumapp.org/${CALLBACK_PATH}`;
@@ -42,9 +49,13 @@ export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedStat
     if (params.getAll('state').length !== 1 || params.get('state') !== expectedState) {
         throw new Error('Invalid Calendar sign-in response.');
     }
+    if (params.getAll('error').length === 1 && ['server_error', 'temporarily_unavailable'].includes(params.get('error'))) {
+        throw new CalendarRenewalUnavailable();
+    }
     if (requestedEmail && ['access_denied', 'consent_required', 'interaction_required', 'invalid_scope'].includes(params.get('error'))) {
         throw new CalendarConsentError('Invalid Calendar sign-in response.');
     }
+    if (params.has('error')) throw new CalendarAuthorizationDenied('Invalid Calendar sign-in response.');
     // Do not combine grants. Extra authority, including edit access on a read, fails closed.
     if (params.getAll('scope').length !== 1) throw new Error('Invalid Calendar sign-in response.');
     const scopes = params.get('scope')?.trim().split(/\s+/) ?? [];
@@ -53,7 +64,7 @@ export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedStat
     const token = params.get('access_token');
     const expiry = params.get('expires_in');
     const expiresIn = Number(expiry);
-    if (params.has('error') || params.getAll('access_token').length !== 1 || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token) ||
+    if (params.getAll('access_token').length !== 1 || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token) ||
         token.length > 4096 || params.get('token_type')?.toLowerCase() !== 'bearer' ||
         scopes.length !== 2 + grantedEmailAliases.length || !scopes.includes('openid') || !scopes.includes(edit ? OWNED_EVENTS_SCOPE : CALENDAR_READ_SCOPE) ||
         !/^\d{1,6}$/.test(expiry) || expiresIn < 1) {
@@ -181,6 +192,15 @@ function saveCalendarSession(session) {
     });
 }
 
+// The connection ID is random for every explicit sign-in. A silent renewal
+// rotates the access session, but can leave the existing Today projection alone.
+export function sameCalendarConnection(previous, next) {
+    return Boolean(previous?.accountId && next?.token && !previous.needsReconnect && !next.needsReconnect &&
+        previous.accountId === next.accountId && previous.clientId === next.clientId &&
+        (previous.missingRoomEligible === true) === (next.missingRoomEligible === true) &&
+        (previous.roomResource ?? '') === (next.roomResource ?? ''));
+}
+
 async function authorize(clientId, account, signal, {
     interactive = !account, edit = false,
     requestEmail = Boolean(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && (!account || account.emailGranted === true))
@@ -194,6 +214,9 @@ async function authorize(clientId, account, signal, {
         url: createCalendarAuthUrl(clientId, redirectUrl, state, account?.subject, { requestEmail, interactive, edit, nonce }),
         interactive,
         ...(!interactive && { abortOnLoadForNonInteractive: false, timeoutMsForNonInteractive: 10000 })
+    }).catch(error => {
+        if (navigator.onLine === false) throw new CalendarRenewalUnavailable();
+        transportFailure(error);
     });
     const { emailGranted, ...session } = parseCalendarAuthResponse(responseUrl, redirectUrl, state, Date.now(), requestEmail, edit);
     // A hint is not proof of identity. Verify the subject of this exact bearer
@@ -203,11 +226,12 @@ async function authorize(clientId, account, signal, {
     const response = await fetch(CALENDAR_ACCOUNT_ENDPOINT, {
         headers: { Authorization: `Bearer ${session.token}` }, credentials: 'omit', redirect: 'error',
         referrerPolicy: 'no-referrer', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
-    });
-    if (!response.ok) throw new Error('Could not confirm Calendar account.');
-    const identity = await readCalendarJson(response, 8192);
+    }).catch(transportFailure);
+    if (response.status === 408 || response.status === 429 || response.status >= 500) throw new CalendarRenewalUnavailable();
+    if (!response.ok) throw new CalendarAuthorizationDenied('Could not confirm Calendar account.');
+    const identity = await readCalendarJson(response, 8192).catch(transportFailure);
     const sub = identity?.sub;
-    if (!validSubject(sub) || (account && account.subject !== sub)) throw new Error('Calendar account did not match.');
+    if (!validSubject(sub) || (account && account.subject !== sub)) throw new CalendarAuthorizationDenied('Calendar account did not match.');
     const eligible = emailGranted && await calendarEmailMatchesDomain(identity, CALENDAR_MISSING_ROOM_DOMAIN_SHA256);
     const resource = eligible && nonce && await fetchRoomResource(responseUrl, nonce, sub, session.token, signal);
     signal?.throwIfAborted();
@@ -271,29 +295,45 @@ function editCalendarEvent(event, sessionId, edit) {
 
 // Only called from an open/refresh action. Settings, startup and storage
 // observers only inspect state. Share a single authorization across sidebars.
-export function restoreCalendar(clientId, accountId, signal, rejectedId) {
+export function restoreCalendar(clientId, accountId, signal, { rejectedId, reconnectId } = {}) {
     return navigator.locks.request(CALENDAR_SESSION_KEY, { signal }, async () => {
         const account = await rememberedAccount(clientId);
         if (!account || account.id !== accountId || !await chrome.permissions.contains(PERMISSION)) return;
         const current = await getCalendarSession(clientId);
-        if (current?.token && current.expiresAt > Date.now() && current.id !== rejectedId) return;
-        let authorization;
-        try {
-            authorization = await authorize(clientId, account, signal);
-        } catch (error) {
+        // Share the previous lock holder's result, including a denial. Only a
+        // new open that already saw the reconnect message may retry it.
+        if (current?.needsReconnect && current.id !== reconnectId) return;
+        if (current?.token && current.expiresAt > Date.now() && current.id !== rejectedId) return current.id;
+        const { session, emailGranted } = await authorize(clientId, account, signal).catch(error => {
             if (!(error instanceof CalendarConsentError)) throw error;
             // Revoking optional email access should leave the original read grant usable.
-            authorization = await authorize(clientId, account, signal, { requestEmail: false });
-        }
-        const { session, emailGranted } = authorization;
-        await navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
-            signal.throwIfAborted();
-            if ((await rememberedAccount(clientId))?.id !== account.id || await getCalendarClient() !== clientId ||
-                !await chrome.permissions.contains(PERMISSION)) return;
-            if (CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && account.emailGranted === true && !emailGranted) {
-                await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { ...account, emailGranted: false } });
+            // Only a verified read grant can supersede the original denial.
+            return authorize(clientId, account, signal, { requestEmail: false }).catch(() => { throw error; });
+        }).catch(async error => {
+            // Chrome can deliver a denial after the initiating sidebar closed.
+            // Retire that grant before releasing the lock to another sidebar.
+            if (error instanceof CalendarAuthorizationDenied ||
+                (!signal.aborted && (rejectedId || !(error instanceof CalendarRenewalUnavailable)))) {
+                await expireCalendarSession(current?.id ?? accountId, accountId);
             }
-            await saveCalendarSession(session);
+            throw error;
+        });
+        return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
+            signal.throwIfAborted();
+            const saved = await rememberedAccount(clientId);
+            if (saved?.id !== account.id || saved.subject !== account.subject || await getCalendarClient() !== clientId ||
+                !await chrome.permissions.contains(PERMISSION)) return;
+            // Read the live grant under the state lock, without ever writing
+            // back a snapshot captured before consent or a settings change.
+            const { [CALENDAR_SESSION_KEY]: live } = await chrome.storage.session.get(CALENDAR_SESSION_KEY);
+            if (current?.token && live?.id !== current.id) return;
+            if (CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && saved.emailGranted === true && !emailGranted) {
+                await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { ...saved, emailGranted: false } });
+            }
+            if (!rejectedId && sameCalendarConnection(live ?? current, session)) {
+                await chrome.storage.session.set({ [CALENDAR_SESSION_KEY]: session });
+            } else await saveCalendarSession(session);
+            return session.id;
         });
     });
 }
@@ -353,12 +393,23 @@ async function clearCalendarSession() {
     await chrome.storage.session.remove(CALENDAR_SESSION_KEY);
 }
 
-export function expireCalendarSession(id, needsReconnect = false) {
+export function expireCalendarSession(id, expectedAccountId) {
     return navigator.locks.request(CALENDAR_STATE_LOCK, async () => {
-        const { [CALENDAR_SESSION_KEY]: session } = await chrome.storage.session.get(CALENDAR_SESSION_KEY);
-        if (session?.id === id && session?.token) {
+        let { [CALENDAR_SESSION_KEY]: session } = await chrome.storage.session.get(CALENDAR_SESSION_KEY);
+        if (expectedAccountId) {
+            // A failed silent restoration may have started without a stored token.
+            const clientId = await getCalendarClient();
+            if (!clientId || (await rememberedAccount(clientId))?.id !== expectedAccountId ||
+                !await chrome.permissions.contains(PERMISSION)) return;
+            session ??= { id: expectedAccountId, clientId, accountId: expectedAccountId };
+            if (session.clientId !== clientId || session.accountId !== expectedAccountId) return;
+        }
+        if (session?.id === id && (session.token || expectedAccountId)) {
             const { clientId, accountId } = session;
-            await saveCalendarSession({ id, clientId, ...(accountId && { accountId }), ...(needsReconnect && { needsReconnect }), expiresAt: 0 });
+            // Keep the retired token's ID so an in-flight renewal can replace
+            // it. Only a repeated denial needs a new ID to retire queued retries.
+            const retiredId = session.needsReconnect ? crypto.randomUUID() : id;
+            await saveCalendarSession({ id: retiredId, clientId, ...(accountId && { accountId }), needsReconnect: true, expiresAt: 0 });
         }
     });
 }

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { connectCalendar, restoreCalendar, getCalendarSession, disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse,
+import { connectCalendar, restoreCalendar, expireCalendarSession, getCalendarSession, disconnectCalendar, calendarRedirectUrl, createCalendarAuthUrl, parseCalendarAuthResponse,
     calendarEmailMatchesDomain } from '../../calendar-auth.js';
 import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, CALENDAR_SESSION_KEY, CALENDAR_AUTH_SCOPES, CALENDAR_DEFAULT_COLOR_KEY, CALENDAR_EVENTS_ENDPOINT, CALENDAR_HIDE_TITLES_KEY, CALENDAR_READ_SCOPE,
-    CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
+    CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, CALENDAR_STATE_LOCK, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
     readCalendarMetrics, readCalendarOpenTraces, saveCalendarEventPreference } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
 import { HOUR, respondToCalendarEvent, inviteRoomFinder, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
@@ -1007,6 +1007,251 @@ function menuOpener(t, view) {
     };
 }
 
+async function rememberedToday(t, { holdRenewal = false } = {}) {
+    const fixture = measuredPreview(t);
+    const { preview, changeSession, start, fetch } = fixture;
+    const account = { clientId, id: 'fixture-account', subject: 'chosen-fixture' };
+    await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: account });
+    changeSession({ accountId: account.id });
+    const renewing = Promise.withResolvers();
+    const grant = Promise.withResolvers();
+    chrome.runtime = { id: new URL(callback).hostname.split('.')[0] };
+    chrome.identity = {
+        getRedirectURL: () => callback,
+        launchWebAuthFlow: async ({ url }) => {
+            renewing.resolve();
+            const state = new URL(url).searchParams.get('state');
+            const error = holdRenewal && await grant.promise;
+            return `${callback}#${error ? new URLSearchParams({ state, error }) : fragment({ state, access_token: 'renewed-token' })}`;
+        }
+    };
+    // Prime through a manual load so the measured open owns the only diagnostic row.
+    await preview.load();
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Obsolete title');
+    preview.showResults.mock.resetCalls();
+    preview.setLoadState.mock.resetCalls();
+    fetch.mock.resetCalls();
+    t.mock.timers.setTime(+start + HOUR);
+    return { ...fixture, account, renewing: renewing.promise, grant: grant.resolve };
+}
+
+for (const source of ['sidebar', 'session']) {
+    test(`Calendar shows the ${source} schedule before access renewal and keeps it until fresh events arrive`, async t => {
+        const { preview, createPreview, fetch, day, drain, account, renewing, grant } = await rememberedToday(t, { holdRenewal: true });
+        preview.close();
+        const view = source === 'sidebar' ? preview : createPreview();
+        const open = menuOpener(t, view);
+        const requested = Promise.withResolvers();
+        const response = Promise.withResolvers();
+        fetch.mock.mockImplementation(async (url, options) => {
+            if (url === CALENDAR_ACCOUNT_ENDPOINT) return Response.json({ sub: account.subject });
+            requested.resolve(options.headers.Authorization);
+            return response.promise;
+        });
+        let title;
+        view.showResults.mock.mockImplementation(({ events }) => { title = events[0].title; });
+        view.renderEvents.mock.mockImplementation(() => { title = undefined; });
+        const delayMs = source === 'sidebar' ? 120 : 380;
+        let now = delayMs;
+        t.mock.method(performance, 'now', () => now);
+        const loading = open({ start: 0, delayMs });
+        await waitForLoadGate(renewing, loading);
+        assert.equal(title, 'Obsolete title');
+        assert.equal(fetch.mock.callCount(), 0);
+        now += 500;
+        grant();
+        assert.equal(await waitForLoadGate(requested.promise, loading), 'Bearer renewed-token');
+        assert.equal(title, 'Obsolete title');
+        assert.equal(view.setLoadState.mock.callCount(), 0);
+        const { [CALENDAR_PREVIEW_CACHE_KEY]: shared } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
+        assert.equal(shared.snapshot.events[0].title, title);
+        now += 200;
+        response.resolve(fixtureCalendarResponse(day, 'Updated'));
+        await loading;
+        assert.equal(title, 'Updated');
+        await drain();
+        const rows = await readCalendarOpenTraces();
+        assert.equal(rows.length, 1);
+        const [row] = rows;
+        assert.deepEqual([row.cache, row.firstMs, row.loadingMs, row.renewal, row.renewalMs, row.requests, row.outcome],
+            [source, delayMs, undefined, 'expired', 500, 1, 'ready']);
+        const [counts] = await readCalendarMetrics();
+        assert.deepEqual([counts.hit, counts.cold, counts.renewed], [1, 0, 0]);
+    });
+}
+
+test('The open Today clock retains a remembered schedule at expiry without polling, then clears it at midnight', async t => {
+    const { preview, fetch, day } = await rememberedToday(t);
+    preview.updateNow = () => {};
+    preview.tick();
+    assert.equal(preview.cache?.events[0].title, 'Obsolete title');
+    assert.equal(preview.setLoadState.mock.callCount(), 0);
+    t.mock.timers.setTime(+day.end);
+    preview.tick();
+    assert.equal(preview.cache, null);
+    assert.equal(preview.setLoadState.mock.calls.at(-1)?.arguments[0], 'stale');
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('Expiry retires Tomorrow without polling or discarding Today', async t => {
+    const { preview, fetch, start, day } = await rememberedToday(t);
+    t.mock.timers.setTime(+start + HOUR - 10);
+    fetch.mock.mockImplementationOnce(async () => fixtureCalendarResponse(getLocalCalendarDay(day.start, 1), 'Tomorrow'));
+    await preview.selectCalendarDay(1);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Tomorrow');
+    preview.updateNow = () => {};
+    t.mock.timers.setTime(+start + HOUR);
+    preview.tick();
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'renewable');
+    assert.equal(preview.cache?.events[0].title, 'Obsolete title');
+    const { [CALENDAR_PREVIEW_CACHE_KEY]: shared } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
+    assert.equal(shared.snapshot.events[0].title, 'Obsolete title');
+    assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('A late Today response cannot blank or replace a schedule renewed in another sidebar', async t => {
+    const { preview, createPreview, fetch, start, day, account } = await rememberedToday(t);
+    t.mock.timers.setTime(+start + HOUR - 10);
+    const started = Promise.withResolvers();
+    const late = Promise.withResolvers();
+    fetch.mock.mockImplementationOnce(() => { started.resolve(); return late.promise; });
+    fetch.mock.mockImplementation(async url => url === CALENDAR_ACCOUNT_ENDPOINT
+        ? Response.json({ sub: account.subject }) : fixtureCalendarResponse(day, 'Renewed schedule'));
+    const first = menuOpener(t, preview)();
+    await waitForLoadGate(started.promise, first);
+    t.mock.timers.setTime(+start + HOUR);
+    await menuOpener(t, createPreview())();
+    late.resolve(fixtureCalendarResponse(day, 'Superseded response'));
+    await first;
+    assert.equal(preview.setLoadState.mock.callCount(), 0);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Renewed schedule');
+    const { [CALENDAR_PREVIEW_CACHE_KEY]: shared } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
+    assert.equal(shared.snapshot.events[0].title, 'Renewed schedule');
+});
+
+for (const after of ['closing the preview', 'another sidebar renewing access']) {
+    test(`A late events 403 retires the original Today snapshot after ${after}`, async t => {
+        const { preview, createPreview, fetch, start, account } = await rememberedToday(t);
+        t.mock.timers.setTime(+start + HOUR - 10);
+        const started = Promise.withResolvers();
+        const late = Promise.withResolvers();
+        fetch.mock.mockImplementationOnce(() => { started.resolve(); return late.promise; });
+        const first = menuOpener(t, preview)();
+        await waitForLoadGate(started.promise, first);
+        assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Obsolete title');
+        const pending = Promise.withResolvers();
+        let second;
+        if (after === 'closing the preview') preview.close();
+        else {
+            t.mock.timers.setTime(+start + HOUR);
+            const rotated = Promise.withResolvers();
+            fetch.mock.mockImplementation(async (url, options) => {
+                if (url === CALENDAR_ACCOUNT_ENDPOINT) return Response.json({ sub: account.subject });
+                rotated.resolve(options.headers.Authorization);
+                return pending.promise;
+            });
+            second = menuOpener(t, createPreview())();
+            assert.equal(await waitForLoadGate(rotated.promise, second), 'Bearer renewed-token');
+        }
+        late.resolve(new Response(null, { status: 403 }));
+        await first;
+        const { [CALENDAR_PREVIEW_CACHE_KEY]: shared } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
+        pending.resolve(new Response(null, { status: 503 }));
+        await second;
+        assert.equal(shared?.snapshot, undefined);
+        assert.equal(preview.showResults.mock.callCount(), 1);
+        if (!second) assert.equal(preview.setLoadState.mock.callCount(), 0);
+    });
+}
+
+test('Retiring the old token during renewal still lets the verified replacement load events', async t => {
+    const { preview, fetch, day, account, renewing, grant } = await rememberedToday(t, { holdRenewal: true });
+    fetch.mock.mockImplementation(async url => url === CALENDAR_ACCOUNT_ENDPOINT
+        ? Response.json({ sub: account.subject }) : fixtureCalendarResponse(day, 'From the new grant'));
+    const loading = menuOpener(t, preview)();
+    await waitForLoadGate(renewing, loading);
+    // Another sidebar received a terminal 401 before the replacement grant arrived.
+    await expireCalendarSession((await getCalendarSession(clientId)).id);
+    assert.equal((await getCalendarSession(clientId)).token, undefined);
+    grant();
+    await loading;
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'From the new grant');
+});
+
+test('Closing during renewal retains Today and discards the late grant', async t => {
+    const { preview, fetch, drain, renewing, grant } = await rememberedToday(t, { holdRenewal: true });
+    const loading = menuOpener(t, preview)();
+    await waitForLoadGate(renewing, loading);
+    preview.close();
+    grant();
+    await loading;
+    await drain();
+    const [row] = await readCalendarOpenTraces();
+    assert.deepEqual([row.cache, row.phase, row.outcome], ['sidebar', 'renewal', 'closed']);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(preview.cache?.events[0].title, 'Obsolete title');
+});
+
+test('A matching OAuth denial after closing during renewal prevents showing Today again', async t => {
+    const { preview, fetch, renewing, grant } = await rememberedToday(t, { holdRenewal: true });
+    const open = menuOpener(t, preview);
+    const loading = open();
+    await waitForLoadGate(renewing, loading);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Obsolete title');
+    preview.close();
+    grant('access_denied');
+    await loading;
+    const { [CALENDAR_PREVIEW_CACHE_KEY]: shared } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
+    assert.equal(shared?.snapshot, undefined);
+    preview.showResults.mock.resetCalls();
+    await open();
+    assert.equal(preview.showResults.mock.callCount(), 0);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+for (const change of ['hiding titles', 'reconnecting', 'losing permission', 'disconnecting', 'midnight']) {
+    test(`Calendar cannot reuse the prior schedule on renewal after ${change}`, async t => {
+        const { preview, day, fetch, account } = await rememberedToday(t);
+        fetch.mock.mockImplementation(async () => new Response(null, { status: 503 }));
+        if (change === 'hiding titles') await chrome.storage.local.set({ [CALENDAR_HIDE_TITLES_KEY]: true });
+        if (change === 'reconnecting') await chrome.storage.local.set({ [CALENDAR_ACCOUNT_KEY]: { ...account, id: 'reconnected' } });
+        if (change === 'losing permission') chrome.permissions.contains = async () => false;
+        if (change === 'disconnecting') {
+            chrome.permissions.remove = async () => true;
+            await disconnectCalendar();
+        }
+        if (change === 'midnight') t.mock.timers.setTime(+day.end);
+        await menuOpener(t, preview)();
+        assert.equal(preview.showResults.mock.callCount(), 0);
+    });
+}
+
+for (const failure of ['outage', 'different subject', 'privacy changed during outage']) {
+    test(`Calendar rechecks the cached schedule after a renewal failure (${failure})`, async t => {
+        const { preview, fetch, drain } = await rememberedToday(t);
+        fetch.mock.mockImplementation(async () => {
+            if (failure === 'different subject') return Response.json({ sub: 'someone-else' });
+            if (failure === 'privacy changed during outage') await saveCalendarEventPreference(CALENDAR_HIDE_TITLES_KEY, true);
+            return new Response(null, { status: 503 });
+        });
+        await menuOpener(t, preview)();
+        assert.equal(fetch.mock.callCount(), 1);
+        assert.equal(fetch.mock.calls[0].arguments[0], CALENDAR_ACCOUNT_ENDPOINT);
+        assert.equal(preview.showResults.mock.calls[0]?.arguments[0].events[0].title, 'Obsolete title');
+        const { [CALENDAR_PREVIEW_CACHE_KEY]: stored } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
+        if (failure === 'outage') {
+            assert.equal(stored.snapshot.events[0].title, 'Obsolete title');
+            assert.match(preview.showResults.mock.calls.at(-1).arguments[1], /could not refresh/i);
+            await drain();
+            assert.equal((await readCalendarOpenTraces())[0].outcome, 'unavailable');
+        } else {
+            assert.equal(stored?.snapshot, undefined);
+            assert.equal(preview.cache, null);
+            assert.equal(preview.showResults.mock.callCount(), 1);
+        }
+    });
+}
+
 test('A Calendar menu open keeps the first schedule separate from lock, renewal and retry time', async t => {
     const { preview, fetch, changeSession, drain, day } = measuredPreview(t);
     const open = menuOpener(t, preview);
@@ -1135,6 +1380,61 @@ test('Calendar diagnostics count passive decisions across sidebars without savin
     assert.deepEqual(await chrome.storage.local.get('calendarOpenMetrics'), { calendarOpenMetrics: counts });
     assert.equal(fetch.mock.callCount(), 6);
 });
+
+for (const outcome of ['renewal', 'denial', 'repeated denial']) {
+    test(`Two sidebars share one ${outcome} even with a late storage notification`, async t => {
+        const denied = outcome !== 'renewal';
+        const { createPreview, fetch, day, account, grant, renewing } = await rememberedToday(t, { holdRenewal: true });
+        chrome.storage.session = storageAreaFixture(); // Browser restart retains only the remembered account.
+        if (outcome === 'repeated denial') {
+            await chrome.storage.session.set({
+                [CALENDAR_SESSION_KEY]: { id: 'prior-denial', accountId: account.id, clientId, needsReconnect: true, expiresAt: 0 }
+            });
+        }
+        const auth = t.mock.method(chrome.identity, 'launchWebAuthFlow');
+        const listeners = [];
+        chrome.storage.onChanged = { addListener(listener) { listeners.push(listener); } };
+        chrome.permissions.onRemoved = { addListener() {} };
+        const views = [createPreview(), createPreview()];
+        for (const view of views) view.observeAccessChanges();
+        const queued = Promise.withResolvers();
+        views[1].setLoadState.mock.mockImplementation(state => {
+            if (state === 'checking') queued.resolve();
+        });
+        const bothRequests = Promise.withResolvers();
+        let requests = 0;
+        fetch.mock.mockImplementation(async (url, { signal }) => {
+            if (url === CALENDAR_ACCOUNT_ENDPOINT) return Response.json({ sub: account.subject });
+            if (++requests === 2) bothRequests.resolve(notify());
+            await bothRequests.promise;
+            signal.throwIfAborted();
+            return fixtureCalendarResponse(day, 'After restart');
+        });
+        async function notify() {
+            const values = await chrome.storage.session.get([CALENDAR_SESSION_KEY, CALENDAR_PREVIEW_CACHE_KEY]);
+            const changes = Object.fromEntries(Object.entries(values).map(([key, newValue]) => [key, { newValue }]));
+            for (const listener of listeners) listener(changes, 'session');
+        }
+        const first = views[0].load({ opening: true });
+        await waitForLoadGate(renewing, first);
+        const second = views[1].load({ opening: true });
+        await waitForLoadGate(queued.promise, second);
+        grant(denied ? 'access_denied' : undefined);
+        await Promise.all([first, second]);
+        if (denied) {
+            await notify();
+            await navigator.locks.request(CALENDAR_STATE_LOCK, () => {});
+        }
+        assert.equal(auth.mock.callCount(), 1);
+        assert.equal(requests, denied ? 0 : 2);
+        for (const view of views) {
+            assert.deepEqual(view.showResults.mock.calls.map(call => call.arguments[0].events[0].title), denied ? [] : ['After restart']);
+            const states = view.setLoadState.mock.calls.map(call => call.arguments);
+            assert.equal(states.some(([state]) => state === 'access-changed'), false);
+            if (denied) assert.match(states.at(-1)[1], /reopen the preview/i);
+        }
+    });
+}
 
 test('A passive open after silent renewal counts once and prunes old UTC totals', async t => {
     const { preview, fetch, drain, start } = measuredPreview(t);
@@ -1647,7 +1947,8 @@ test('Remember only the verified account, silently renew it, and reject mismatch
     assert.equal((await getCalendarSession(clientId)).token, undefined);
     subject = 'chosen-fixture';
     duringIdentityCheck = () => disconnectCalendar();
-    await renew();
+    const reconnectId = (await getCalendarSession(clientId)).id;
+    await restoreCalendar(clientId, id, new AbortController().signal, { reconnectId });
     assert.equal(await getCalendarSession(clientId), null);
     assert.equal(local[CALENDAR_ACCOUNT_KEY], undefined);
     const count = requests.length;

@@ -424,9 +424,11 @@ export async function listCalendarEvents(token, day, signal, {
             referrerPolicy: 'no-referrer',
             signal: deadline
         });
-        deadline.throwIfAborted();
+        // A denial already received still invalidates the matching projection
+        // if the hover ended while the response was being delivered.
         if (response.status === 401) throw new CalendarAccessError('expired');
         if (response.status === 403) throw new CalendarAccessError('forbidden');
+        deadline.throwIfAborted();
         if (!response.ok) throw new CalendarAccessError('unavailable');
 
         const result = await readCalendarPage(response);
