@@ -202,6 +202,41 @@ test('Calendar events query requests only the selected local date and includes d
     assert.equal(requests[1].url.searchParams.get('pageToken'), 'next synthetic page');
 });
 
+test('A two-day Calendar request splits overnight meetings and working locations across a DST change', async t => {
+    const original = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    t.after(() => {
+        if (original === undefined) delete process.env.TZ;
+        else process.env.TZ = original;
+    });
+    const day = getLocalCalendarDay(new Date(2026, 9, 31, 12));
+    const tomorrow = getLocalCalendarDay(day.end);
+    const dates = { start: { date: tomorrow.date }, end: { date: '2026-11-02' } };
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [
+        { summary: 'Overnight', start: { dateTime: '2026-10-31T23:00:00-04:00' }, end: { dateTime: '2026-11-01T02:00:00-05:00' } },
+        { ...dates, summary: 'Tomorrow only', location: 'North office' },
+        { ...dates, summary: 'Declined', attendees: [{ self: true, responseStatus: 'declined' }] },
+        { ...dates, eventType: 'workingLocation', workingLocationProperties: { type: 'homeOffice' } }
+    ] }));
+    const read = hideTitles => listCalendarEvents(token, day, new AbortController().signal,
+        { includeTomorrow: true, hideTitles, showDeclined: false });
+    const visible = await read(false);
+    const query = new URL(fetch.mock.calls[0].arguments[0]);
+    assert.equal(query.searchParams.get('timeMin'), '2026-10-31T04:00:00.000Z');
+    assert.equal(query.searchParams.get('timeMax'), '2026-11-02T05:00:00.000Z');
+    assert.deepEqual(visible.events.map(event => event.title), ['Overnight']);
+    assert.deepEqual(visible.workingLocations, []);
+    assert.deepEqual(visible.tomorrow.events.map(event => event.title), ['Overnight', 'Tomorrow only']);
+    assert.equal(visible.tomorrow.partial, false);
+    assert.equal(getDayWorkingLocation(visible.tomorrow.workingLocations, tomorrow).label, 'Home');
+    const hidden = await read(true);
+    assertCalendarFields(new URL(fetch.mock.calls[1].arguments[0]), { hideTitles: true, showDeclined: false });
+    assert.deepEqual(hidden.tomorrow.events.map(event => event.title), ['Busy', 'Busy']);
+    assert.deepEqual(hidden.tomorrow.workingLocations, []);
+    assert.doesNotMatch(JSON.stringify(hidden), /Overnight|Tomorrow only|North office|Home/);
+    assert.equal(fetch.mock.callCount(), 2);
+});
+
 test('Only visible invitations expose the self response and actionable instance identifiers', async t => {
     const day = getLocalCalendarDay(new Date(2026, 10, 18, 12));
     const instance = { id: 'example_20261118T093000Z', etag: '"123"' };
@@ -743,7 +778,7 @@ test('A failed Calendar settings open preserves consent for visible sign-in', as
     preview.setLoadState('disconnected');
     const consent = preview.status.textContent;
     assert.match(consent, /read-only.*events.*calendars you own/i);
-    assert.match(consent, /primary calendar.*three days of today/i);
+    assert.match(consent, /today and tomorrow together.*primary calendar.*within three days of today/i);
     await preview.openSettings();
     assert.equal(preview.openTab.mock.callCount(), 1);
     assert.equal(preview.close.mock.callCount(), 0);
@@ -840,9 +875,12 @@ function previewLoadFixture(t, { expiresAt = Date.now() + HOUR, readPreferences 
     };
 }
 
-function fixtureCalendarResponse(day, summary = 'Obsolete title') {
-    return Response.json({ items: [{ summary, start: { date: day.date },
-        end: { date: getLocalCalendarDay(day.end).date } }] });
+function fixtureCalendarResponse(day, summary = 'Obsolete title', tomorrowTitle) {
+    const tomorrow = getLocalCalendarDay(day.end);
+    const items = [{ summary, start: { date: day.date }, end: { date: tomorrow.date } }];
+    if (tomorrowTitle) items.push({ summary: tomorrowTitle, start: { date: tomorrow.date },
+        end: { date: getLocalCalendarDay(tomorrow.end).date } });
+    return Response.json({ items });
 }
 
 async function waitForLoadGate(gate, loading) {
@@ -909,7 +947,7 @@ for (const source of ['cache hit', 'late response']) {
                     gate.resolve();
                     await release.promise;
                 }
-                return fixtureCalendarResponse(day);
+                return fixtureCalendarResponse(day, 'Yesterday', 'Next morning');
             });
             if (cached) {
                 await preview.load();
@@ -925,6 +963,11 @@ for (const source of ['cache hit', 'late response']) {
             assert.equal(getLocalCalendarDay().key !== day.key, rollsOver);
             release.resolve();
             await loading;
+            if (cached && rollsOver) {
+                assert.deepEqual(preview.showResults.mock.calls.map(call => call.arguments[0].events[0].title), ['Next morning']);
+                assert.equal(fetch.mock.callCount(), 1);
+                return;
+            }
             assert.equal(preview.showResults.mock.callCount(), 0);
             assert.ok(preview.renderEvents.mock.calls.every(call => !call.arguments[0]?.length));
             assert.equal(preview.setLoadState.mock.calls.at(-1)?.arguments[0], rollsOver ? 'stale' : 'expired');
@@ -1026,6 +1069,7 @@ async function rememberedToday(t, { holdRenewal = false } = {}) {
         }
     };
     // Prime through a manual load so the measured open owns the only diagnostic row.
+    fetch.mock.mockImplementationOnce(async () => fixtureCalendarResponse(fixture.day, 'Obsolete title', 'Morning meeting'));
     await preview.load();
     assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Obsolete title');
     preview.showResults.mock.resetCalls();
@@ -1035,10 +1079,14 @@ async function rememberedToday(t, { holdRenewal = false } = {}) {
     return { ...fixture, account, renewing: renewing.promise, grant: grant.resolve };
 }
 
-for (const source of ['sidebar', 'session']) {
+for (const source of ['sidebar', 'session', 'overnight']) {
     test(`Calendar shows the ${source} schedule before access renewal and keeps it until fresh events arrive`, async t => {
         const { preview, createPreview, fetch, day, drain, account, renewing, grant } = await rememberedToday(t, { holdRenewal: true });
         preview.close();
+        const overnight = source === 'overnight';
+        if (overnight) t.mock.timers.setTime(+day.end + 7 * HOUR);
+        const selected = getLocalCalendarDay();
+        const expected = overnight ? 'Morning meeting' : 'Obsolete title';
         const view = source === 'sidebar' ? preview : createPreview();
         const open = menuOpener(t, view);
         const requested = Promise.withResolvers();
@@ -1056,17 +1104,18 @@ for (const source of ['sidebar', 'session']) {
         t.mock.method(performance, 'now', () => now);
         const loading = open({ start: 0, delayMs });
         await waitForLoadGate(renewing, loading);
-        assert.equal(title, 'Obsolete title');
+        assert.equal(view.day.key, selected.key);
+        assert.equal(title, expected);
         assert.equal(fetch.mock.callCount(), 0);
         now += 500;
         grant();
         assert.equal(await waitForLoadGate(requested.promise, loading), 'Bearer renewed-token');
-        assert.equal(title, 'Obsolete title');
+        assert.equal(title, expected);
         assert.equal(view.setLoadState.mock.callCount(), 0);
         const { [CALENDAR_PREVIEW_CACHE_KEY]: shared } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
         assert.equal(shared.snapshot.events[0].title, title);
         now += 200;
-        response.resolve(fixtureCalendarResponse(day, 'Updated'));
+        response.resolve(fixtureCalendarResponse(selected, 'Updated'));
         await loading;
         assert.equal(title, 'Updated');
         await drain();
@@ -1074,38 +1123,102 @@ for (const source of ['sidebar', 'session']) {
         assert.equal(rows.length, 1);
         const [row] = rows;
         assert.deepEqual([row.cache, row.firstMs, row.loadingMs, row.renewal, row.renewalMs, row.requests, row.outcome],
-            [source, delayMs, undefined, 'expired', 500, 1, 'ready']);
+            [overnight ? 'session' : source, delayMs, undefined, 'expired', 500, 1, 'ready']);
         const [counts] = await readCalendarMetrics();
         assert.deepEqual([counts.hit, counts.cold, counts.renewed], [1, 0, 0]);
     });
 }
 
-test('The open Today clock retains a remembered schedule at expiry without polling, then clears it at midnight', async t => {
+test('The open Today clock rolls a remembered schedule over once without renewing or polling', async t => {
     const { preview, fetch, day } = await rememberedToday(t);
+    const auth = t.mock.method(chrome.identity, 'launchWebAuthFlow');
     preview.updateNow = () => {};
-    preview.tick();
+    await preview.tick();
     assert.equal(preview.cache?.events[0].title, 'Obsolete title');
     assert.equal(preview.setLoadState.mock.callCount(), 0);
     t.mock.timers.setTime(+day.end);
-    preview.tick();
+    await preview.tick();
+    assert.equal(preview.day.key, getLocalCalendarDay(day.end).key);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Morning meeting');
+    t.mock.timers.setTime(+getLocalCalendarDay(day.end).end);
+    await preview.tick();
     assert.equal(preview.cache, null);
-    assert.equal(preview.setLoadState.mock.calls.at(-1)?.arguments[0], 'stale');
+    assert.equal(preview.setLoadState.mock.calls.at(-1)?.arguments[0], 'renewable');
+    assert.equal(auth.mock.callCount(), 0);
     assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('Expiry retires Tomorrow without polling or discarding Today', async t => {
+for (const phase of ['renewal', 'events']) {
+    test(`Crossing midnight during ${phase} shows the saved new day without a clock tick`, async t => {
+        const { preview, start, day, account, fetch, renewing, grant } = await rememberedToday(t, { holdRenewal: true });
+        const started = Promise.withResolvers();
+        const response = Promise.withResolvers();
+        if (phase === 'events') t.mock.timers.setTime(+start + HOUR - 1);
+        fetch.mock.mockImplementation(async url => {
+            if (url === CALENDAR_ACCOUNT_ENDPOINT) return Response.json({ sub: account.subject });
+            started.resolve();
+            return response.promise;
+        });
+        const pending = preview.load();
+        await waitForLoadGate(phase === 'events' ? started.promise : renewing, pending);
+        t.mock.timers.setTime(+day.end);
+        if (phase === 'events') response.resolve(fixtureCalendarResponse(day, 'Too late', 'Stale response'));
+        else grant();
+        await pending;
+        assert.equal(preview.day.key, getLocalCalendarDay(day.end).key);
+        assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Morning meeting');
+        assert.equal(fetch.mock.callCount(), 1);
+    });
+}
+
+test('Expiry during a request for an uncached date offers renewal immediately and leaves Today intact', async t => {
+    const { preview, start, fetch } = await rememberedToday(t);
+    t.mock.timers.setTime(+start + HOUR - 2);
+    fetch.mock.mockImplementationOnce(async () => {
+        t.mock.timers.setTime(+start + HOUR);
+        return new Response(null, { status: 503 });
+    });
+    await preview.selectCalendarDay(2);
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'renewable');
+    assert.equal(preview.showResults.mock.callCount(), 0);
+    assert.equal(preview.cache.events[0].title, 'Obsolete title');
+    assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('A Tomorrow-only cache survives token expiry during a failed refresh', async t => {
+    const { createPreview, start, day, fetch } = await rememberedToday(t);
+    t.mock.timers.setTime(+start + HOUR - 2);
+    await chrome.storage.session.remove(CALENDAR_PREVIEW_CACHE_KEY);
+    const preview = createPreview();
+    fetch.mock.mockImplementationOnce(async () => fixtureCalendarResponse(getLocalCalendarDay(day.end), 'Only tomorrow'));
+    await preview.selectCalendarDay(1);
+    fetch.mock.mockImplementationOnce(async () => {
+        t.mock.timers.setTime(+start + HOUR);
+        return new Response(null, { status: 503 });
+    });
+    await preview.load();
+    const [shown, message] = preview.showResults.mock.calls.at(-1).arguments;
+    assert.equal(shown.events[0].title, 'Only tomorrow');
+    assert.match(message, /could not refresh/i);
+    assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('Expiry keeps the selected Tomorrow visible without polling or discarding Today', async t => {
     const { preview, fetch, start, day } = await rememberedToday(t);
     t.mock.timers.setTime(+start + HOUR - 10);
     fetch.mock.mockImplementationOnce(async () => fixtureCalendarResponse(getLocalCalendarDay(day.start, 1), 'Tomorrow'));
     await preview.selectCalendarDay(1);
-    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Tomorrow');
+    assert.deepEqual(preview.showResults.mock.calls.map(call => call.arguments[0].events[0].title), ['Morning meeting', 'Tomorrow']);
+    preview.loadState = 'connected';
+    preview.setLoadState.mock.resetCalls();
     preview.updateNow = () => {};
     t.mock.timers.setTime(+start + HOUR);
-    preview.tick();
-    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'renewable');
+    await preview.tick();
+    assert.equal(preview.setLoadState.mock.callCount(), 0);
     assert.equal(preview.cache?.events[0].title, 'Obsolete title');
     const { [CALENDAR_PREVIEW_CACHE_KEY]: shared } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
     assert.equal(shared.snapshot.events[0].title, 'Obsolete title');
+    assert.equal(shared.tomorrow.events[0].title, 'Tomorrow');
     assert.equal(fetch.mock.callCount(), 1);
 });
 
@@ -1209,7 +1322,7 @@ test('A matching OAuth denial after closing during renewal prevents showing Toda
     assert.equal(fetch.mock.callCount(), 0);
 });
 
-for (const change of ['hiding titles', 'reconnecting', 'losing permission', 'disconnecting', 'midnight']) {
+for (const change of ['hiding titles', 'reconnecting', 'losing permission', 'disconnecting', 'two midnights']) {
     test(`Calendar cannot reuse the prior schedule on renewal after ${change}`, async t => {
         const { preview, day, fetch, account } = await rememberedToday(t);
         fetch.mock.mockImplementation(async () => new Response(null, { status: 503 }));
@@ -1220,7 +1333,7 @@ for (const change of ['hiding titles', 'reconnecting', 'losing permission', 'dis
             chrome.permissions.remove = async () => true;
             await disconnectCalendar();
         }
-        if (change === 'midnight') t.mock.timers.setTime(+day.end);
+        if (change === 'two midnights') t.mock.timers.setTime(+getLocalCalendarDay(day.end).end);
         await menuOpener(t, preview)();
         assert.equal(preview.showResults.mock.callCount(), 0);
     });
@@ -1633,7 +1746,7 @@ test('An older Calendar request cannot restore the cache after title privacy cha
     const response = Promise.withResolvers();
     let requests = 0;
     t.mock.method(globalThis, 'fetch', async url => {
-        if (++requests === 1) return fixtureCalendarResponse(day, 'Schedule before privacy change');
+        if (++requests === 1) return fixtureCalendarResponse(day, 'Schedule before privacy change', 'Tomorrow before privacy change');
         if (requests === 2) {
             started.resolve(new URL(url));
             return response.promise;
@@ -1648,11 +1761,12 @@ test('An older Calendar request cannot restore the cache after title privacy cha
     await saveCalendarEventPreference(CALENDAR_HIDE_TITLES_KEY, true);
     await saveCalendarEventPreference(CALENDAR_HIDE_TITLES_KEY, false);
     preview.showResults.mock.resetCalls();
-    response.resolve(fixtureCalendarResponse(day, 'Obsolete schedule'));
+    response.resolve(fixtureCalendarResponse(day, 'Obsolete schedule', 'Obsolete tomorrow'));
     await loading;
     assert.equal(preview.showResults.mock.callCount(), 0);
     const { [CALENDAR_PREVIEW_CACHE_KEY]: stored } = await chrome.storage.session.get(CALENDAR_PREVIEW_CACHE_KEY);
     assert.equal(stored.snapshot, undefined);
+    assert.equal(stored.tomorrow, undefined);
 
     const recreated = createPreview();
     await recreated.load();
@@ -1749,15 +1863,16 @@ test('A transient refresh failure preserves only a verified cache; authorization
     assert.equal(fetch.mock.callCount(), 8);
 });
 
-test('Calendar denial removes the shared snapshot if writing the denial marker fails', { timeout: 5000 }, async t => {
+test('Calendar denial removes both shared days if writing the denial marker fails', { timeout: 5000 }, async t => {
     const { preview, day, createPreview } = previewLoadFixture(t);
     let status = 200;
     const fetch = t.mock.method(globalThis, 'fetch', async () => status === 200
-        ? fixtureCalendarResponse(day, 'Previously authorized schedule') : new Response(null, { status }));
+        ? fixtureCalendarResponse(day, 'Previously authorized schedule', 'Authorized tomorrow') : new Response(null, { status }));
     await preview.load();
     const session = chrome.storage.session;
     const { [CALENDAR_PREVIEW_CACHE_KEY]: initial } = await session.get(CALENDAR_PREVIEW_CACHE_KEY);
     assert.equal(initial.snapshot.events[0].title, 'Previously authorized schedule');
+    assert.equal(initial.tomorrow.events[0].title, 'Authorized tomorrow');
 
     const save = session.set;
     let denialWrites = 0;
@@ -1776,6 +1891,7 @@ test('Calendar denial removes the shared snapshot if writing the denial marker f
     const { [CALENDAR_PREVIEW_CACHE_KEY]: invalidated } = await session.get(CALENDAR_PREVIEW_CACHE_KEY);
     assert.equal(invalidated.denied, true);
     assert.equal(invalidated.snapshot, undefined);
+    assert.equal(invalidated.tomorrow, undefined);
 
     status = 503;
     const recreated = createPreview();
@@ -1785,14 +1901,67 @@ test('Calendar denial removes the shared snapshot if writing the denial marker f
     assert.equal(recreated.setLoadState.mock.calls.at(-1).arguments[0], 'error');
 });
 
-test('Local midnight cancels an off-day request and discards the older Today cache without fetching', async t => {
+for (const delay of [0, 10]) {
+    test(`An older two-day read cannot replace a newer Tomorrow selection (${delay} ms apart)`, async t => {
+        const now = new Date(2026, 10, 18, 23, 59);
+        t.mock.timers.enable({ apis: ['Date'], now });
+        const { preview, createPreview, day } = previewLoadFixture(t);
+        const tomorrow = getLocalCalendarDay(day.end);
+        const started = Promise.withResolvers();
+        const older = Promise.withResolvers();
+        const fetch = t.mock.method(globalThis, 'fetch', async () => fixtureCalendarResponse(day, 'Today', 'Prefetched'));
+        await preview.load();
+        assert.equal(new URL(fetch.mock.calls[0].arguments[0]).searchParams.get('timeMax'), tomorrow.end.toISOString());
+        fetch.mock.mockImplementationOnce(() => { started.resolve(); return older.promise; });
+        t.mock.timers.setTime(+now + 10);
+        const pending = createPreview().load();
+        await waitForLoadGate(started.promise, pending);
+        t.mock.timers.setTime(+now + 10 + delay);
+        fetch.mock.mockImplementationOnce(async () => fixtureCalendarResponse(tomorrow, 'Manually updated'));
+        await preview.selectCalendarDay(1);
+        const query = new URL(fetch.mock.calls.at(-1).arguments[0]).searchParams;
+        assert.equal(query.get('timeMin'), tomorrow.start.toISOString());
+        assert.equal(query.get('timeMax'), tomorrow.end.toISOString());
+        assert.deepEqual(preview.showResults.mock.calls.map(call => call.arguments[0].events[0].title),
+            ['Today', 'Prefetched', 'Manually updated']);
+        older.resolve(fixtureCalendarResponse(day, 'Refreshed Today', 'Superseded'));
+        await pending;
+
+        t.mock.timers.setTime(+day.end);
+        fetch.mock.mockImplementationOnce(async () => fixtureCalendarResponse(tomorrow, 'Fresh'));
+        const recreated = createPreview();
+        await menuOpener(t, recreated)();
+        assert.deepEqual(recreated.showResults.mock.calls.map(call => call.arguments[0].events[0].title), ['Manually updated', 'Fresh']);
+        assert.equal(fetch.mock.callCount(), 4);
+    });
+}
+
+test('A full session store cannot bring back an obsolete Tomorrow after midnight', async t => {
+    const { preview, fetch, day, start } = await rememberedToday(t);
+    t.mock.timers.setTime(+start + 10);
+    const set = chrome.storage.session.set;
+    t.mock.method(chrome.storage.session, 'set', async values => {
+        const days = values[CALENDAR_PREVIEW_CACHE_KEY];
+        if (days?.snapshot && days.tomorrow) throw new Error('Quota exceeded');
+        await set(values);
+    });
+    fetch.mock.mockImplementationOnce(async () => fixtureCalendarResponse(getLocalCalendarDay(day.end), 'Rescheduled'));
+    await preview.selectCalendarDay(1);
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Rescheduled');
+    t.mock.timers.setTime(+day.end);
+    await preview.tick();
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'Rescheduled');
+    assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('Local midnight cancels an off-day request and shows the prefetched schedule without fetching', async t => {
     const now = new Date(2026, 10, 18, 23, 59);
     t.mock.timers.enable({ apis: ['Date'], now });
     const { preview, day } = previewLoadFixture(t, { expiresAt: +now + HOUR });
     const started = Promise.withResolvers();
     const result = Promise.withResolvers();
     const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
-        if (fetch.mock.callCount() === 0) return fixtureCalendarResponse(day, 'Cached Today schedule');
+        if (fetch.mock.callCount() === 0) return fixtureCalendarResponse(day, 'Cached Today schedule', 'New day');
         started.resolve(signal);
         return result.promise;
     });
@@ -1805,19 +1974,18 @@ test('Local midnight cancels an off-day request and discards the older Today cac
     preview.showResults.mock.resetCalls();
 
     t.mock.timers.setTime(+day.end);
-    preview.tick();
+    await preview.tick();
     assert.equal(signal.aborted, true);
-    assert.equal(preview.cache, null);
     assert.equal(preview.day.date, '2026-11-19');
     assert.equal(preview.dayOffset, 0);
-    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'stale');
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].events[0].title, 'New day');
     result.resolve(fixtureCalendarResponse(otherDay));
     await loading;
     assert.equal(fetch.mock.callCount(), 2);
-    assert.equal(preview.showResults.mock.callCount(), 0);
+    assert.equal(preview.showResults.mock.callCount(), 1);
 });
 
-test('The open clock fades timed events at their actual end and invalidates at midnight without fetching', async t => {
+test('The open clock fades timed events at their actual end and shows a confirmed empty day at midnight', async t => {
     const now = new Date(2026, 10, 18, 23, 45);
     t.mock.timers.enable({ apis: ['Date'], now });
     const { preview, day } = previewLoadFixture(t, { expiresAt: +now + HOUR });
@@ -1830,17 +1998,69 @@ test('The open clock fades timed events at their actual end and invalidates at m
     ];
     const fetch = t.mock.method(globalThis, 'fetch', async () => fixtureCalendarResponse(day));
     await preview.load();
-    preview.tick();
+    await preview.tick();
     assert.deepEqual(finished.mock.calls.at(-1).arguments, ['calendar-preview-event-finished', true]);
     assert.deepEqual(ongoing.mock.calls.at(-1).arguments, ['calendar-preview-event-finished', false]);
     t.mock.timers.setTime(+now + 30_000);
-    preview.tick();
+    await preview.tick();
     assert.deepEqual(ongoing.mock.calls.at(-1).arguments, ['calendar-preview-event-finished', true]);
     t.mock.timers.setTime(+day.end);
-    preview.tick();
-    assert.equal(preview.cache, null);
-    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'stale');
+    await preview.tick();
+    const [empty] = preview.showResults.mock.calls.at(-1).arguments;
+    assert.deepEqual(empty.events, []);
+    assert.equal(empty.partial, false);
     assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('An incomplete two-day read never reports a free day at midnight', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 10, 18, 23, 59) });
+    const { preview, day } = previewLoadFixture(t);
+    const fetch = t.mock.method(globalThis, 'fetch', async () =>
+        Response.json({ nextPageToken: String(fetch.mock.callCount() + 1), items: [] }));
+    await preview.load();
+    assert.equal(preview.showResults.mock.calls.at(-1).arguments[0].partial, true);
+    preview.showResults.mock.resetCalls();
+    t.mock.timers.setTime(+day.end);
+    await preview.tick();
+    assert.equal(preview.setLoadState.mock.calls.at(-1).arguments[0], 'stale');
+    assert.equal(preview.showResults.mock.callCount(), 0);
+    assert.equal(fetch.mock.callCount(), 5);
+});
+
+test('An exact-limit Today still reads the last page for tomorrow', async t => {
+    const day = getLocalCalendarDay();
+    const tomorrow = getLocalCalendarDay(day.end);
+    const today = { start: { date: day.date }, end: { date: tomorrow.date } };
+    let page = 0;
+    t.mock.method(globalThis, 'fetch', async () => ++page <= 4
+        ? Response.json({ items: Array(250).fill(today), nextPageToken: String(page) })
+        : fixtureCalendarResponse(tomorrow, 'Final page'));
+    const result = await listCalendarEvents(token, day, new AbortController().signal, { includeTomorrow: true });
+    assert.equal(result.events.length, 1000);
+    assert.equal(result.partial, false);
+    assert.equal(result.tomorrow.events[0].title, 'Final page');
+});
+
+test('Tomorrow exceeding the event limit leaves Today complete with its missing-room warnings', async t => {
+    const day = getLocalCalendarDay();
+    const tomorrow = getLocalCalendarDay(day.end);
+    const today = { start: { date: day.date }, end: { date: tomorrow.date } };
+    const meeting = { ...today, summary: 'Team planning', organizer: { self: true },
+        attendees: [{ self: true, responseStatus: 'accepted' }, { responseStatus: 'accepted' }] };
+    const office = { ...today, eventType: 'workingLocation', workingLocationProperties: { type: 'officeLocation' } };
+    const busy = { start: { date: tomorrow.date }, end: { date: getLocalCalendarDay(tomorrow.end).date } };
+    const items = [office, meeting, ...Array(1001).fill(busy)];
+    const fetch = t.mock.method(globalThis, 'fetch', async () => {
+        const page = items.splice(0, 250);
+        return Response.json({ items: page, nextPageToken: items.length ? String(items.length) : undefined });
+    });
+    const result = await listCalendarEvents(token, day, new AbortController().signal,
+        { includeTomorrow: true, missingRoomEligible: true });
+    assert.equal(fetch.mock.callCount(), 5);
+    assert.equal(result.partial, false);
+    assert.equal(result.events.length, 1);
+    assert.equal(result.events[0].missingRoom, true);
+    assert.equal(result.tomorrow, undefined);
 });
 
 test('Calendar query bounds pagination and rejects malformed and oversized responses', async t => {

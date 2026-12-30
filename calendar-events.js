@@ -200,11 +200,22 @@ export function getDayWorkingLocation(workingLocations, day) {
 
 function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     if (!event || event.status === 'cancelled') return null;
+    const preview = { title: 'Busy' };
+    if (event.start?.date && event.end?.date) {
+        if (!(event.start.date <= day.date && event.end.date > day.date)) return null;
+        preview.allDay = true;
+    } else {
+        const start = Date.parse(event.start?.dateTime);
+        const end = Date.parse(event.end?.dateTime);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end < start ||
+            end < +day.start || (end === +day.start && end !== start) || start >= +day.end) return null;
+        preview.start = start;
+        preview.end = end;
+    }
     // Even with maxAttendees=1, Google includes the participant representing this calendar.
     // Missing or unknown RSVP information is not evidence of a decline.
     const rsvp = ownAttendee(event)?.responseStatus;
     if (!showDeclined && rsvp === 'declined') return null;
-    const preview = { title: 'Busy' };
     if (!hideTitles) {
         if (isInvitation(event) && isKnownRsvp(rsvp)) {
             preview.rsvp = rsvp;
@@ -219,14 +230,7 @@ function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
         const color = EVENT_COLORS.get(event.colorId);
         if (color) preview.color = color;
     }
-    if (event.start?.date && event.end?.date) {
-        return event.start.date <= day.date && event.end.date > day.date ? { ...preview, allDay: true } : null;
-    }
-    const start = Date.parse(event.start?.dateTime);
-    const end = Date.parse(event.end?.dateTime);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start ||
-        end < +day.start || (end === +day.start && end !== start) || start >= +day.end) return null;
-    return { ...preview, start, end };
+    return preview;
 }
 
 export function placeCalendarEvents(events, day) {
@@ -385,8 +389,10 @@ export async function inviteRoomFinder(token, event, withWrite, email = calendar
 }
 
 export async function listCalendarEvents(token, day, signal, {
-    hideTitles = false, showDeclined = true, missingRoomEligible = false, roomResource = calendarRoomFinderEmail()
+    hideTitles = false, showDeclined = true, missingRoomEligible = false, roomResource = calendarRoomFinderEmail(),
+    includeTomorrow = false
 } = {}) {
+    const tomorrow = includeTomorrow === true && getLocalCalendarDay(day.end);
     const url = new URL(CALENDAR_EVENTS_ENDPOINT);
     const fields = ['eventType', 'start(date,dateTime)', 'end(date,dateTime)', 'status'];
     if (!hideTitles) fields.push('summary', 'colorId', 'location', 'conferenceData(entryPoints(entryPointType,uri))',
@@ -399,7 +405,7 @@ export async function listCalendarEvents(token, day, signal, {
     else if (!hideTitles || !showDeclined) fields.push('attendees(self,responseStatus)');
     url.search = new URLSearchParams({
         timeMin: day.start.toISOString(),
-        timeMax: day.end.toISOString(),
+        timeMax: (tomorrow || day).end.toISOString(),
         singleEvents: 'true',
         orderBy: 'startTime',
         fields: `nextPageToken,items(${fields.join(',')})`,
@@ -408,9 +414,10 @@ export async function listCalendarEvents(token, day, signal, {
 
     if (!roomWarnings && (!hideTitles || !showDeclined)) url.searchParams.set('maxAttendees', '1');
 
-    const events = [];
-    const workingLocations = [];
-    const roomWarningCandidates = [];
+    // Project each page immediately. An overnight meeting can belong to both
+    // dates, but its room warning depends on each date's working locations.
+    const schedules = (tomorrow ? [day, tomorrow] : [day]).map(date =>
+        ({ day: date, events: [], workingLocations: [], roomWarningCandidates: [] }));
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
     let pageToken;
     for (let page = 0; page < 5; page++) {
@@ -433,14 +440,18 @@ export async function listCalendarEvents(token, day, signal, {
 
         const result = await readCalendarPage(response);
         deadline.throwIfAborted();
-        for (const item of result.items ?? []) {
-            if (item?.eventType === 'workingLocation') {
-                const location = !hideTitles && toWorkingLocation(item, day);
-                if (location) workingLocations.push(location);
-                continue;
-            }
-            const event = toPreviewEvent(item, day, { hideTitles, showDeclined });
-            if (event) {
+        for (const { day, events, workingLocations, roomWarningCandidates } of schedules) {
+            for (const item of result.items ?? []) {
+                // Keep at most one extra item to detect truncation, even for an oversized page.
+                if (item?.eventType === 'workingLocation') {
+                    if (workingLocations.length > MAX_PREVIEW_ITEMS) continue;
+                    const location = !hideTitles && toWorkingLocation(item, day);
+                    if (location) workingLocations.push(location);
+                    continue;
+                }
+                if (events.length > MAX_PREVIEW_ITEMS) continue;
+                const event = toPreviewEvent(item, day, { hideTitles, showDeclined });
+                if (!event) continue;
                 events.push(event);
                 if (roomWarnings && (event.allDay || event.end > event.start)) {
                     const warning = roomWarning(item, roomResource);
@@ -450,10 +461,19 @@ export async function listCalendarEvents(token, day, signal, {
         }
         if (pageToken && result.nextPageToken === pageToken) throw new CalendarAccessError('unavailable');
         pageToken = result.nextPageToken;
-        if (!pageToken || events.length >= MAX_PREVIEW_ITEMS) break;
+        if (!pageToken || schedules[0].events.length > MAX_PREVIEW_ITEMS) break;
     }
 
-    const partial = !!pageToken || events.length > MAX_PREVIEW_ITEMS || workingLocations.length > MAX_PREVIEW_ITEMS;
+    // Unread pages can conceal either date. Once the list is complete,
+    // tomorrow's item limit must not suppress today's room warnings.
+    const partial = ({ events, workingLocations }) =>
+        !!pageToken || events.length > MAX_PREVIEW_ITEMS || workingLocations.length > MAX_PREVIEW_ITEMS;
+    const result = finishSchedule(schedules[0], partial(schedules[0]));
+    if (tomorrow && !partial(schedules[1])) result.tomorrow = finishSchedule(schedules[1], false);
+    return result;
+}
+
+function finishSchedule({ day, events, workingLocations, roomWarningCandidates }, partial) {
     if (!partial) {
         let officeAllDay;
         for (const { event, warning } of roomWarningCandidates) {

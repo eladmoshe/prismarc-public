@@ -33,7 +33,7 @@ const RSVP_NOTICE = 'Your response applies to this occurrence only. Google may a
 const MISSING_ROOM_LABEL = 'No room assigned';
 const ROOM_FINDER_LABEL = 'Room Finder added. No room has accepted yet.';
 const ROOM_FINDER_NOTICE = 'Invite Room Finder even if it’s busy. It joins the guest list and receives this meeting’s details. Google may ask for edit access.';
-const CONSENT_NOTICE = 'Google’s read-only permission covers events on calendars you own. PrismArc reads the chosen account’s primary calendar one day at a time, within three days of today. The account you choose may differ from the pinned tab’s account. PrismArc remembers your choice on this device until you disconnect.';
+const CONSENT_NOTICE = 'Google’s read-only permission covers events on calendars you own. PrismArc reads today and tomorrow together on your primary calendar. You can browse dates within three days of today. The account you choose may differ from the pinned tab’s account. PrismArc remembers your choice on this device until you disconnect.'
 
 function calendarScopeKey(day, { clientId, session, preferences }) {
     // A remembered connection gets a fresh random ID on every explicit sign-in.
@@ -51,6 +51,28 @@ function withinSnapshotLifetime(snapshot, now = Date.now()) {
 function matchingSnapshot(snapshot, key) {
     return snapshot?.key === key && withinSnapshotLifetime(snapshot) &&
         Array.isArray(snapshot.events) && Array.isArray(snapshot.workingLocations) ? snapshot : null;
+}
+
+function sharedSchedule(scope, day) {
+    if (!scope.session || scope.session.needsReconnect) return null;
+    const key = calendarScopeKey(day, scope);
+    return matchingSnapshot(scope.cache?.snapshot, key) || matchingSnapshot(scope.cache?.tomorrow, key);
+}
+
+async function saveSchedules(revision, snapshot, tomorrow, selectedTomorrow) {
+    const save = days => chrome.storage.session.set({
+        [CALENDAR_PREVIEW_CACHE_KEY]: { ...(revision && { revision }), ...days }
+    });
+    // The session quota is shared with the rest of the extension. Try the
+    // selected date alone before retiring an obsolete schedule.
+    const selected = selectedTomorrow ? { tomorrow } : { snapshot };
+    if (snapshot && tomorrow) {
+        try {
+            await save({ snapshot, tomorrow });
+            return;
+        } catch { /* Try the smaller projection. */ }
+    }
+    await save(selected).catch(() => save({})).catch(() => {});
 }
 
 function canAnimate(element) {
@@ -306,7 +328,7 @@ export class CalendarPreview {
             const session = area === 'session' && changes[CALENDAR_SESSION_KEY];
             const sharedCache = area === 'session' && changes[CALENDAR_PREVIEW_CACHE_KEY];
             const denied = sharedCache?.newValue?.denied && sharedCache.newValue.revision !== sharedCache.oldValue?.revision;
-            const removed = !sharedCache?.newValue && sharedCache?.oldValue?.snapshot;
+            const removed = !sharedCache?.newValue && (sharedCache?.oldValue?.snapshot || sharedCache?.oldValue?.tomorrow);
             const ownDenial = denied && sharedCache.newValue.revision === this.deniedCacheRevision;
             const ownRemoval = removed && removed.startedAt === this.deniedRemovedSnapshot;
             if (ownDenial) this.deniedCacheRevision = null;
@@ -459,19 +481,22 @@ export class CalendarPreview {
 
     tick() {
         const now = Date.now();
+        if (this.syncToday(now)) {
+            const hadAccess = this.expiresAt || this.loadAbort || this.canRenew;
+            this.cancelLoad('stale');
+            // A visible card can roll over from memory, even before access
+            // renews. Only an open, navigation or Refresh may contact Google.
+            if (hadAccess) return this.load({ allowFetch: false, changedState: 'stale' });
+            return;
+        }
         // Expiring a read token does not revoke the remembered connection or
         // erase an already visible schedule. The next open/Refresh renews it.
-        const keepingToday = !this.dayOffset && this.canRenew && this.cache;
-        if (this.expiresAt && this.expiresAt <= now && !keepingToday && !this.restoringAccount) {
+        const keepingSchedule = this.canRenew && (!this.dayOffset ? this.cache :
+            this.dayOffset === 1 && ['connected', 'empty', 'partial'].includes(this.loadState));
+        if (this.expiresAt && this.expiresAt <= now && !keepingSchedule && !this.restoringAccount) {
             this.showExpiredSession(this.sessionId);
         }
-        if (this.syncToday(now)) {
-            const hadAccess = this.expiresAt || this.loadAbort;
-            this.cancelLoad('stale');
-            if (hadAccess) this.setLoadState('stale');
-        } else {
-            this.updateNow(now);
-        }
+        this.updateNow(now);
     }
 
     close({ animate = false } = {}) {
@@ -594,9 +619,14 @@ export class CalendarPreview {
         const revision = scope.cache?.revision;
         const local = this.cache?.revision === revision && matchingSnapshot(this.cache, key);
         if (!local) this.clearCache();
-        const shared = matchingSnapshot(scope.cache?.snapshot, key);
+        const shared = sharedSchedule(scope, this.today);
         if (shared && (!local || shared.startedAt > local.startedAt)) this.keepTodayCache(shared, revision);
         return this.cache;
+    }
+
+    cachedSelection(scope) {
+        if (!this.dayOffset) return this.cachedToday(scope);
+        return this.dayOffset === 1 ? sharedSchedule(scope, this.day) : null;
     }
 
     rememberTodayScroll() {
@@ -1122,18 +1152,22 @@ export class CalendarPreview {
     showExpiredSession(id, canRenew = this.canRenew) {
         this.expiresAt = null;
         this.cancelLoad(canRenew ? 'renewable' : 'expired');
-        // A different selected day has no reusable projection of its own.
-        // Expiring that view must leave today's matching snapshot intact.
+        // Expiring a different selected day must leave today's matching snapshot intact.
         if (!canRenew || !this.dayOffset) this.clearCache();
         this.renderEvents();
         this.setLoadState(canRenew ? 'renewable' : 'expired');
         if (!canRenew) expireCalendarSession(id).catch(() => {});
     }
 
-    canUseScope(day, { clientId, session }, allowCached = false) {
+    canUseScope(day, scope, { allowCached, rollover, trace, now = Date.now() }) {
+        const { clientId, session } = scope;
+        // Storage, renewal or a list response can cross midnight before
+        // the clock callback runs. Never finish the previous day's load.
+        const rolled = this.syncToday(now) || rollover;
         this.clientId = clientId;
         this.canRenew = Boolean(session?.accountId);
-        const cacheOnly = allowCached && this.canRenew && !session.needsReconnect;
+        const newDayCache = rolled && session && !session.needsReconnect && this.cachedToday(scope);
+        const cacheOnly = (rolled ? newDayCache : allowCached) && this.canRenew && !session.needsReconnect;
         if (!session?.token && !cacheOnly) {
             this.expiresAt = null;
             this.clearCache();
@@ -1142,7 +1176,6 @@ export class CalendarPreview {
             this.setLoadState(state, this.canRenew && session.needsReconnect ? RENEWAL_FAILED : '');
             return false;
         }
-        const now = Date.now();
         this.expiresAt = session.expiresAt;
         this.sessionId = session.id;
         this.connectionId = session.accountId ?? session.id;
@@ -1150,8 +1183,13 @@ export class CalendarPreview {
             this.showExpiredSession(session.id);
             return false;
         }
-        if (this.syncToday(now)) {
-            this.setLoadState('stale');
+        if (rolled) {
+            if (newDayCache) {
+                trace?.cache('session');
+                this.showResults({ ...newDayCache, hideTitles: scope.preferences.hideTitles });
+                trace?.mark('firstMs');
+                trace?.finish('ready');
+            } else this.setLoadState('stale');
             return false;
         }
         return day === this.day;
@@ -1248,11 +1286,17 @@ export class CalendarPreview {
         shownBeforeRenewal, unavailable, trace }) {
         let scope = await readCalendarPreviewScope();
         if (!isCurrent()) return;
-        if (scope.cache?.snapshot && !withinSnapshotLifetime(scope.cache.snapshot)) {
-            trace?.cache('expired');
-            // No background work is needed to retire an idle snapshot. Drop it
-            // on the next read even if renewal or the network request fails.
-            await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision() }).catch(() => {});
+        const { snapshot, tomorrow, revision } = scope.cache ?? {};
+        const now = Date.now();
+        const localDay = getLocalCalendarDay(new Date(now));
+        if ((snapshot && !withinSnapshotLifetime(snapshot, now)) || (tomorrow && !withinSnapshotLifetime(tomorrow, now)) ||
+            (!snapshot && tomorrow && sharedSchedule(scope, localDay))) {
+            // Retire yesterday on the next read. A matching second day can
+            // stand alone, including an empty calendar and an expired token.
+            const today = sharedSchedule(scope, localDay);
+            if (!today) trace?.cache('expired');
+            const cache = today ? { revision, snapshot: today } : newCalendarCacheRevision();
+            await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: cache }).catch(() => {});
             scope = await readCalendarPreviewScope();
         }
         if (!isCurrent()) return;
@@ -1263,7 +1307,8 @@ export class CalendarPreview {
             this.clearCache();
             return { scope, restore };
         }
-        if (!this.canUseScope(day, scope, restore || unavailable)) return;
+        const rollover = !allowFetch && changedState === 'stale';
+        if (!this.canUseScope(day, scope, { allowCached: restore || unavailable, rollover, trace })) return;
         if (restoredAccount && restoredAccount !== session.accountId) {
             this.clearCache();
             this.renderEvents();
@@ -1276,8 +1321,7 @@ export class CalendarPreview {
         }
 
         const local = this.cache;
-        const todaySnapshot = this.cachedToday(scope);
-        const cached = !this.dayOffset ? todaySnapshot : null;
+        const cached = this.cachedSelection(scope);
         if (restore && !cached) return { scope, restore };
         trace?.step('render');
         if (unavailable) {
@@ -1307,7 +1351,7 @@ export class CalendarPreview {
         trace?.step('request');
         // The response settles outside the lock. Only the decision to disclose
         // fields and start the request needs to be ordered with Settings writes.
-        const request = listCalendarEvents(session.token, day, abort.signal, preferences)
+        const request = listCalendarEvents(session.token, day, abort.signal, { ...preferences, includeTomorrow: !this.dayOffset })
             .then(result => ({ result }), error => ({ error }));
         return { scope, key: calendarScopeKey(day, scope), startedAt, request };
     }
@@ -1325,7 +1369,8 @@ export class CalendarPreview {
         // A token rotation alone does not prove Calendar access. An older
         // 403 still revokes the view until a new session has read the events.
         const rotated = !sameSession && sameScope && sameRevision && sameCalendarConnection(scope.session, current.session);
-        const readAfterRotation = rotated && current.cache?.snapshot?.sessionId === current.session.id;
+        const readAfterRotation = rotated && [current.cache?.snapshot, current.cache?.tomorrow]
+            .some(schedule => schedule?.sessionId === current.session.id);
         if (denied && sameScope && sameRevision && (sameSession || (rotated && !readAfterRotation && error.code === 'forbidden'))) {
             if (isCurrent()) {
                 this.clearCache();
@@ -1337,7 +1382,7 @@ export class CalendarPreview {
             try {
                 await chrome.storage.session.set(change);
             } catch {
-                if (isCurrent()) this.deniedRemovedSnapshot = current.cache?.snapshot?.startedAt;
+                if (isCurrent()) this.deniedRemovedSnapshot = (current.cache?.snapshot || current.cache?.tomorrow)?.startedAt;
                 await chrome.storage.session.remove(CALENDAR_PREVIEW_CACHE_KEY).catch(() => {});
                 await chrome.storage.session.set(change).catch(() => {});
             }
@@ -1350,16 +1395,16 @@ export class CalendarPreview {
             return;
         }
 
-        if (!isCurrent() || !this.canUseScope(day, current, Boolean(current.session?.token && this.cache))) return;
-        if (rotated && !this.dayOffset) {
+        if (!isCurrent()) return;
+        const cached = current.session?.token && this.cachedSelection(current);
+        const finishedAt = Date.now();
+        if (!this.canUseScope(day, current, { allowCached: cached, trace, now: finishedAt })) return;
+        if (rotated && cached) {
             // Never publish data or a token-specific 401 from the old grant.
-            const cached = this.cachedToday(current);
-            if (cached) {
-                this.showResults({ ...cached, hideTitles }, readAfterRotation ? '' : 'Showing the last loaded schedule.');
-                trace?.mark('firstMs');
-                trace?.finish('superseded');
-                return;
-            }
+            this.showResults({ ...cached, hideTitles }, readAfterRotation ? '' : 'Showing the last loaded schedule.');
+            trace?.mark('firstMs');
+            trace?.finish('superseded');
+            return;
         }
         if (!sameScope || !sameSession || !sameRevision) {
             this.clearCache();
@@ -1374,10 +1419,9 @@ export class CalendarPreview {
         }
 
         this.rememberTodayScroll();
-        const cached = this.cachedToday(current);
         trace?.step('render');
-        if (!result || current.session.expiresAt <= Date.now()) {
-            if (!this.dayOffset && cached) {
+        if (!result || current.session.expiresAt <= finishedAt) {
+            if (cached) {
                 this.showResults({ ...cached, hideTitles }, 'Could not refresh. Showing the last loaded schedule.');
                 trace?.mark('firstMs');
             } else this.showLoadError(undefined, { keepTodayCache: Boolean(this.dayOffset) });
@@ -1385,25 +1429,33 @@ export class CalendarPreview {
             return;
         }
 
-        const finishedAt = Date.now();
-        let snapshot = { ...result, key, sessionId: current.session.id, startedAt: Math.min(startedAt, finishedAt),
-            validUntil: current.session.accountId ? +day.end : Math.min(+day.end, current.session.expiresAt) };
+        const { tomorrow, ...selected } = result;
+        let display = selected;
         let saving;
-        if (!this.dayOffset) {
-            // Only a schedule published by another request while we were
-            // fetching can supersede us, even if the wall clock went back.
-            const publishedDuringFetch = cached && cached.startedAt !== scope.cache?.snapshot?.startedAt;
-            if (publishedDuringFetch && (cached.startedAt > startedAt || finishedAt < startedAt)) snapshot = cached;
-            else {
-                // Storage quota or temporary storage failures do not discard loaded events.
-                saving = chrome.storage.session.set({
-                    [CALENDAR_PREVIEW_CACHE_KEY]: { ...(revision && { revision }), snapshot }
-                }).catch(() => {});
+        if (!this.dayOffset || this.dayOffset === 1) {
+            // Compare each date independently. A newer Tomorrow selection
+            // may have completed while another sidebar was refreshing Today.
+            const latest = (date, projection) => {
+                const saved = sharedSchedule(current, date);
+                if (!projection) return saved;
+                const publishedDuringFetch = saved && saved.startedAt !== sharedSchedule(scope, date)?.startedAt;
+                if (publishedDuringFetch && (saved.startedAt >= startedAt || finishedAt < startedAt)) return saved;
+                return { ...projection, key: calendarScopeKey(date, current), sessionId: current.session.id,
+                    startedAt: Math.min(startedAt, finishedAt),
+                    validUntil: current.session.accountId ? +date.end : Math.min(+date.end, current.session.expiresAt) };
+            };
+            const today = latest(this.today, this.dayOffset ? null : selected);
+            const next = latest(getLocalCalendarDay(this.today.end), this.dayOffset ? selected : tomorrow);
+            // A storage failure must not prevent the current view from rendering.
+            saving = saveSchedules(revision, today, next, this.dayOffset === 1);
+            if (!this.dayOffset) {
+                this.keepTodayCache(today, revision);
+                display = this.cache;
+            } else {
+                display = next;
             }
-            this.keepTodayCache(snapshot, revision);
-            snapshot = this.cache;
         }
-        this.showResults({ ...snapshot, hideTitles });
+        this.showResults({ ...display, hideTitles });
         trace?.mark('firstMs');
         trace?.finish('ready');
         // Keep the commit ordered with other writers while allowing this frame to paint.
