@@ -139,10 +139,10 @@ function matchScore(item, query) {
     return score + (item.source === 'tab' ? 30 : item.source === 'bookmark' ? 10 : 0);
 }
 
-function rankHistoryForSiteQuery(matches, hostnameScores) {
+function rankHistoryForSiteQuery(matches, scores) {
     const historyByHost = new Map();
     for (const [index, item] of matches.entries()) {
-        if (item.source !== 'history' || !hostnameScores.get(item)) continue;
+        if (item.source !== 'history' || !scores.get(item).hostname) continue;
         const url = new URL(item.displayUrl || item.url);
         let group = historyByHost.get(url.host);
         if (!group) {
@@ -166,7 +166,6 @@ function rankHistoryForSiteQuery(matches, hostnameScores) {
 }
 
 function displayTitle(title, href) {
-    const url = new URL(href);
     const destination = oktaDestination(href);
     const detail = destination?.detail || '';
     const displayUrl = destination?.displayUrl || href;
@@ -176,6 +175,7 @@ function displayTitle(title, href) {
         /^(home(?:\s*[/|–—-]\s*(?:x|twitter))?|x|twitter|untitled|new tab|loading[.…]*)$/i.test(cleaned);
     if (!genericTitle) return { title: cleaned, genericTitle: false, detail, displayUrl };
     if (destination) return { title: destination.title, genericTitle: false, destinationFallback: true, detail, displayUrl };
+    const url = new URL(href);
     if (/^(?:(?:www|mobile|m)\.)?(?:x\.com|twitter\.com)$/.test(url.hostname)) {
         const post = url.pathname.match(/^\/([\w]+)\/status\/(\d+)(?:\/(photo|video)\/(\d+))?\/?$/i);
         if (post) return { title: `${post[1] === 'i' ? 'X' : `@${post[1]}`} · Post ${post[2]}`,
@@ -191,13 +191,20 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
     const text = query.trim().toLowerCase();
     const terms = text.split(/\s+/).filter(Boolean);
     const candidates = [];
+    // Preserve the first owner if a move temporarily lists a tab in two spaces.
+    const spaceByTab = new Map();
+    for (const space of spaces) {
+        for (const id of [...(space.spaceBookmarks || []), ...(space.temporaryTabs || [])]) {
+            if (!spaceByTab.has(id)) spaceByTab.set(id, space);
+        }
+    }
     for (const tab of tabs) {
         if (Boolean(tab.incognito) !== Boolean(context.incognito)) continue;
         const url = suggestionUrl(tab.pendingUrl || tab.url);
         if (!url) continue;
         const display = displayTitle(tab.title, url);
         const matched = terms.every(term => `${tab.title || ''} ${display.title} ${url}`.toLowerCase().includes(term));
-        const space = spaces.find(space => [...(space.spaceBookmarks || []), ...(space.temporaryTabs || [])].includes(tab.id));
+        const space = spaceByTab.get(tab.id);
         candidates.push({ id: `tab-${tab.id}`, source: 'tab', tabId: tab.id, windowId: tab.windowId,
             ...display, matched, url, context: space?.name || (tab.windowId === context.id ? 'This window' : 'Other window'),
             time: tab.lastAccessed || 0, currentWindow: tab.windowId === context.id });
@@ -220,7 +227,7 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
     const historyDestinations = new Map();
     for (const item of candidates) {
         const identity = urlIdentity(item.url);
-        const destination = historyDestinationIdentity(item.url);
+        const destination = oktaDestination(item.url)?.identity || identity;
         // Relax only history duplicates. Explicit tabs/bookmarks retain their own URL identities.
         const previous = merged.get(identity) || (item.source === 'history' && historyDestinations.get(destination));
         if (previous) {
@@ -242,16 +249,20 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
     }
     const genericHistoryHosts = new Set();
     const matches = [...merged.values()].filter(item => item.matched);
-    const hostnameScores = new Map(matches.map(item => [item, hostnameMatchScore(item.url, text)]));
+    // Score once, after duplicates have had a chance to supply a better title.
+    const scores = new Map();
+    for (const item of matches) {
+        scores.set(item, { hostname: hostnameMatchScore(item.url, text), match: matchScore(item, text) });
+    }
     matches.sort((a, b) =>
-        hostnameScores.get(b) - hostnameScores.get(a) ||
+        scores.get(b).hostname - scores.get(a).hostname ||
         // Within the same hostname relevance, prefer switching to an open tab.
         Number(b.source === 'tab') - Number(a.source === 'tab') ||
         // Keep live tabs/bookmarks available; generic history should not crowd out useful recent pages.
         (!text ? Number(a.source === 'history' && a.genericTitle) - Number(b.source === 'history' && b.genericTitle) : 0) ||
-        matchScore(b, text) - matchScore(a, text) || b.time - a.time ||
+        scores.get(b).match - scores.get(a).match || b.time - a.time ||
         sourceOrder[a.source] - sourceOrder[b.source] || a.title.localeCompare(b.title));
-    if (text) rankHistoryForSiteQuery(matches, hostnameScores);
+    if (text) rankHistoryForSiteQuery(matches, scores);
     return matches
         .filter(item => {
             if (text || item.source !== 'history' || !item.genericTitle) return true;

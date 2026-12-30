@@ -3089,6 +3089,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, { force = 
     const pinnedStatesById = await Utils.getPinnedTabStates();
     const pinNameDefaults = await getSpacePinNameDefaults();
     const pinnedFragment = document.createDocumentFragment();
+    const liveRows = [];
     let treeAvailable = true;
     let treeLoaded = false;
 
@@ -3136,7 +3137,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, { force = 
                                 existingTab.bookmarkId = item.id;
                                 existingTab.pinTitle = item.title;
                                 existingTab.pinAlias = typeof pinNameDefaults[item.id] === 'string' ? item.title : '';
-                                const tabElement = await createTabElement(existingTab, true);
+                                const tabElement = await createTabElement(existingTab, true, false, liveRows);
                                 Logger.log('Appending tab element to container:', tabElement);
                                 container.appendChild(tabElement);
                             } else {
@@ -3199,7 +3200,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, { force = 
             tab.bookmarkId = pinnedStatesById[tabId]?.bookmarkId;
             tab.pinnedUrl = pinnedStatesById[tabId]?.pinnedUrl;
         }
-        const tabElement = await createTabElement(tab, isFavoriteFallback);
+        const tabElement = await createTabElement(tab, isFavoriteFallback, false, liveRows);
         if (isFavoriteFallback) {
             tabElement.classList.add('favorite-fallback');
             tabElement.draggable = false;
@@ -3214,17 +3215,19 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, { force = 
         tempFragment.appendChild(tabElement);
     }
 
-    // Earlier rows were built before later asynchronous bookmark/title work.
-    // Reconcile the completed fragments together immediately before committing,
-    // so a native audio event cannot be lost when an old projection is replaced.
+    // Resolve all staged labels from one fresh read. Keep the final window read
+    // last so audio changes and removals during assembly still win before commit.
+    const overrides = liveRows.length ? await Utils.getTabNameOverrides() : {};
     const audioTabs = new Map((await tabAudioEvents.read(
         () => chrome.tabs.query({ windowId: currentWindow.id }), true)).map(tab => [tab.id, tab]));
-    for (const fragment of [pinnedFragment, tempFragment]) {
-        for (const element of fragment.querySelectorAll('.tab[data-tab-id]')) {
-            const tab = audioTabs.get(Number(element.dataset.tabId));
-            if (tab) updateTabAudioIndicator(element, tab);
-            else element.remove();
+    for (const { tab, element, updateDisplay } of liveRows) {
+        const current = audioTabs.get(tab.id);
+        if (!current) {
+            element.remove();
+            continue;
         }
+        updateDisplay(overrides[tab.id]);
+        updateTabAudioIndicator(element, current);
     }
 
     if (editorSessions.isActive() || (!force && (isDraggingTab || pendingMutationCount > 0))) {
@@ -3383,7 +3386,7 @@ function renderLiveTabLabel(row, tab, override, pinnedUrl = row.dataset.pinnedUr
     domainDisplay.style.display = domain ? 'block' : 'none';
 }
 
-async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
+async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, liveRows) {
     Logger.log('Creating tab element:', tab.id, 'IsBookmarkOnly:', isBookmarkOnly);
 
     // Get the template and clone it
@@ -3430,7 +3433,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
     // Track pinned URL + bookmarkId for Arc-like behavior (only for space-pinned, active tabs).
     let pinnedUrlForTab = null;
     if (isPinned && !isBookmarkOnly && tab?.id) {
-        const stored = await Utils.getPinnedTabState(tab.id);
+        const stored = tab.pinnedUrl && tab.bookmarkId ? null : await Utils.getPinnedTabState(tab.id);
         pinnedUrlForTab = tab.pinnedUrl || stored?.pinnedUrl || tab.url;
         const bookmarkIdForTab = tab.bookmarkId || stored?.bookmarkId || null;
         tabElement.dataset.pinnedUrl = pinnedUrlForTab;
@@ -3460,23 +3463,10 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
             return tabElement.dataset.pinnedUrl || tab.pinnedUrl || stored?.pinnedUrl || tab.url || null;
         };
 
-        // IMPORTANT: always prefer the dataset URL (kept fresh by handleTabUpdate) over the captured `tab.url`
-        // to avoid stale comparisons after navigation.
-        const computeCurrentUrl = () => tabElement.dataset.url || tab.url || null;
-
-        const canBackToPinned = async () => {
-            const pinnedUrl = await computePinnedUrl();
-            return isAwayFromPin(computeCurrentUrl(), pinnedUrl);
-        };
-
-        const setBackButtonState = async () => {
-            const enabled = await canBackToPinned();
-            favicon.classList.toggle('pinned-back', enabled);
-            favicon.title = enabled ? 'Back to Pinned URL' : '';
-            urlChangedSlash.classList.toggle('visible', enabled);
-        };
-
-        await setBackButtonState();
+        const enabled = isAwayFromPin(tabElement.dataset.url || tab.url, pinnedUrlForTab);
+        favicon.classList.toggle('pinned-back', enabled);
+        favicon.title = enabled ? 'Back to Pinned URL' : '';
+        urlChangedSlash.classList.toggle('visible', enabled);
 
         favicon.addEventListener('click', async (e) => {
             if (isTabSelectionClick(e)) return;
@@ -3509,7 +3499,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
     });
 
     // --- Function to update display based on overrides ---
-    const updateDisplay = async () => {
+    const updateDisplay = override => {
         // For bookmark-only elements, just display the stored title
         if (isBookmarkOnly) {
             titleDisplay.textContent = tab.title || 'Bookmark'; // Use stored title
@@ -3519,8 +3509,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
             return;
         }
 
-        const overrides = await Utils.getTabNameOverrides();
-        renderLiveTabLabel(tabElement, tab, overrides[tab.id]);
+        renderLiveTabLabel(tabElement, tab, override);
 
         // Ensure correct elements are visible
         titleDisplay.style.display = 'inline'; // Or 'block' if needed
@@ -3565,7 +3554,7 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
                     const potentiallyUpdatedTab = await chrome.tabs.get(tab.id);
                     tab.title = potentiallyUpdatedTab.title;
                     tab.url = potentiallyUpdatedTab.url;
-                    await updateDisplay();
+                    updateDisplay((await Utils.getTabNameOverrides())[tab.id]);
                 });
             } catch (error) {
                 Logger.error("Error getting tab info or saving override:", error);
@@ -3588,16 +3577,18 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false) {
         });
     }
 
-    // --- Initial Display ---
-    await updateDisplay(); // Call initially to set the correct title/domain
-    // Rendering can await bookmark/title metadata. Read the live state at the
-    // end so an audio event during that work cannot leave a newly added row stale.
-    let audioTab = tab;
-    if (!isBookmarkOnly) {
+    if (liveRows && !isBookmarkOnly) {
+        liveRows.push({ tab, element: tabElement, updateDisplay });
+    } else if (isBookmarkOnly) {
+        updateDisplay();
+        updateTabAudioIndicator(tabElement, tab, { live: false });
+    } else {
+        // Individually inserted rows have no later full-window reconciliation.
+        updateDisplay((await Utils.getTabNameOverrides())[tab.id]);
+        let audioTab;
         try { audioTab = await tabAudioEvents.read(() => chrome.tabs.get(tab.id)); } catch { audioTab = null; }
+        updateTabAudioIndicator(tabElement, audioTab);
     }
-    updateTabAudioIndicator(tabElement, audioTab, { live: !isBookmarkOnly });
-
 
     // Handle mousedown events (left-click to open, middle-click to close)
     // Middle-click never deletes a favorite that has no live tab.

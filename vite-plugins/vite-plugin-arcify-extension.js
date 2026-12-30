@@ -75,6 +75,10 @@ function getExtensionOutput(isDev = false) {
     },
     chunkFileNames: isDev ? '[name].js' : 'assets/[name]-[hash].js',
     assetFileNames: (assetInfo) => {
+      // Share the HTML/CSS assets with the manifest and keep their stable URLs.
+      if (assetInfo.name === 'icon.png' || assetInfo.name === 'varela-round.ttf') {
+        return 'assets/[name][extname]';
+      }
       if (assetInfo.name?.endsWith('.css')) {
         return '[name][extname]';
       }
@@ -92,19 +96,15 @@ function getExtensionOutput(isDev = false) {
 function getExtensionPlugins({ isStore = false, calendar, diagnostics = false, outDir }) {
   // Manifest and runtime code load these by their original URLs.
   const staticFiles = [
-    'styles.css',
     'LICENSE',
     'NOTICE',
     'capture-picker.js',
-    'assets/archive-box.png',
     'assets/default_icon.png',
-    'assets/icon.png',
     ...(isStore ? [storeIcon] : []),
     'assets/icon-16.png',
     'assets/icon-24.png',
     'assets/icon-32.png',
     'assets/icon-48.png',
-    'assets/varela-round.ttf',
     'assets/varela-round-LICENSE.txt',
   ];
 
@@ -160,6 +160,8 @@ export function createArcifyConfig(options = {}) {
         output: getExtensionOutput(isDev)
       },
       target: 'es2020',
+      // All supported Chrome versions preload modules natively.
+      modulePreload: { polyfill: false },
       minify: !isDev,
       sourcemap: isDev
     },

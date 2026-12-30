@@ -139,6 +139,29 @@ test('native queries run on demand, with explicit history bounds, and never pers
     assert.ok(calls.some(call => call[0] === 'bookmarks' && call[1] === 'Project'));
 });
 
+test('each search ranks enriched tab titles and uses the first current space for each tab', async () => {
+    const first = { name: 'First', temporaryTabs: [1] };
+    const second = { name: 'Second', spaceBookmarks: [1, 2] };
+    const spaces = [first, second];
+    const api = {
+        tabs: { query: async () => [
+            tab(1, 'https://docs.test/notes#current', 'Home'),
+            tab(2, 'https://docs.test/plans', 'Project plans'),
+            tab(3, 'https://docs.test/other', 'Other project', 2),
+        ] },
+        bookmarks: { search: async () => [{ id: 'saved', url: 'https://docs.test/notes#saved', title: 'Project' }] },
+        history: { search: async () => [] },
+        runtime: { sendMessage: async () => ({ success: true, spaces }) },
+    };
+    const { results } = await searchBrowser('project', context, api);
+    assert.deepEqual(results.map(item => [item.tabId, item.title, item.context]), [
+        [1, 'Project', 'First'], [2, 'Project plans', 'Second'], [3, 'Other project', 'Other window'],
+    ]);
+    assert.equal(results[0].url, 'https://docs.test/notes#current');
+    first.temporaryTabs = [];
+    assert.equal((await searchBrowser('project', context, api)).results[0].context, 'Second');
+});
+
 test('short hyphen prefixes keep native history matches and add only literal title or URL completions', async () => {
     const native = { id: 'native', title: 'Atlas / P', url: 'https://history.test/guide' };
     const inTitle = { id: 'title', title: 'ATLAS-Public', url: 'https://history.test/handbook' };
