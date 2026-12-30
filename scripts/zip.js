@@ -2,15 +2,15 @@ import archiver from 'archiver';
 import fs from 'fs-extra';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { storeArchive, storeBuildDirectory } from './fork/chrome-web-store-build.js';
+import { storeBuildFromArgs } from './fork/chrome-web-store-build.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function createZip() {
-  const isStore = process.argv.includes('--chrome-web-store');
-  const distDirectory = isStore ? storeBuildDirectory : 'dist';
-  const zipFilename = isStore ? storeArchive : 'prismarc-extension.zip';
+  const target = storeBuildFromArgs(process.argv.slice(2));
+  const distDirectory = target?.directory ?? 'dist';
+  const zipFilename = target?.archive ?? 'prismarc-extension.zip';
   const distPath = path.resolve(__dirname, '..', distDirectory);
   const zipPath = path.resolve(__dirname, '..', zipFilename);
   

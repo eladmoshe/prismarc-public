@@ -1,7 +1,7 @@
 import globals from 'globals';
 
 export default [
-  { ignores: ['dist/**', 'dist-dev/**', 'coverage/**'] },
+  { ignores: ['dist/**', 'dist-dev/**', 'coverage/**', 'scripts/fork/calendar-service/.wrangler/**'] },
   {
     files: ['*.js', 'public/*.js', 'scripts/**/*.js', 'vite-plugins/*.js', 'tests/**/*.js'],
     languageOptions: {
@@ -12,6 +12,8 @@ export default [
         __PRISMARC_CALENDAR_CLIENT_ID__: 'readonly',
         __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__: 'readonly',
         __PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__: 'readonly',
+        __PRISMARC_ROOM_ENDPOINT__: 'readonly',
+        __PRISMARC_ROOM_RESOURCE_SHA256__: 'readonly',
         __PRISMARC_DEVELOPER_DIAGNOSTICS__: 'readonly',
         __PRISMARC_INCLUDE_CALENDAR__: 'readonly',
       },

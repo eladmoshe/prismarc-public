@@ -44,7 +44,9 @@ test('OAuth response validates destination, state, format, scope and expiry', ()
         token, expiresAt: 3600100
     });
     assert.equal(parseCalendarAuthResponse(`${callback}#${fragment({ expires_in: '7200' })}`, callback, state, 0).expiresAt, 3600000);
+    assert.equal(parseCalendarAuthResponse(`${callback}#${fragment({ scope: `  ${CALENDAR_AUTH_SCOPES}  ` })}`, callback, state).token, token);
     for (const result of [
+        `${callback}#${fragment()}&scope=other`,
         `https://example.test/google-calendar#${fragment()}`,
         `${callback}/other#${fragment()}`, `${callback}?${fragment()}`,
         `${callback}?unexpected=true#${fragment()}`,

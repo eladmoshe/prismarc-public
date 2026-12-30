@@ -1,7 +1,7 @@
 import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_AUTH_SCOPES,
     CALENDAR_CLIENT_KEY, CALENDAR_HIDE_TITLES_KEY, CALENDAR_MISSING_ROOM_DOMAIN_SHA256, CALENDAR_PREVIEW_CACHE_KEY,
     CALENDAR_READ_SCOPE, CALENDAR_REVOKE_ENDPOINT, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY,
-    CALENDAR_STATE_LOCK, calendarEventPreferences, calendarRoomFinderEmail, isCalendarClientId, newCalendarCacheRevision } from './calendar-config.js';
+    CALENDAR_STATE_LOCK, ROOM_ENDPOINT, ROOM_RESOURCE_HASH, calendarEventPreferences, calendarRoomFinderEmail, isCalendarClientId, newCalendarCacheRevision } from './calendar-config.js';
 
 import { inviteRoomFinder, readCalendarJson, respondToCalendarEvent } from './calendar-events.js';
 
@@ -17,13 +17,14 @@ export function calendarRedirectUrl(extensionId) {
     return `https://${extensionId}.chromiumapp.org/${CALLBACK_PATH}`;
 }
 
-export function createCalendarAuthUrl(clientId, redirectUrl, state, subject, { requestEmail = false, interactive = !subject, edit = false } = {}) {
+export function createCalendarAuthUrl(clientId, redirectUrl, state, subject, { requestEmail = false, interactive = !subject, edit = false, nonce } = {}) {
     if (edit && !validSubject(subject)) throw new Error('Missing Calendar account.');
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     url.search = new URLSearchParams({
         client_id: clientId,
         redirect_uri: redirectUrl,
-        response_type: 'token',
+        response_type: nonce ? 'id_token token' : 'token',
+        ...(nonce && { nonce }),
         scope: edit ? `openid ${OWNED_EVENTS_SCOPE}` : requestEmail ? `${CALENDAR_AUTH_SCOPES} email` : CALENDAR_AUTH_SCOPES,
         state,
         ...(edit ? { login_hint: subject } : subject ? { prompt: interactive ? 'consent' : 'none', login_hint: subject } : { prompt: 'select_account' })
@@ -44,7 +45,9 @@ export function parseCalendarAuthResponse(responseUrl, expectedUrl, expectedStat
     if (requestedEmail && ['access_denied', 'consent_required', 'interaction_required', 'invalid_scope'].includes(params.get('error'))) {
         throw new CalendarConsentError('Invalid Calendar sign-in response.');
     }
-    const scopes = params.get('scope')?.split(/\s+/) ?? [];
+    // Do not combine grants. Extra authority, including edit access on a read, fails closed.
+    if (params.getAll('scope').length !== 1) throw new Error('Invalid Calendar sign-in response.');
+    const scopes = params.get('scope')?.trim().split(/\s+/) ?? [];
     // Google can return both names for the same optional email grant.
     const grantedEmailAliases = requestedEmail ? ['email', GOOGLE_EMAIL_SCOPE].filter(alias => scopes.includes(alias)) : [];
     const token = params.get('access_token');
@@ -79,9 +82,41 @@ export async function calendarEmailMatchesDomain(identity, expectedHash) {
     if (verified !== true || !expectedHash || typeof email !== 'string' || email.length > 254) return false;
     const domain = /^[^@\s]+@([a-z0-9.-]+)$/i.exec(email)?.[1];
     if (!domain) return false;
-    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(domain.toLowerCase()));
-    const hash = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
-    return hash === expectedHash;
+    if (ROOM_ENDPOINT && (typeof identity.hd !== 'string' || identity.hd.toLowerCase() !== domain.toLowerCase())) return false;
+    return await digest(domain.toLowerCase()) === expectedHash;
+}
+
+async function digest(value) {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Bind an authenticated service response to this build's one approved recipient.
+// Recheck on session reads too. Never take a destination from event data.
+async function pinnedResource(value) {
+    if (typeof value !== 'string' || !/^[a-z0-9._+-]{1,200}@resource\.calendar\.google\.com$/.test(value)) return '';
+    return await digest(value) === ROOM_RESOURCE_HASH ? value : '';
+}
+
+async function fetchRoomResource(responseUrl, nonce, subject, accessToken, signal) {
+    const params = new URLSearchParams(new URL(responseUrl).hash.slice(1));
+    const proof = params.get('id_token');
+    if (params.getAll('id_token').length !== 1 || proof === accessToken || proof.length > 8192 ||
+        !/^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$/.test(proof)) return '';
+    try {
+        const timeout = AbortSignal.timeout(4000);
+        const response = await fetch(ROOM_ENDPOINT, {
+            method: 'POST', headers: { Authorization: `Bearer ${proof}` }, credentials: 'omit', redirect: 'error',
+            referrerPolicy: 'no-referrer', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+        });
+        if (!response.ok) return '';
+        const result = await readCalendarJson(response, 1024);
+        if (result?.subject === subject && result.nonce === nonce) return await pinnedResource(result.resource);
+    } catch {
+        signal?.throwIfAborted();
+        // A room service outage must not block the general Calendar preview.
+    }
+    return '';
 }
 
 async function rememberedAccount(clientId) {
@@ -110,7 +145,8 @@ export async function readCalendarPreviewScope() {
         matchingAccount(clientId, local[CALENDAR_ACCOUNT_KEY]), false) : null;
     return {
         clientId, session, cache: memory[CALENDAR_PREVIEW_CACHE_KEY],
-        preferences: { ...calendarEventPreferences(local), missingRoomEligible: session?.missingRoomEligible === true }
+        preferences: { ...calendarEventPreferences(local), missingRoomEligible: session?.missingRoomEligible === true,
+            ...(ROOM_ENDPOINT && { roomResource: session?.roomResource || '' }) }
     };
 }
 
@@ -125,6 +161,12 @@ async function verifyCalendarSession(clientId, stored, account, waitForPermissio
         const expired = waitForPermissionCleanup ? await cleanup : session && { id: session.id, clientId, expiresAt: 0 };
         if (!waitForPermissionCleanup) cleanup.catch(() => {});
         return expired?.clientId === clientId ? expired : null;
+    }
+    if (ROOM_ENDPOINT && session) {
+        const resource = session.missingRoomEligible === true && session.accountId && account?.emailGranted === true
+            ? await pinnedResource(session.roomResource) : '';
+        session.roomResource = resource;
+        session.missingRoomEligible = Boolean(resource);
     }
     return {
         ...(session || { clientId, id: account.id, accountId: account.id, expiresAt: 0 }),
@@ -146,9 +188,10 @@ async function authorize(clientId, account, signal, {
     const redirectUrl = chrome.identity.getRedirectURL(CALLBACK_PATH);
     if (redirectUrl !== calendarRedirectUrl(chrome.runtime.id)) throw new Error('Unexpected Calendar sign-in redirect.');
     const state = crypto.randomUUID();
+    const nonce = ROOM_ENDPOINT && requestEmail && !edit ? crypto.randomUUID() : undefined;
     signal?.throwIfAborted();
     const responseUrl = await chrome.identity.launchWebAuthFlow({
-        url: createCalendarAuthUrl(clientId, redirectUrl, state, account?.subject, { requestEmail, interactive, edit }),
+        url: createCalendarAuthUrl(clientId, redirectUrl, state, account?.subject, { requestEmail, interactive, edit, nonce }),
         interactive,
         ...(!interactive && { abortOnLoadForNonInteractive: false, timeoutMsForNonInteractive: 10000 })
     });
@@ -165,11 +208,15 @@ async function authorize(clientId, account, signal, {
     const identity = await readCalendarJson(response, 8192);
     const sub = identity?.sub;
     if (!validSubject(sub) || (account && account.subject !== sub)) throw new Error('Calendar account did not match.');
-    const missingRoomEligible = emailGranted &&
-        await calendarEmailMatchesDomain(identity, CALENDAR_MISSING_ROOM_DOMAIN_SHA256);
+    const eligible = emailGranted && await calendarEmailMatchesDomain(identity, CALENDAR_MISSING_ROOM_DOMAIN_SHA256);
+    const resource = eligible && nonce && await fetchRoomResource(responseUrl, nonce, sub, session.token, signal);
+    signal?.throwIfAborted();
+    const missingRoomEligible = eligible && (!ROOM_ENDPOINT || Boolean(resource));
     return {
         session: { clientId, id: state, ...session, accountId: account?.id || state,
-            ...(missingRoomEligible && { missingRoomEligible }) },
+            ...(missingRoomEligible && { missingRoomEligible }),
+            ...(resource && { roomResource: resource }),
+            ...(eligible && ROOM_ENDPOINT && !resource && { roomUnavailable: true }) },
         subject: sub,
         emailGranted
     };
@@ -180,11 +227,11 @@ async function editAccount({ sessionId, room, rsvp }, afterConsent = false) {
     const { clientId, session, preferences } = await readCalendarPreviewScope();
     if (!session?.accountId || session.id !== sessionId || session.needsReconnect || preferences.hideTitles ||
         (rsvp === 'declined' && !preferences.showDeclined) ||
-        (room && (!calendarRoomFinderEmail() || !preferences.missingRoomEligible)) ||
-        (!afterConsent && (!session.token || session.expiresAt <= Date.now()))) throw new Error('Refresh Calendar.');
+        (room && (!(preferences.roomResource || calendarRoomFinderEmail()) || !preferences.missingRoomEligible)) ||
+        ((!afterConsent || room) && (!session.token || session.expiresAt <= Date.now()))) throw new Error('Refresh Calendar.');
     const account = await rememberedAccount(clientId);
     if (account?.id !== session.accountId) throw new Error('Refresh Calendar.');
-    return account;
+    return room ? { ...account, roomResource: preferences.roomResource || calendarRoomFinderEmail() } : account;
 }
 
 export function respondToCalendarInvitation(event, sessionId, responseStatus) {
@@ -208,6 +255,7 @@ function editCalendarEvent(event, sessionId, edit) {
         const checkAccount = async () => {
             const current = await editAccount(target, true);
             if (current.id !== account.id || current.clientId !== account.clientId || current.subject !== account.subject ||
+                current.roomResource !== account.roomResource ||
                 session.expiresAt <= Date.now()) throw new Error('Refresh Calendar.');
         };
         await navigator.locks.request(CALENDAR_STATE_LOCK, checkAccount);
@@ -217,7 +265,7 @@ function editCalendarEvent(event, sessionId, edit) {
             // from publishing while the conditional write is in flight.
             await chrome.storage.session.set({ [CALENDAR_PREVIEW_CACHE_KEY]: newCalendarCacheRevision() });
             await write();
-        }));
+        }), account.roomResource);
     });
 }
 

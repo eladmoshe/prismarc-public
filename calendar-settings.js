@@ -185,7 +185,10 @@ async function load(focus = false) {
         if (request !== updating) return;
         if (session) show(session.accountId || (session.token && session.expiresAt > Date.now()) ? 'connected' : 'expired', focus);
         else show(client ? 'ready' : 'copy', focus);
-        roomWarningsSetup.hidden = !(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && session?.accountId && !session.roomWarningsEmailGranted);
+        roomWarningsSetup.hidden = !(CALENDAR_MISSING_ROOM_DOMAIN_SHA256 && session?.accountId &&
+            (!session.roomWarningsEmailGranted || session.roomUnavailable));
+        verifyRoomWarnings.textContent = session?.roomUnavailable ? 'Retry Room Finder' : 'Verify email for room warnings';
+        if (session?.roomUnavailable) status.textContent = 'Room Finder is unavailable. Your calendar still works.';
     } catch {
         if (request === updating) show('error', focus);
     }
@@ -280,7 +283,7 @@ verifyRoomWarnings.addEventListener('click', () => runAction(async () => {
     const session = client && await getCalendarSession(client);
     const verified = session?.accountId && await verifyCalendarRoomWarnings(client, session.accountId);
     await load(true);
-    status.textContent = verified ? 'Email access updated. Reopen the Calendar preview to refresh.' : 'Google did not grant email access.';
+    if (!status.textContent) status.textContent = verified ? 'Email access updated. Reopen the Calendar preview to refresh.' : 'Google did not grant email access.';
 }));
 
 chrome.storage.onChanged.addListener((changes, area) => {

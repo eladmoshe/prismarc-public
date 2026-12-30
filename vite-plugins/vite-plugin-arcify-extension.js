@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import fs from 'fs-extra';
 import { isCalendarClientId } from '../calendar-config.js';
 import { developerDiagnosticsEnabled, localManifest } from '../scripts/fork/developer-build.js';
-import { storeBuildDirectory, storeIcon, storeManifest } from '../scripts/fork/chrome-web-store-build.js';
+import { calendarCandidate, storeBuild, storeCalendarConfig, storeIcon, storeManifest } from '../scripts/fork/chrome-web-store-build.js';
 
 function calendarBuildClientId() {
   const file = resolve(process.cwd(), 'calendar-oauth-client.local');
@@ -40,12 +40,12 @@ function calendarRoomFinderEmail(diagnostics) {
 /**
  * Get shared input configuration for PrismArc
  */
-function getExtensionInputs(isStore) {
+function getExtensionInputs(includeCalendar) {
   return {
     sidebar: resolve(process.cwd(), 'sidebar.html'),
     'tutorial-practice': resolve(process.cwd(), 'tutorial-practice.html'),
     options: resolve(process.cwd(), 'options.html'),
-    ...(!isStore && { 'calendar-settings': resolve(process.cwd(), 'calendar-settings.html') }),
+    ...(includeCalendar && { 'calendar-settings': resolve(process.cwd(), 'calendar-settings.html') }),
     'installation-onboarding': resolve(process.cwd(), 'installation-onboarding.html'),
     background: resolve(process.cwd(), 'background.js'),
     'sidebar-script': resolve(process.cwd(), 'sidebar.js'),
@@ -89,7 +89,7 @@ function getExtensionOutput(isDev = false) {
 /**
  * Get PrismArc build plugins
  */
-function getExtensionPlugins({ isStore = false, diagnostics = false, outDir }) {
+function getExtensionPlugins({ isStore = false, calendar, diagnostics = false, outDir }) {
   // Manifest and runtime code load these by their original URLs.
   const staticFiles = [
     'styles.css',
@@ -116,13 +116,13 @@ function getExtensionPlugins({ isStore = false, diagnostics = false, outDir }) {
       transformIndexHtml: {
         order: 'pre',
         handler(html) {
-          return isStore ? html.replace(/^\s*<link rel="stylesheet" href="calendar-preview\.css">$/m, '') : html;
+          return isStore && !calendar ? html.replace(/^\s*<link rel="stylesheet" href="calendar-preview\.css">$/m, '') : html;
         },
       },
       writeBundle: async () => {
         const manifestPath = resolve(outDir, 'manifest.json');
         const source = await fs.readJson('manifest.json');
-        const manifest = fs.writeJson(manifestPath, isStore ? storeManifest(source) : localManifest(source, diagnostics), { spaces: 2 });
+        const manifest = fs.writeJson(manifestPath, isStore ? storeManifest(source, calendar) : localManifest(source, diagnostics), { spaces: 2 });
         await Promise.all([manifest, ...staticFiles.map(file => fs.copy(file, resolve(outDir, file)))]);
         console.log(`✅ PrismArc extension built to ${outDir}/`);
       }
@@ -134,31 +134,36 @@ function getExtensionPlugins({ isStore = false, diagnostics = false, outDir }) {
  * Create complete Vite configuration for PrismArc
  */
 export function createArcifyConfig(options = {}) {
-  const { isDev = false, isStore = false } = options;
+  const { isDev = false, isCalendarCandidate = false } = options;
+  const isStore = isCalendarCandidate || options.isStore === true;
+  const includeCalendar = !isStore || isCalendarCandidate;
+  const calendar = isCalendarCandidate ? storeCalendarConfig() : null;
   const diagnostics = !isStore && developerDiagnosticsEnabled();
-  const roomDomain = isStore ? '' : calendarMissingRoomDomainHash();
-  const outDir = isStore ? storeBuildDirectory : isDev ? 'dist-dev' : 'dist';
+  const roomDomain = isStore ? calendar?.domainDigest ?? '' : calendarMissingRoomDomainHash();
+  const outDir = isCalendarCandidate ? calendarCandidate.directory : isStore ? storeBuild.directory : isDev ? 'dist-dev' : 'dist';
 
   const config = {
     define: {
       __PRISMARC_DEVELOPER_DIAGNOSTICS__: diagnostics,
-      __PRISMARC_INCLUDE_CALENDAR__: !isStore,
-      __PRISMARC_CALENDAR_CLIENT_ID__: JSON.stringify(isStore ? '' : calendarBuildClientId()),
+      __PRISMARC_INCLUDE_CALENDAR__: includeCalendar,
+      __PRISMARC_CALENDAR_CLIENT_ID__: JSON.stringify(isStore ? calendar?.clientId ?? '' : calendarBuildClientId()),
       __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__: JSON.stringify(roomDomain),
-      __PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__: JSON.stringify(roomDomain ? calendarRoomFinderEmail(diagnostics) : ''),
+      __PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__: JSON.stringify(!isStore && roomDomain ? calendarRoomFinderEmail(diagnostics) : ''),
+      __PRISMARC_ROOM_ENDPOINT__: JSON.stringify(calendar?.endpoint ?? ''),
+      __PRISMARC_ROOM_RESOURCE_SHA256__: JSON.stringify(calendar?.resourceDigest ?? ''),
     },
     build: {
       outDir,
       emptyOutDir: true,
       rollupOptions: {
-        input: getExtensionInputs(isStore),
+        input: getExtensionInputs(includeCalendar),
         output: getExtensionOutput(isDev)
       },
       target: 'es2020',
       minify: !isDev,
       sourcemap: isDev
     },
-    plugins: getExtensionPlugins({ isStore, diagnostics, outDir }),
+    plugins: getExtensionPlugins({ isStore, calendar, diagnostics, outDir }),
     server: {
       port: 3000,
       open: false,

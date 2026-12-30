@@ -165,8 +165,7 @@ function canInviteRoom(event) {
         (event.guestsCanModify === true || event.guestsCanInviteOthers !== false);
 }
 
-function roomWarning(event) {
-    const roomFinderEmail = calendarRoomFinderEmail();
+function roomWarning(event, roomFinderEmail) {
     if ((event.eventType && event.eventType !== 'default') ||
         (typeof event.summary === 'string' && LAUNCH_WORD.test(event.summary)) ||
         event.attendeesOmitted === true || ownAttendee(event)?.responseStatus === 'declined') return;
@@ -358,9 +357,8 @@ export async function respondToCalendarEvent(token, event, responseStatus, withW
     });
 }
 
-export async function inviteRoomFinder(token, event, withWrite) {
+export async function inviteRoomFinder(token, event, withWrite, email = calendarRoomFinderEmail()) {
     // Never take the recipient from an event, page, or stored schedule.
-    const email = calendarRoomFinderEmail();
     if (!email || event.missingRoom !== true || event.canAddRoomFinder !== true || event.roomFinder) {
         throw new CalendarAccessError('changed');
     }
@@ -372,7 +370,7 @@ export async function inviteRoomFinder(token, event, withWrite) {
         prepare(current) {
             // PATCH replaces arrays. Preserve every writable attendee field and
             // refuse incomplete lists, including group expansion in progress.
-            if (!roomWarning(current)?.canAddRoomFinder ||
+            if (!roomWarning(current, email)?.canAddRoomFinder ||
                 !current.attendees.every(guest => validGuest(guest) && !guest.asyncOperation)) {
                 throw new CalendarAccessError('changed');
             }
@@ -387,7 +385,7 @@ export async function inviteRoomFinder(token, event, withWrite) {
 }
 
 export async function listCalendarEvents(token, day, signal, {
-    hideTitles = false, showDeclined = true, missingRoomEligible = false
+    hideTitles = false, showDeclined = true, missingRoomEligible = false, roomResource = calendarRoomFinderEmail()
 } = {}) {
     const url = new URL(CALENDAR_EVENTS_ENDPOINT);
     const fields = ['eventType', 'start(date,dateTime)', 'end(date,dateTime)', 'status'];
@@ -395,7 +393,7 @@ export async function listCalendarEvents(token, day, signal, {
         'workingLocationProperties(type,officeLocation(label),customLocation(label))', 'recurringEventId', 'created',
         'id', 'etag', 'organizer(self)');
     const roomWarnings = missingRoomEligible === true && !hideTitles;
-    if (roomWarnings && calendarRoomFinderEmail()) fields.push('attendees(self,responseStatus,resource,email)',
+    if (roomWarnings && roomResource) fields.push('attendees(self,responseStatus,resource,email)',
         'attendeesOmitted', 'locked', 'privateCopy', 'guestsCanModify', 'guestsCanInviteOthers', 'guestsCanSeeOtherGuests');
     else if (roomWarnings) fields.push('attendees(self,responseStatus,resource)', 'attendeesOmitted');
     else if (!hideTitles || !showDeclined) fields.push('attendees(self,responseStatus)');
@@ -443,7 +441,7 @@ export async function listCalendarEvents(token, day, signal, {
             if (event) {
                 events.push(event);
                 if (roomWarnings && (event.allDay || event.end > event.start)) {
-                    const warning = roomWarning(item);
+                    const warning = roomWarning(item, roomResource);
                     if (warning) roomWarningCandidates.push({ event, warning });
                 }
             }

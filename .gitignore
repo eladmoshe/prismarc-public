@@ -5,6 +5,7 @@ node_modules/
 dist/
 dist-dev/
 dist-store/
+dist-store-calendar/
 *.zip
 
 # System files

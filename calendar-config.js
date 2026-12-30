@@ -18,7 +18,11 @@ export const BUNDLED_CALENDAR_CLIENT_ID = typeof __PRISMARC_CALENDAR_CLIENT_ID__
 export const CALENDAR_MISSING_ROOM_DOMAIN_SHA256 = typeof __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__ === 'string'
     ? __PRISMARC_CALENDAR_MISSING_ROOM_DOMAIN_SHA256__
     : '';
-export const CALENDAR_ROOM_WARNINGS_DISCLOSURE = 'Room warnings use optional access to your verified Google email to check eligibility on this device. PrismArc does not save the address.';
+export const ROOM_ENDPOINT = typeof __PRISMARC_ROOM_ENDPOINT__ === 'string' ? __PRISMARC_ROOM_ENDPOINT__ : '';
+export const ROOM_RESOURCE_HASH = typeof __PRISMARC_ROOM_RESOURCE_SHA256__ === 'string' ? __PRISMARC_ROOM_RESOURCE_SHA256__ : '';
+export const CALENDAR_ROOM_WARNINGS_DISCLOSURE = ROOM_ENDPOINT
+    ? 'Optional email access checks your Workspace. For eligible accounts only, PrismArc sends a Google ID token containing your email to its Room Finder service at sign-in and renewal. No events or Calendar access tokens are shared.'
+    : 'Room warnings use optional access to your verified Google email to check eligibility on this device. PrismArc does not save the address.';
 
 export function calendarRoomFinderEmail() {
     return typeof __PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__ === 'string' ? __PRISMARC_CALENDAR_ROOM_FINDER_EMAIL__ : '';
