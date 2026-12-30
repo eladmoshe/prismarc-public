@@ -7,7 +7,7 @@ import { CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT_KEY, CALENDAR_CLIENT_KEY, C
     CALENDAR_PREVIEW_CACHE_KEY, CALENDAR_SHOW_DECLINED_KEY, calendarFavoriteUrl, getCalendarDefaultColor, getCalendarEventPreferences,
     readCalendarMetrics, readCalendarOpenTraces, saveCalendarEventPreference } from '../../calendar-config.js';
 import { CalendarPreview } from '../../calendar-preview.js';
-import { HOUR, acceptCalendarEvent, inviteRoomFinder, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
+import { HOUR, respondToCalendarEvent, inviteRoomFinder, getCurrentWorkingLocation, getDayWorkingLocation, getLocalCalendarDay, listCalendarEvents, placeCalendarEvents } from '../../calendar-events.js';
 
 const callback = calendarRedirectUrl('abcdefghijklmnopabcdefghijklmnop');
 const state = 'local-fixture-state';
@@ -220,15 +220,18 @@ test('Only visible invitations expose the self response and actionable instance 
     const read = async hideTitles => (await listCalendarEvents(token, day, new AbortController().signal, { hideTitles })).events;
     const base = { allDay: true, title: 'Invitation' };
     assert.deepEqual(await read(false), [
-        ...['needsAction', 'tentative', 'declined'].map(rsvp => ({ ...base, ...instance, rsvp })),
-        { ...base, rsvp: 'accepted' }, base, base, base, base,
+        ...['needsAction', 'tentative', 'declined', 'accepted'].map(rsvp => ({ ...base, ...instance, rsvp })),
+        base, base, base, base,
         { ...base, rsvp: 'needsAction' }, { ...base, rsvp: 'needsAction' }
     ]);
     assert.deepEqual(await read(true), rows.map(() => ({ allDay: true, title: 'Busy' })));
 });
 
-test('Accept sends only the verified self response for the selected occurrence under the write guard', async t => {
-    const event = { id: 'instance_20261118T093000Z', etag: '"123"', rsvp: 'tentative' };
+for (const [rsvp, responseStatus] of [
+    ['needsAction', 'accepted'], ['tentative', 'accepted'], ['declined', 'accepted'],
+    ['needsAction', 'declined'], ['tentative', 'declined'], ['accepted', 'declined']
+]) test(`RSVP ${rsvp} → ${responseStatus} changes only the verified self response for the selected occurrence`, async t => {
+    const event = { id: 'instance_20261118T093000Z', etag: '"123"', rsvp };
     const email = 'guest@example.test';
     const calls = [];
     t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -250,10 +253,10 @@ test('Accept sends only the verified self response for the selected occurrence u
         assert.equal(url.searchParams.get('fields'), 'id,attendees(self,responseStatus)');
         assert.equal(options.headers['If-Match'], event.etag);
         assert.equal(options.headers['Content-Type'], 'application/json');
-        assert.deepEqual(JSON.parse(options.body), { attendeesOmitted: true, attendees: [{ email, responseStatus: 'accepted', comment: 'Note', additionalGuests: 1, optional: true }] });
-        return Response.json({ id: event.id, attendees: [{ self: true, responseStatus: 'accepted' }] });
+        assert.deepEqual(JSON.parse(options.body), { attendeesOmitted: true, attendees: [{ email, responseStatus, comment: 'Note', additionalGuests: 1, optional: true }] });
+        return Response.json({ id: event.id, attendees: [{ self: true, responseStatus }] });
     });
-    await acceptCalendarEvent(token, event, async write => {
+    await respondToCalendarEvent(token, event, responseStatus, async write => {
         calls.push('guard');
         await write();
         calls.push('done');
@@ -261,7 +264,7 @@ test('Accept sends only the verified self response for the selected occurrence u
     assert.deepEqual(calls, ['GET', 'guard', 'PATCH', 'done']);
 });
 
-test('Accept rejects unsafe targets, changed invitations, revoked access and unconfirmed writes without retry', async t => {
+for (const responseStatus of ['accepted', 'declined']) test(`RSVP ${responseStatus} rejects unsafe targets, stale invitations and unconfirmed writes without retry`, async t => {
     const event = { id: 'invitation', etag: '"123"', rsvp: 'needsAction' };
     const attendee = { self: true, email: 'guest@example.test', responseStatus: event.rsvp };
     const valid = { id: event.id, etag: event.etag, attendees: [attendee] };
@@ -273,9 +276,12 @@ test('Accept rejects unsafe targets, changed invitations, revoked access and unc
         writes++;
         return result;
     });
-    const accept = (changes, guard = write => write()) => acceptCalendarEvent(token, { ...event, ...changes }, guard);
-    for (const changes of [{ id: '..' }, { id: 'bad?path' }, { etag: '*' }, { etag: '"123", "456"' }, { rsvp: 'accepted' }]) {
-        await assert.rejects(accept(changes), { code: 'changed' });
+    const respond = (changes, guard = write => write()) => respondToCalendarEvent(token, { ...event, ...changes }, responseStatus, guard);
+    for (const changes of [{ id: '..' }, { id: 'bad?path' }, { etag: '*' }, { etag: '"123", "456"' }, { rsvp: responseStatus }, { rsvp: 'unknown' }]) {
+        await assert.rejects(respond(changes), { code: 'changed' });
+    }
+    for (const invalid of ['needsAction', 'tentative', undefined]) {
+        await assert.rejects(respondToCalendarEvent(token, event, invalid, write => write()), { code: 'changed' });
     }
     assert.equal(fetch.mock.callCount(), 0);
     for (const changes of [
@@ -284,16 +290,18 @@ test('Accept rejects unsafe targets, changed invitations, revoked access and unc
         { attendees: [attendee, attendee] }, { attendees: [{ ...attendee, responseStatus: 'accepted' }] }
     ]) {
         current = { ...valid, ...changes };
-        await assert.rejects(accept(), { code: 'changed' });
+        await assert.rejects(respond(), { code: 'changed' });
     }
     current = valid;
-    await assert.rejects(accept({}, () => { throw new Error('Disconnected'); }), /Disconnected/);
+    await assert.rejects(respond({}, () => { throw new Error('Disconnected'); }), /Disconnected/);
     assert.equal(writes, 0);
     result = new Response(null, { status: 412 });
-    await assert.rejects(accept(), { code: 'changed' });
-    result = Response.json({ id: event.id, attendees: [{ responseStatus: 'accepted' }] });
-    await assert.rejects(accept(), { code: 'unavailable' });
-    assert.equal(writes, 2);
+    await assert.rejects(respond(), { code: 'changed' });
+    result = Response.json({ id: event.id, attendees: [{ responseStatus }] });
+    await assert.rejects(respond(), { code: 'unavailable' });
+    result = Response.json({ id: event.id, attendees: [{ self: true, responseStatus: responseStatus === 'declined' ? 'accepted' : 'declined' }] });
+    await assert.rejects(respond(), { code: 'unavailable' });
+    assert.equal(writes, 3);
 });
 
 test('Only direct Zoom meetings survive projection, with video preferred over location', async t => {
@@ -524,10 +532,10 @@ test('Office room status follows resource responses across refreshes without cac
     assert.deepEqual(await read([], { locked: true }), { ...base, missingRoom: true });
     // A partial organizer(self) projection can leave only our attendee record on an invitation.
     assert.deepEqual(await read([], { organizer: undefined, attendees: [self] }), { ...missing, rsvp: 'accepted' });
-    assert.deepEqual(await read([], { organizer: undefined, attendees: [self, finder] }), { ...base, rsvp: 'accepted', roomFinder: true });
+    assert.deepEqual(await read([], { organizer: undefined, attendees: [self, finder] }), { ...base, ...instance, rsvp: 'accepted', roomFinder: true });
     assert.deepEqual(await read([], { attendees: [self] }), base);
-    assert.deepEqual(await read([], { organizer: {}, guestsCanInviteOthers: false }), { ...base, missingRoom: true, rsvp: 'accepted' });
-    assert.deepEqual(await read([], { organizer: {}, guestsCanSeeOtherGuests: false }), { ...base, missingRoom: true, rsvp: 'accepted' });
+    assert.deepEqual(await read([], { organizer: {}, guestsCanInviteOthers: false }), { ...base, ...instance, missingRoom: true, rsvp: 'accepted' });
+    assert.deepEqual(await read([], { organizer: {}, guestsCanSeeOtherGuests: false }), { ...base, ...instance, missingRoom: true, rsvp: 'accepted' });
     partial = true;
     assert.deepEqual(await read([finder]), base);
 });
@@ -1646,8 +1654,8 @@ test('Remember only the verified account, silently renew it, and reject mismatch
     assert.equal(permission.mock.callCount(), 1);
 });
 
-test('Accept requires a separate verified owned-events grant and a matching visible session through dispatch', async t => {
-    const { acceptCalendarInvitation } = await import('../../calendar-auth.js');
+for (const responseStatus of ['accepted', 'declined']) test(`RSVP ${responseStatus} requires a separate verified grant and matching visible session through dispatch`, async t => {
+    const { respondToCalendarInvitation } = await import('../../calendar-auth.js');
     const account = { clientId, id: 'account', subject: 'chosen-subject' };
     const session = { clientId, id: 'read-session', accountId: account.id, token, expiresAt: Date.now() + HOUR };
     const local = { [CALENDAR_CLIENT_KEY]: clientId, [CALENDAR_ACCOUNT_KEY]: account };
@@ -1682,29 +1690,37 @@ test('Accept requires a separate verified owned-events grant and a matching visi
         if (options.method === 'PATCH') {
             writes++;
             assert.notEqual(memory[CALENDAR_PREVIEW_CACHE_KEY].revision, 'before');
-            return Response.json({ id: event.id, attendees: [{ self: true, responseStatus: 'accepted' }] });
+            assert.equal(JSON.parse(options.body).attendees[0].responseStatus, responseStatus);
+            return Response.json({ id: event.id, attendees: [{ self: true, responseStatus }] });
         }
         onRead?.();
         return Response.json({ ...event, status: 'confirmed', attendees: [
             { self: true, email: 'me@example.test', responseStatus: event.rsvp }
         ] });
     });
-    const accept = () => acceptCalendarInvitation(event, session.id);
-    await assert.rejects(acceptCalendarInvitation(event, 'old-session'), /Refresh/);
-    await assert.rejects(accept(), /Invalid Calendar sign-in/);
+    const respond = () => respondToCalendarInvitation(event, session.id, responseStatus);
+    await assert.rejects(respondToCalendarInvitation(event, 'old-session', responseStatus), /Refresh/);
+    await assert.rejects(respond(), /Invalid Calendar sign-in/);
     granted = scope;
     subject = 'different';
-    await assert.rejects(accept(), /account did not match/);
+    await assert.rejects(respond(), /account did not match/);
     subject = account.subject;
+    if (responseStatus === 'accepted') {
+        event.rsvp = 'declined';
+        onRead = () => { local[CALENDAR_SHOW_DECLINED_KEY] = false; };
+        await assert.rejects(respond(), /Refresh/);
+        assert.equal(writes, 0);
+        local[CALENDAR_SHOW_DECLINED_KEY] = true;
+    }
     onRead = () => { local[CALENDAR_HIDE_TITLES_KEY] = true; };
-    await assert.rejects(accept(), /Refresh/);
+    await assert.rejects(respond(), /Refresh/);
     local[CALENDAR_HIDE_TITLES_KEY] = false;
     onRead = () => { delete local[CALENDAR_ACCOUNT_KEY]; };
-    await assert.rejects(accept(), /Refresh/);
+    await assert.rejects(respond(), /Refresh/);
     assert.equal(writes, 0);
     local[CALENDAR_ACCOUNT_KEY] = account;
     onRead = () => { session.expiresAt = Date.now() - 1; };
-    await accept();
+    await respond();
     assert.equal(writes, 1);
     assert.equal(memory[CALENDAR_SESSION_KEY].token, token);
     assert.doesNotMatch(JSON.stringify([local, memory]), /action-only|me@example/);

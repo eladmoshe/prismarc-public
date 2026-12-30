@@ -38,7 +38,7 @@ Some local builds support room warnings for a configured email domain. When your
 
 Every open shows today’s matching cached schedule immediately, regardless of age, and checks Google in the background. Changes appear as soon as they arrive. Use **Refresh** for another check. PrismArc keeps that schedule in browser-session memory and checks your sign-in and visibility settings before showing it. The first open after a browser restart or an expired sign-in needs a fresh load.
 
-Unanswered invitations have an empty center and a colored outline. Accepted meetings stay filled. Diagonal stripes mean Maybe, and a crossed-out title means Declined. Hover over an invitation or focus it and press Tab to reach **✓ Accept**. This changes your response for that occurrence only. Google may ask for permission to edit events on calendars you own. **Hide event titles** also hides responses and Accept. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
+Unanswered invitations have an empty center and a colored outline. Accepted meetings stay filled. Diagonal stripes mean Maybe, and a crossed-out title means Declined. Hover over an invitation or focus it and press Tab to reach **✓ Accept** or **× Decline**. Only the choices that would change your RSVP appear. Your response applies to this occurrence only. Google may ask for permission to edit events on calendars you own. **Hide event titles** hides both your response and the buttons. Clicking the tile still opens the pinned page. The Chrome Web Store package does not include this integration.
 
 ### Update a saved address
 

@@ -10,14 +10,12 @@
     --calendar-accent-ink: #17485e;
     --calendar-button: #eef2f7;
     --calendar-hover: #e0e7f0;
-    --calendar-zoom-fill: #eaf2ff;
-    --calendar-zoom-edge: #9ebdf0;
-    --calendar-zoom-ink: #16499e;
-    --calendar-zoom-hover: #1957bd;
-    --calendar-zoom-active: #124496;
-    --calendar-zoom-hover-ink: #fff;
-    --calendar-zoom-icon-size: 24px;
-    --calendar-zoom-label-size: 54px;
+    --calendar-action-fill: #eaf2ff;
+    --calendar-action-edge: #9ebdf0;
+    --calendar-action-ink: #16499e;
+    --calendar-action-hover: #1957bd;
+    --calendar-action-active: #124496;
+    --calendar-action-hover-ink: #fff;
     --calendar-now: #c52252;
     --calendar-default-event-color: #45bfc3;
     --calendar-event-base: #f3faff;
@@ -145,35 +143,51 @@
     cursor: pointer;
 }
 .calendar-preview button:hover { background: var(--calendar-hover); }
-.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept) {
-    position: absolute;
-    inset-block-start: min(4px, 10%);
-    inset-inline-end: min(4px, 8%);
+.calendar-preview-event-actions {
+    display: flex;
+    gap: 3px;
+    visibility: hidden;
+}
+:is(.calendar-preview-event, .calendar-preview-all-day li):is(:hover, :focus-within) > .calendar-preview-event-actions {
+    visibility: visible;
+}
+.calendar-preview .calendar-preview-event-actions button {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
-    visibility: hidden;
-    inline-size: min(var(--calendar-zoom-icon-size), 84%);
-    block-size: min(24px, 80%);
+    gap: 3px;
+    inline-size: var(--calendar-action-width, 24px);
+    min-inline-size: 0;
     min-height: 0;
     padding: 0;
     border: 0;
     border-radius: 6px;
-    background: var(--calendar-zoom-fill);
-    color: var(--calendar-zoom-ink);
-    box-shadow: inset 0 0 0 1px var(--calendar-zoom-edge);
+    background: var(--calendar-action-fill);
+    color: var(--calendar-action-ink);
+    box-shadow: inset 0 0 0 1px var(--calendar-action-edge);
     font: 650 11px/1 system-ui, sans-serif;
 }
-
-.calendar-preview :is(:hover, :focus-within) > :is(.calendar-preview-zoom, .calendar-preview-accept) { visibility: visible; }
-.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):hover {
-    background: var(--calendar-zoom-hover);
-    color: var(--calendar-zoom-hover-ink);
+.calendar-preview-event-actions .calendar-preview-decline {
+    --calendar-action-ink: var(--calendar-now);
+    --calendar-action-fill: color-mix(in srgb, var(--calendar-now) 9%, var(--calendar-surface));
+    --calendar-action-edge: color-mix(in srgb, var(--calendar-now) 42%, var(--calendar-surface));
+    --calendar-action-hover: var(--calendar-now);
+    --calendar-action-active: color-mix(in srgb, var(--calendar-now) 86%, var(--calendar-text));
+}
+.calendar-preview .calendar-preview-event-actions button:hover {
+    background: var(--calendar-action-hover);
+    color: var(--calendar-action-hover-ink);
     box-shadow: none;
 }
-.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):active { background: var(--calendar-zoom-active); }
-.calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):focus-visible { outline-color: currentColor; }
+.calendar-preview .calendar-preview-event-actions button:active { background: var(--calendar-action-active); }
+.calendar-preview .calendar-preview-event-actions button:focus-visible { outline-color: currentColor; }
+.calendar-preview-event-actions button > span { display: var(--calendar-action-label, none); }
+.calendar-preview-event-actions svg {
+    inline-size: min(14px, 76%);
+    block-size: min(14px, 76%);
+}
+.calendar-preview-event-actions [aria-disabled="true"] svg { display: none; }
+.calendar-preview-event-actions [aria-disabled="true"]::before { content: '…'; }
 
 .calendar-preview-zoom::before {
     content: '';
@@ -183,8 +197,6 @@
     background: currentColor;
     mask: url('./assets/calendar-video.png') center / contain no-repeat;
 }
-
-.calendar-preview-zoom-label { display: none; }
 
 .calendar-preview button:disabled { opacity: .55; cursor: default; }
 .calendar-preview:focus-visible,
@@ -237,7 +249,7 @@
     .calendar-preview-refresh[data-fetching]:not([data-quiet]) svg { animation: calendar-preview-refresh-spin .9s linear infinite; }
     .calendar-preview-event { transition: left 160ms ease-out, width 160ms ease-out; }
     .calendar-preview-tooltip:not([hidden]) { animation: calendar-preview-tooltip-reveal 110ms ease-out; }
-    .calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept) { transition: background-color 120ms ease, color 120ms ease; }
+    .calendar-preview .calendar-preview-event-actions button { transition: background-color 120ms ease, color 120ms ease; }
 }
 @keyframes calendar-preview-refresh-spin { to { transform: rotate(1turn); } }
 @keyframes calendar-preview-tooltip-reveal { from { opacity: 0; } }
@@ -389,7 +401,7 @@
 
 .calendar-preview .calendar-preview-room {
     position: absolute;
-    color: var(--calendar-zoom-ink);
+    color: var(--calendar-action-ink);
 }
 .calendar-preview-room[aria-hidden] { pointer-events: none; }
 .calendar-preview-room-icon {
@@ -445,6 +457,7 @@
 }
 
 .calendar-preview-event-time {
+    grid-area: 2 / 1 / 3 / -1;
     display: none;
     margin-top: 2px;
     color: var(--calendar-event-meta);
@@ -463,9 +476,6 @@
     .calendar-preview-event-title, .calendar-preview-event > .calendar-preview-room {
         --calendar-room-icon-inset: min(5px, 10cqw);
         --calendar-room-icon-size: min(15px, 30cqw, 100cqh);
-    }
-    .calendar-preview .calendar-preview-event:has(> .calendar-preview-room) > :is(.calendar-preview-zoom, .calendar-preview-accept) {
-        inline-size: min(var(--calendar-zoom-icon-size), 40%);
     }
     .calendar-preview-event-title { margin-inline: 8px 3px; }
 }
@@ -550,53 +560,61 @@
     white-space: nowrap;
 }
 
-.calendar-preview-event:has(> .calendar-preview-zoom):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
-    margin-inline-end: min(calc(var(--calendar-zoom-icon-size) + 7px), 94%);
+/* Let the actual button group reserve space, regardless of the current RSVP. */
+.calendar-preview-all-day li:has(> .calendar-preview-event-actions) {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding-inline-end: 4px;
 }
-.calendar-preview-all-day li:has(> .calendar-preview-zoom) {
-    padding-inline-end: calc(var(--calendar-zoom-icon-size) + 7px);
+.calendar-preview-all-day li > span:first-child {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
-
-@container (min-width: 148px) and (min-height: 36px) {
-    .calendar-preview .calendar-preview-event > .calendar-preview-zoom { inline-size: var(--calendar-zoom-label-size); }
-    .calendar-preview-event .calendar-preview-zoom-label { display: inline; }
-    .calendar-preview-event:has(> .calendar-preview-zoom):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
-        margin-inline-end: calc(var(--calendar-zoom-label-size) + 7px);
-    }
-}
-
-.calendar-preview-accept::before { content: '✓'; font-size: 14px; }
-.calendar-preview-accept > span { display: none; }
-.calendar-preview-accept[aria-disabled="true"]::before { content: '…'; }
-.calendar-preview :has(> .calendar-preview-accept) > .calendar-preview-zoom {
-    inline-size: min(24px, 40%);
-}
-.calendar-preview-accept + .calendar-preview-zoom .calendar-preview-zoom-label { display: none; }
-.calendar-preview .calendar-preview-accept:has(+ .calendar-preview-zoom) {
-    inset-inline-end: min(31px, 51%);
-    inline-size: min(24px, 40%);
-}
-.calendar-preview-all-day li:has(> .calendar-preview-accept) { padding-inline-end: 31px; }
-.calendar-preview-all-day li:has(> .calendar-preview-accept + .calendar-preview-zoom) { padding-inline-end: 58px; }
-.calendar-preview-event:has(> .calendar-preview-accept):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
-    margin-inline-end: min(var(--accept-space, 31px), 94%);
-}
-.calendar-preview-event:has(> .calendar-preview-accept + .calendar-preview-zoom) { --accept-space: 58px; }
-@container (min-width: 148px) and (min-height: 36px) {
-    .calendar-preview .calendar-preview-event > .calendar-preview-accept { inline-size: 62px; }
-    .calendar-preview-event .calendar-preview-accept > span { display: inline; }
-    .calendar-preview-event:has(> .calendar-preview-accept):is(:hover, :focus-within) :is(.calendar-preview-event-title, .calendar-preview-event-time) {
-        margin-inline-end: calc(var(--accept-space, 31px) + 38px);
-    }
+.calendar-preview-all-day .calendar-preview-event-actions {
+    flex: none;
+    block-size: 17px;
 }
 
-/* Keep all three controls independently clickable in short, overlapping events. */
+.calendar-preview-event:has(> .calendar-preview-event-actions):is(:hover, :focus-within) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: max-content max-content;
+}
+.calendar-preview-event > .calendar-preview-event-actions {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 0;
+    grid-area: 1 / 2 / 3 / 3;
+    margin-block-start: min(4px, 10cqh);
+    margin-inline-end: min(4px, 5cqw);
+    max-inline-size: 84cqw;
+    block-size: min(24px, 80cqh);
+}
+.calendar-preview-event:is(:hover, :focus-within) > .calendar-preview-event-actions { position: static; }
+.calendar-preview-event > .calendar-preview-room + .calendar-preview-event-actions {
+    max-inline-size: max(55cqw, 100cqw - 40px);
+}
 @container (max-width: 85px) {
     .calendar-preview button.calendar-preview-missing-room::after { inset: 0; }
-    .calendar-preview-event:has(> .calendar-preview-room):has(> .calendar-preview-accept + .calendar-preview-zoom)
-        > :is(.calendar-preview-accept, .calendar-preview-zoom) { inline-size: 24%; }
-    .calendar-preview-event:has(> .calendar-preview-room) > .calendar-preview-accept:has(+ .calendar-preview-zoom) {
-        inset-inline-end: 35%;
+    .calendar-preview-event-actions { gap: min(3px, 3cqw); }
+}
+
+@container (min-width: 148px) and (min-height: 36px) {
+    .calendar-preview-event-actions .calendar-preview-zoom:only-child {
+        --calendar-action-width: 54px;
+        --calendar-action-label: inline;
+    }
+    :is([data-rsvp="accepted"], [data-rsvp="declined"]) .calendar-preview-event-actions button:not(.calendar-preview-zoom) {
+        --calendar-action-width: 66px;
+        --calendar-action-label: inline;
+    }
+}
+@container (min-width: 232px) and (min-height: 36px) {
+    .calendar-preview-event-actions button:not(.calendar-preview-zoom) {
+        --calendar-action-width: 66px;
+        --calendar-action-label: inline;
     }
 }
 
@@ -684,7 +702,7 @@
     line-height: 1.35;
 }
 
-.calendar-preview-tooltip-accept { display: block; font-size: 12px; }
+.calendar-preview-tooltip-rsvp { display: block; font-size: 12px; }
 
 .calendar-preview-tooltip-detail svg {
     width: 16px;
@@ -725,12 +743,12 @@
     --calendar-accent-ink: #d6f3ff;
     --calendar-button: #252933;
     --calendar-hover: #343a48;
-    --calendar-zoom-fill: #233a62;
-    --calendar-zoom-edge: #638bc6;
-    --calendar-zoom-ink: #dceaff;
-    --calendar-zoom-hover: #a6c6ff;
-    --calendar-zoom-active: #8fb5f5;
-    --calendar-zoom-hover-ink: #122f5a;
+    --calendar-action-fill: #233a62;
+    --calendar-action-edge: #638bc6;
+    --calendar-action-ink: #dceaff;
+    --calendar-action-hover: #a6c6ff;
+    --calendar-action-active: #8fb5f5;
+    --calendar-action-hover-ink: #122f5a;
     --calendar-now: #ff81a4;
     --calendar-default-event-color: #4db0b3;
     --calendar-event-base: #222a32;
@@ -770,13 +788,13 @@
     .calendar-preview-tooltip, .calendar-preview-tooltip::before { border-color: CanvasText; }
     .calendar-preview-tooltip::after { border-color: Highlight; }
     .calendar-preview-event-finished { opacity: 1; }
-    .calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept) {
+    .calendar-preview .calendar-preview-event-actions button {
         forced-color-adjust: none;
         background: ButtonFace;
         color: ButtonText;
         box-shadow: inset 0 0 0 1px ButtonText;
     }
-    .calendar-preview :is(.calendar-preview-zoom, .calendar-preview-accept):is(:hover, :active) {
+    .calendar-preview .calendar-preview-event-actions button:is(:hover, :active) {
         background: Highlight;
         color: HighlightText;
     }

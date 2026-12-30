@@ -3,7 +3,7 @@ import { BUNDLED_CALENDAR_CLIENT_ID, CALENDAR_ACCOUNT_ENDPOINT, CALENDAR_ACCOUNT
     CALENDAR_READ_SCOPE, CALENDAR_REVOKE_ENDPOINT, CALENDAR_SESSION_KEY, CALENDAR_SHOW_DECLINED_KEY,
     CALENDAR_STATE_LOCK, calendarEventPreferences, calendarRoomFinderEmail, isCalendarClientId, newCalendarCacheRevision } from './calendar-config.js';
 
-import { acceptCalendarEvent, inviteRoomFinder, readCalendarJson } from './calendar-events.js';
+import { inviteRoomFinder, readCalendarJson, respondToCalendarEvent } from './calendar-events.js';
 
 const OWNED_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.events.owned';
 const CALLBACK_PATH = 'google-calendar';
@@ -176,9 +176,10 @@ async function authorize(clientId, account, signal, {
 }
 
 // Caller holds the state lock. Never carry a click across account or session changes.
-async function editAccount(sessionId, room, afterConsent = false) {
+async function editAccount({ sessionId, room, rsvp }, afterConsent = false) {
     const { clientId, session, preferences } = await readCalendarPreviewScope();
     if (!session?.accountId || session.id !== sessionId || session.needsReconnect || preferences.hideTitles ||
+        (rsvp === 'declined' && !preferences.showDeclined) ||
         (room && (!calendarRoomFinderEmail() || !preferences.missingRoomEligible)) ||
         (!afterConsent && (!session.token || session.expiresAt <= Date.now()))) throw new Error('Refresh Calendar.');
     const account = await rememberedAccount(clientId);
@@ -186,8 +187,9 @@ async function editAccount(sessionId, room, afterConsent = false) {
     return account;
 }
 
-export function acceptCalendarInvitation(event, sessionId) {
-    return editCalendarEvent(event, sessionId, acceptCalendarEvent);
+export function respondToCalendarInvitation(event, sessionId, responseStatus) {
+    return editCalendarEvent(event, sessionId, (token, occurrence, withWrite) =>
+        respondToCalendarEvent(token, occurrence, responseStatus, withWrite));
 }
 
 export function addCalendarRoomFinder(event, sessionId) {
@@ -195,16 +197,16 @@ export function addCalendarRoomFinder(event, sessionId) {
 }
 
 function editCalendarEvent(event, sessionId, edit) {
-    const room = edit === inviteRoomFinder;
+    const target = { sessionId, room: edit === inviteRoomFinder, rsvp: event.rsvp };
     return navigator.locks.request(CALENDAR_SESSION_KEY, { ifAvailable: true }, async lock => {
         if (!lock) throw new Error('Calendar is busy.');
-        const account = await navigator.locks.request(CALENDAR_STATE_LOCK, () => editAccount(sessionId, room));
+        const account = await navigator.locks.request(CALENDAR_STATE_LOCK, () => editAccount(target));
         // Keep the elevated token local to this one action. Let Google decide if consent is needed.
         const { session } = await authorize(account.clientId, account, undefined, {
             interactive: true, requestEmail: false, edit: true
         });
         const checkAccount = async () => {
-            const current = await editAccount(sessionId, room, true);
+            const current = await editAccount(target, true);
             if (current.id !== account.id || current.clientId !== account.clientId || current.subject !== account.subject ||
                 session.expiresAt <= Date.now()) throw new Error('Refresh Calendar.');
         };

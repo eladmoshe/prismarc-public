@@ -123,8 +123,8 @@ function validOccurrence({ id, etag }) {
         typeof etag === 'string' && /^"[!#-~]{1,256}"$/.test(etag);
 }
 
-function canAccept(event) {
-    return ['needsAction', 'tentative', 'declined'].includes(event.rsvp) && validOccurrence(event);
+function isKnownRsvp(status) {
+    return ['needsAction', 'accepted', 'tentative', 'declined'].includes(status);
 }
 
 function isInvitation(event) {
@@ -207,10 +207,10 @@ function toPreviewEvent(event, day, { hideTitles, showDeclined }) {
     if (!showDeclined && rsvp === 'declined') return null;
     const preview = { title: 'Busy' };
     if (!hideTitles) {
-        if (isInvitation(event) && ['needsAction', 'accepted', 'tentative', 'declined'].includes(rsvp)) {
+        if (isInvitation(event) && isKnownRsvp(rsvp)) {
             preview.rsvp = rsvp;
             const { id, etag } = event;
-            if (canAccept({ id, etag, rsvp })) Object.assign(preview, { id, etag });
+            if (validOccurrence(event)) Object.assign(preview, { id, etag });
         }
         preview.title = (typeof event.summary === 'string' && event.summary.trim().slice(0, 300)) || 'Untitled event';
         const location = cleanLocationLabel(event.location);
@@ -334,24 +334,27 @@ function validGuest(attendee) {
     return typeof attendee?.email === 'string' && attendee.email.length <= 320 && /^[^\s@]+@[^\s@]+$/.test(attendee.email);
 }
 
-export async function acceptCalendarEvent(token, event, withWrite) {
-    if (!canAccept(event)) throw new CalendarAccessError('changed');
+export async function respondToCalendarEvent(token, event, responseStatus, withWrite) {
+    const { rsvp } = event;
+    if (!isKnownRsvp(rsvp) || !['accepted', 'declined'].includes(responseStatus) || rsvp === responseStatus) {
+        throw new CalendarAccessError('changed');
+    }
     return editOccurrence(token, event, withWrite, {
         selfOnly: true,
         fields: 'attendees(self,email,responseStatus,comment,additionalGuests,optional)',
         responseFields: 'attendees(self,responseStatus)',
         prepare(current) {
             const self = ownAttendee(current);
-            if (!isInvitation(current) || self?.responseStatus !== event.rsvp || !validGuest(self)) {
+            if (!isInvitation(current) || self?.responseStatus !== rsvp || !validGuest(self)) {
                 throw new CalendarAccessError('changed');
             }
-            const participant = { email: self.email, responseStatus: 'accepted' };
+            const participant = { email: self.email, responseStatus };
             if (typeof self.comment === 'string') participant.comment = self.comment;
             if (Number.isSafeInteger(self.additionalGuests) && self.additionalGuests >= 0) participant.additionalGuests = self.additionalGuests;
             if (typeof self.optional === 'boolean') participant.optional = self.optional;
             return { attendeesOmitted: true, attendees: [participant] };
         },
-        confirmed: updated => ownAttendee(updated)?.responseStatus === 'accepted'
+        confirmed: updated => ownAttendee(updated)?.responseStatus === responseStatus
     });
 }
 
