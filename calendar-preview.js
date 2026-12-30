@@ -166,12 +166,18 @@ export class CalendarPreview {
                         </svg>
                         <span class="calendar-preview-tooltip-location" dir="auto"></span>
                     </div>
-                    <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-missing-room" hidden></div>
+                    <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-missing-room" hidden>
+                        <svg class="calendar-preview-room-icon" aria-hidden="true" viewBox="0 0 16 16">
+                            <path d="M5.5 1.75h6A1.5 1.5 0 0 1 13 3.25v6M3 6.5v7.75M1.5 14.25H11M1.5 1.5l13 13"/>
+                            <path d="M10.25 6.75V7"/>
+                        </svg>
+                        <span></span>
+                    </div>
                     <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-room-finder" hidden>
-                        <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                        <svg class="calendar-preview-room-icon" aria-hidden="true" viewBox="0 0 16 16">
                             <circle cx="6.5" cy="6.5" r="5"/><path d="m10 10 4.5 4.5"/>
                         </svg>
-                        ${ROOM_FINDER_LABEL}
+                        <span>${ROOM_FINDER_LABEL}</span>
                     </div>
                     <div class="calendar-preview-tooltip-detail calendar-preview-tooltip-accept" hidden></div>
                 </div>
@@ -796,13 +802,11 @@ export class CalendarPreview {
         if (rsvp) item.dataset.rsvp = event.rsvp;
         const detail = rsvp ? `${time} · ${rsvp}` : time;
         this.eventDetails.set(item, { title, time: detail, location, missingRoom, roomFinder, canAddRoomFinder, canAccept });
-        if (roomFinder) {
-            const icon = this.tooltipRoomFinder.querySelector('svg').cloneNode(true);
-            icon.classList.add('calendar-preview-room', 'calendar-preview-room-finder');
-            item.append(icon);
-        } else if (missingRoom) {
+        if (missingRoom || roomFinder) {
             const badge = document.createElement(canAddRoomFinder ? 'button' : 'span');
-            badge.className = 'calendar-preview-room calendar-preview-missing-room';
+            const detailRow = roomFinder ? this.tooltipRoomFinder : this.tooltipMissingRoom;
+            badge.classList.add('calendar-preview-room', roomFinder ? 'calendar-preview-room-finder' : 'calendar-preview-missing-room');
+            badge.append(detailRow.querySelector('svg').cloneNode(true));
             if (canAddRoomFinder) {
                 badge.type = 'button';
                 badge.title = ROOM_FINDER_NOTICE;
@@ -945,7 +949,7 @@ export class CalendarPreview {
         this.tooltipTime.textContent = details?.time ?? '';
         this.tooltipLocation.textContent = details?.location ?? '';
         this.tooltipLocation.parentElement.hidden = !details?.location;
-        this.tooltipMissingRoom.textContent = details?.canAddRoomFinder ? `${MISSING_ROOM_LABEL}. ${ROOM_FINDER_NOTICE}` :
+        this.tooltipMissingRoom.querySelector('span').textContent = details?.canAddRoomFinder ? `${MISSING_ROOM_LABEL}. ${ROOM_FINDER_NOTICE}` :
             details?.missingRoom ? MISSING_ROOM_LABEL : '';
         this.tooltipMissingRoom.hidden = !details?.missingRoom;
         this.tooltipRoomFinder.hidden = !details?.roomFinder;
