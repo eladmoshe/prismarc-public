@@ -1,6 +1,7 @@
 import { isTrustedExtensionMessage } from './message-security.js';
 import { watchAppearance } from './space-client.js';
 import { searchBrowser, activateBrowserResult, resolveSearchWindow, deleteHistoryResult, historyDestinationIdentity } from './quick-switcher-search.js';
+import { searchMatcher } from './quick-switcher-match.js';
 import { numberShortcutIndex } from './quick-switcher-keyboard.js';
 import { activateGoogleSearch, googleSearchUrl } from './quick-switcher-google.js';
 import { activateTypedWebsite, typedWebsiteUrl } from './quick-switcher-url.js';
@@ -484,12 +485,11 @@ function render(response, query, preserveSelection) {
 
 function retainMatchingRows(query) {
     if (deleting) return [];
-    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matcher = searchMatcher(query);
     const exiting = historyExit && renderedRows.get(historyExit.row).item.id;
     return filtered.filter(item => {
         if (isSearchAction(item) || item.id === exiting) return false;
-        const searchable = `${item.title} ${item.url}`.toLowerCase();
-        return terms.every(term => searchable.includes(term));
+        return matcher.retain(item);
     });
 }
 

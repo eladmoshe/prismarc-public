@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { searchMatcher } from '../../quick-switcher-match.js';
 import { searchBrowser, mergeSearchResults, searchableUrl, urlIdentity, activateBrowserResult, resolveSearchWindow, deleteHistoryResult } from '../../quick-switcher-search.js';
 
 const context = { id: 1, type: 'normal', incognito: false };
@@ -574,4 +575,105 @@ test('history deletion deduplicates native URLs and reports partial failure with
     const outcome = await deleteHistoryResult({ source: 'history', url: urls[0], historyUrls: [...urls, urls[0]] }, context, api);
     assert.deepEqual(calls, urls);
     assert.deepEqual(outcome, { deleted: [urls[0]], failed: [urls[1]] });
+});
+
+test('fuzzy site labels favor the real host and keep site history shallow, with no guesses in URL payloads', () => {
+    const home = 'https://www.atlas.test/';
+    const results = mergeSearchResults({
+        tabs: [tab(1, 'https://docs.test/', 'Atlas user manual'),
+            tab(2, 'https://other.test/atlas?q=atlas#atlas', 'Loading'),
+            tab(3, 'https://atlas2.test/', 'Other')],
+        history: [{ id: 'deep', url: home + 'items/1', title: 'Atlas', lastVisitTime: 200 },
+            { id: 'home', url: home, title: 'Map', lastVisitTime: 1 }],
+    }, 'atals', context);
+    assert.deepEqual(results.map(row => row.url), [home, home + 'items/1', 'https://docs.test/']);
+});
+
+test('word starts and partial title numbers match without guessing digits inside URLs', () => {
+    const tabs = [tab(1, 'https://site.test/', 'Google Calendar'),
+        tab(2, 'https://127.0.0.1:12345/', 'ProjectPlanReview 27'),
+        tab(3, 'https://site.test/notes', 'ProjectPlanReview 12')];
+    for (const [query, ids] of [['gcal', [1]], ['ppr 2', [2, 3]], ['ppr 12', [3]], ['porject 12', [3]], ['ppr 13', []]]) {
+        assert.deepEqual(mergeSearchResults({ tabs }, query, context).map(row => row.tabId), ids, query);
+    }
+});
+
+test('recent fuzzy matches are bounded, filtered individually, fresh and scoped to the browsing context', async () => {
+    const queries = [];
+    const counts = [];
+    const base = 'https://visits.test/document';
+    let recent = [
+        { url: base + '#one', title: 'Calendar' }, { url: base + '#two', title: 'Unrelated' },
+        { url: 'https://login.example.test/', title: 'Calendar' },
+        { url: 'https://other.test/?q=calendar', title: 'Loading' },
+        { url: 'javascript:alert(1)', title: 'Calendar' },
+    ];
+    const api = {
+        tabs: { query: async () => [tab(1, 'https://open.test/', 'Home')] },
+        bookmarks: {
+            // Matching folders cannot fill the result list or suppress a recent lookup.
+            search: async () => Array.from({ length: 35 }, (_, id) => ({ id, title: 'Calnedar' })),
+            getRecent: async count => {
+                counts.push(count);
+                return [{ id: 1, url: 'https://open.test/#saved', title: 'Calendar' }];
+            },
+        },
+        history: { search: async query => {
+            queries.push(query);
+            return query.text ? [] : recent;
+        } },
+        runtime: { sendMessage: async () => ({ success: true, spaces: [] }) },
+    };
+    const { results, unavailable } = await searchBrowser('calnedar', context, api);
+    assert.deepEqual(unavailable, []);
+    assert.deepEqual(results.map(row => row.source), ['tab', 'history']);
+    assert.equal(results[0].bookmarked, true);
+    assert.equal(results[0].title, 'Calendar');
+    assert.deepEqual(results[1].historyUrls, [base + '#one']);
+    assert.deepEqual(counts, [100]);
+    assert.deepEqual(queries.map(q => [q.text, q.maxResults, q.startTime > 0]), [['calnedar', 100, false], ['', 100, true]]);
+    recent = [];
+    assert.equal((await searchBrowser('calnedar', context, api)).results.length, 1);
+    queries.length = 0;
+    const privateRows = await searchBrowser('calnedar', { ...context, incognito: true }, api);
+    assert.deepEqual(privateRows.results.map(row => row.source), ['bookmark']);
+    assert.deepEqual(queries, []);
+});
+
+test('recent lookups skip short or crowded searches and failures retain confirmed hits with a warning', async () => {
+    const calls = [];
+    const hit = { id: 1, url: 'https://docs.test/1', title: 'Calendar' };
+    const many = Array.from({ length: 30 }, (_, id) => ({ id, url: `https://docs.test/${id}`, title: 'Report' }));
+    const api = {
+        tabs: { query: async () => [] },
+        bookmarks: {
+            search: async text => text === 'report' ? many : [hit],
+            getRecent: async () => { calls.push('bookmarks'); throw new Error(); },
+        },
+        history: { search: async ({ text }) => {
+            if (!text) { calls.push('history'); throw new Error(); }
+            return text === 'report' ? many : [];
+        } },
+        runtime: { sendMessage: async () => ({ success: true, spaces: [] }) },
+    };
+    for (const text of ['ca', '2027', 'report']) await searchBrowser(text, context, api);
+    assert.deepEqual(calls, []);
+    const { results, unavailable } = await searchBrowser('calendar', context, api);
+    assert.deepEqual(results.map(row => row.url), [hit.url]);
+    assert.deepEqual(unavailable.sort(), ['Bookmarks', 'History']);
+});
+
+test('pending queries check real alternate titles independently, including native word breaks', () => {
+    const url = 'https://tenant.okta.com/app/UserHome';
+    const [item] = mergeSearchResults({
+        tabs: [tab(1, url, '(3) Inbox')],
+        bookmarks: [{ id: 2, url, title: 'Café Bar Docs' }],
+        history: [{ id: 3, url, title: '' }],
+    }, '', context);
+    for (const query of ['(3) inbox', 'cafe-', 'docs café-ba', 'cafe bar doc']) {
+        assert.equal(searchMatcher(query).retain(item), true, query);
+    }
+    for (const query of ['3 cafe', 'dashboard', 'cafe-booth']) {
+        assert.equal(searchMatcher(query).retain(item), false, query);
+    }
 });

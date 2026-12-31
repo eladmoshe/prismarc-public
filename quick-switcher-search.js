@@ -1,9 +1,11 @@
+import { searchMatcher } from './quick-switcher-match.js';
+
 // Query Chrome's own stores on demand. Nothing here is indexed or persisted.
 const DAY = 24 * 60 * 60 * 1000;
 const HISTORY_LIMIT = 100;
+const RESULT_LIMIT = 30;
 const sourceOrder = { tab: 0, bookmark: 1, history: 2 };
 const safeChromePages = new Set(['newtab', 'new-tab-page', 'settings', 'history', 'bookmarks', 'downloads', 'extensions']);
-const commonCountrySuffixLabels = new Set(['ac', 'co', 'com', 'edu', 'gov', 'net', 'org']);
 
 export function searchableUrl(value) {
     try {
@@ -110,33 +112,8 @@ export async function resolveSearchWindow(windowId, chromeApi = globalThis.chrom
     return window;
 }
 
-function hostnameMatchScore(href, query) {
-    if (!query) return 0;
-    const url = new URL(href);
-    if (!['http:', 'https:', 'ftp:'].includes(url.protocol)) return 0;
-    const hostname = url.hostname.replace(/\.$/, '');
-    if (hostname === query) return 2;
-    if (hostname.startsWith('[') || /^\d+(?:\.\d+){3}$/.test(hostname)) return 0;
-
-    const labels = hostname.split('.');
-    // Skip the top-level domain and common labels such as "co" in "co.il".
-    const hasCountrySuffix = labels.at(-1).length === 2 && commonCountrySuffixLabels.has(labels.at(-2));
-    const suffixLength = labels.length > 1 ? 1 + Number(hasCountrySuffix) : 0;
-    if (query.includes('.')) {
-        return hostname.endsWith(`.${query}`) && query.split('.').length > suffixLength ? 2 : 0;
-    }
-    const siteLabels = labels.slice(0, labels.length - suffixLength).filter(label => label !== 'www');
-    if (siteLabels.includes(query)) return 2;
-    return siteLabels.some(label => label.startsWith(query)) ? 1 : 0;
-}
-
-function matchScore(item, query) {
-    if (!query) return 0;
-    const title = item.title.toLowerCase();
-    const url = item.url.toLowerCase();
-    let score = title === query ? 300 : title.startsWith(query) ? 180 : title.includes(query) ? 100 : 0;
-    score += url.includes(query) ? 40 : 0;
-    return score + (item.source === 'tab' ? 30 : item.source === 'bookmark' ? 10 : 0);
+function compareMatch(a, b) {
+    return a.fuzzy - b.fuzzy || b.hostname - a.hostname || b.match - a.match;
 }
 
 function rankHistoryForSiteQuery(matches, scores) {
@@ -189,7 +166,7 @@ function displayTitle(title, href) {
 
 export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], spaces = [] }, query, context, now = Date.now()) {
     const text = query.trim().toLowerCase();
-    const terms = text.split(/\s+/).filter(Boolean);
+    const matcher = searchMatcher(text);
     const candidates = [];
     // Preserve the first owner if a move temporarily lists a tab in two spaces.
     const spaceByTab = new Map();
@@ -203,10 +180,11 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
         const url = suggestionUrl(tab.pendingUrl || tab.url);
         if (!url) continue;
         const display = displayTitle(tab.title, url);
-        const matched = terms.every(term => `${tab.title || ''} ${display.title} ${url}`.toLowerCase().includes(term));
+        // Original titles (including unread counts) are searchable but never rendered as aliases.
+        if (tab.title && tab.title !== display.title && tab.title !== url) display.originalTitle = tab.title;
         const space = spaceByTab.get(tab.id);
         candidates.push({ id: `tab-${tab.id}`, source: 'tab', tabId: tab.id, windowId: tab.windowId,
-            ...display, matched, url, context: space?.name || (tab.windowId === context.id ? 'This window' : 'Other window'),
+            ...display, url, context: space?.name || (tab.windowId === context.id ? 'This window' : 'Other window'),
             time: tab.lastAccessed || 0, currentWindow: tab.windowId === context.id });
     }
     for (const bookmark of bookmarks) {
@@ -225,16 +203,30 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
         Number(Boolean(b.currentWindow)) - Number(Boolean(a.currentWindow)) || b.time - a.time);
     const merged = new Map();
     const historyDestinations = new Map();
+    const scores = new Map();
     for (const item of candidates) {
         const identity = urlIdentity(item.url);
         const destination = oktaDestination(item.url)?.identity || identity;
         // Relax only history duplicates. Explicit tabs/bookmarks retain their own URL identities.
         const previous = merged.get(identity) || (item.source === 'history' && historyDestinations.get(destination));
+        // Chrome can supply native matches that don't contain the literal query
+        // (e.g. punctuation). Keep those and the best evidence from URL twins.
+        const score = matcher.score(item) || (item.matched && { hostname: 0, fuzzy: 0, match: 0 });
+        const result = previous || { ...item, bookmarked: item.source === 'bookmark' };
+        if (score && (!scores.has(result) || compareMatch(score, scores.get(result)) < 0)) {
+            scores.set(result, score);
+            result.matched = true;
+        }
         if (previous) {
             if (previous.source === 'history') previous.historyUrls = [...new Set([...previous.historyUrls, ...item.historyUrls])];
             previous.bookmarked ||= item.source === 'bookmark';
+            // Keep alternate titles for the next keystroke without changing the
+            // visible title, action URL or history deletion provenance.
+            if (item.title !== previous.title && !item.genericTitle && !item.destinationFallback &&
+                !previous.genericTitle && !previous.destinationFallback && !previous.alternateTitles?.includes(item.title)) {
+                (previous.alternateTitles ??= []).push(item.title);
+            }
             previous.time = Math.max(previous.time, item.time);
-            previous.matched ||= item.matched;
             if ((previous.genericTitle || previous.destinationFallback) && !item.genericTitle && !item.destinationFallback) {
                 previous.title = item.title;
                 previous.genericTitle = false;
@@ -242,25 +234,21 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
                 previous.detail = item.detail;
             }
         } else {
-            const result = { ...item, bookmarked: item.source === 'bookmark' };
             merged.set(identity, result);
             if (!historyDestinations.has(destination)) historyDestinations.set(destination, result);
         }
     }
     const genericHistoryHosts = new Set();
     const matches = [...merged.values()].filter(item => item.matched);
-    // Score once, after duplicates have had a chance to supply a better title.
-    const scores = new Map();
-    for (const item of matches) {
-        scores.set(item, { hostname: hostnameMatchScore(item.url, text), match: matchScore(item, text) });
-    }
     matches.sort((a, b) =>
+        scores.get(a).fuzzy - scores.get(b).fuzzy ||
         scores.get(b).hostname - scores.get(a).hostname ||
         // Within the same hostname relevance, prefer switching to an open tab.
         Number(b.source === 'tab') - Number(a.source === 'tab') ||
         // Keep live tabs/bookmarks available; generic history should not crowd out useful recent pages.
         (!text ? Number(a.source === 'history' && a.genericTitle) - Number(b.source === 'history' && b.genericTitle) : 0) ||
-        scores.get(b).match - scores.get(a).match || b.time - a.time ||
+        scores.get(b).match - scores.get(a).match ||
+        (text ? Number(b.source === 'bookmark') - Number(a.source === 'bookmark') : 0) || b.time - a.time ||
         sourceOrder[a.source] - sourceOrder[b.source] || a.title.localeCompare(b.title));
     if (text) rankHistoryForSiteQuery(matches, scores);
     return matches
@@ -271,7 +259,7 @@ export function mergeSearchResults({ tabs = [], bookmarks = [], history = [], sp
             genericHistoryHosts.add(host);
             return true;
         })
-        .slice(0, 30).map(item => ({ ...item, age: item.time ? Math.max(0, now - item.time) : null }));
+        .slice(0, RESULT_LIMIT).map(item => ({ ...item, age: item.time ? Math.max(0, now - item.time) : null }));
 }
 
 async function searchHistory(text, now, history) {
@@ -300,25 +288,57 @@ async function searchHistory(text, now, history) {
     return results;
 }
 
+// Native text search misses misspellings and initials. For sparse queries
+// supplement it from the same bounded sources as the initial picker. Filter
+// each extra record before grouping so unrelated fragments never enter a row.
+function addRecentMatches(native, recent, matcher) {
+    const urls = new Set(native.map(item => item.url));
+    const results = [...native];
+    for (const entry of recent) {
+        if (results.length >= HISTORY_LIMIT) break;
+        if (urls.has(entry.url)) continue;
+        const url = suggestionUrl(entry.url);
+        if (!url || !matcher.score({ ...displayTitle(entry.title, url), url })) continue;
+        results.push(entry);
+        urls.add(entry.url);
+    }
+    return results;
+}
+
 export async function searchBrowser(query, context, chromeApi = globalThis.chrome) {
     const text = query.trim();
     const now = Date.now();
-    const names = ['Tabs', 'Bookmarks', 'History', 'Spaces'];
-    const responses = await Promise.allSettled([
-        Promise.resolve().then(() => chromeApi.tabs.query({})),
-        Promise.resolve().then(() => text ? chromeApi.bookmarks.search(text) : chromeApi.bookmarks.getRecent(30)),
-        Promise.resolve().then(() => context.incognito ? [] : searchHistory(text, now, chromeApi.history)),
-        Promise.resolve().then(async () => {
+    const matcher = searchMatcher(text);
+    const failed = new Set();
+    async function read(name, getPrimary, getRecent) {
+        let native = [];
+        try {
+            native = await getPrimary() || [];
+            if (getRecent && matcher.allowRecent && native.length < RESULT_LIMIT) {
+                return addRecentMatches(native, await getRecent(), matcher);
+            }
+        } catch {
+            // Keep primary hits. An incomplete lookup must not trigger pending Google navigation.
+            if (name) failed.add(name);
+        }
+        return native;
+    }
+    const [tabs, bookmarks, history, spaces] = await Promise.all([
+        read('Tabs', () => chromeApi.tabs.query({})),
+        read('Bookmarks', async () => {
+            if (!text) return chromeApi.bookmarks.getRecent(RESULT_LIMIT);
+            return (await chromeApi.bookmarks.search(text)).filter(item => item.url);
+        }, () => chromeApi.bookmarks.getRecent(HISTORY_LIMIT)),
+        context.incognito ? [] : read('History', () => searchHistory(text, now, chromeApi.history),
+            () => searchHistory('', now, chromeApi.history)),
+        read(null, async () => {
             const response = await chromeApi.runtime.sendMessage({ type: 'spaceStore', action: 'get', discoverBookmarks: false });
-            if (!response?.success) throw new Error('Could not read tab spaces');
-            return response.spaces;
+            return response?.success ? response.spaces : [];
         }),
     ]);
-    const value = (index, fallback) => responses[index].status === 'fulfilled' ? responses[index].value : fallback;
     return {
-        results: mergeSearchResults({ tabs: value(0, []), bookmarks: value(1, []), history: value(2, []),
-            spaces: value(3, []) || [] }, text, context, now),
-        unavailable: responses.flatMap((response, index) => response.status === 'rejected' && index < 3 ? [names[index]] : []),
+        results: mergeSearchResults({ tabs, bookmarks, history, spaces }, text, context, now),
+        unavailable: ['Tabs', 'Bookmarks', 'History'].filter(name => failed.has(name)),
     };
 }
 
