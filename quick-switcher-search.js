@@ -119,7 +119,7 @@ function compareMatch(a, b) {
 function rankHistoryForSiteQuery(matches, scores) {
     const historyByHost = new Map();
     for (const [index, item] of matches.entries()) {
-        if (item.source !== 'history' || !scores.get(item).hostname) continue;
+        if (item.source !== 'history' || !scores.get(item).siteQuery) continue;
         const url = new URL(item.displayUrl || item.url);
         let group = historyByHost.get(url.host);
         if (!group) {
