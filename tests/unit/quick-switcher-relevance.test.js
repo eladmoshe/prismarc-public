@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { searchMatcher } from '../../quick-switcher-match.js';
 import { mergeSearchResults, searchBrowser } from '../../quick-switcher-search.js';
 
 // Later tabs are more recent, so weak matches have a real chance to displace the target.
@@ -178,4 +179,46 @@ test('acronyms in mixed-case titles keep both word boundaries and the original n
         assert.equal((await searchRecent(query, { tabs }))[0]?.tabId, id, query);
     }
     assert.deepEqual(await searchRecent('hp', { tabs }), []);
+});
+
+function markedText(query, title, url = 'https://docs.invalid/') {
+    const [row] = mergeSearchResults({ tabs: [{ id: 1, title, url }] }, query, { id: 1 });
+    assert.ok(row, query);
+    const marks = searchMatcher(query).highlights(row);
+    const pieces = (text, ranges) => ranges.map(([start, end]) => text.slice(start, end));
+    return [pieces(row.title, marks.title), pieces(new URL(row.url).hostname, marks.hostname)];
+}
+
+test('title highlights preserve original letters and skip gaps in the matched words', () => {
+    for (const [query, title, expected] of [
+        ['x ze zen', 'ZenX', ['ZenX']],
+        ['plan', 'Airplane | My Plan', ['Plan']],
+        ['spt', 'Sprint Planning Tracker', ['S', 'P', 'T']],
+        ['gcal', 'Google Calendar', ['G', 'Cal']],
+        ['mov', 'macOSVentura', ['m', 'O', 'V']],
+        ['πcal', 'ΠΟΣCalendar', ['Π', 'Cal']],
+        ['ΠΡΟΣ', 'ΠΡΟΣFoo', ['ΠΡΟΣ']],
+        ['dshbrd', 'MyDashboard', ['D', 'shb', 'rd']],
+        ['review budegt', 'Budget Review', ['Budget', 'Review']],
+        ['calned', 'Calendar', ['Calend']],
+        ['calenar', 'Calendar', ['Calen', 'ar']],
+        ['calendxr', 'Calendar', ['Calend', 'r']],
+        ['calendaar', 'Calendar', ['Calendar']],
+        ['cafe brulee', '☕ Cafe\u0301 Brûlée', ['Cafe\u0301', 'Brûlée']],
+        ['cafe', '한글 Café', ['Café']],
+        ['תוכינת', 'תוכנית עבודה', ['תוכנית']],
+    ]) assert.deepEqual(markedText(query, title), [expected, []], query);
+});
+
+test('visible evidence can span title and site without exposing hidden URL or alternate-title matches', () => {
+    assert.deepEqual(markedText('gcal slcak', 'Google Calendar', 'https://www.work-slack.test/'),
+        [['G', 'Cal'], ['slack']]);
+    assert.deepEqual(markedText('gcal', 'Google Calendar', 'https://docs.test/gcal'), [['G', 'Cal'], []]);
+    assert.deepEqual(markedText('report hidden', 'Report', 'https://docs.test/hidden'), [['Report'], []]);
+    assert.deepEqual(markedText('nwes', 'news.test/News', 'https://news.test/News'), [[], ['news']]);
+    const url = 'https://docs.test/';
+    const [merged] = mergeSearchResults({ tabs: [{ id: 1, title: 'Project', url }],
+        bookmarks: [{ id: 'saved', title: 'Quarterly Forecast', url }] }, 'forecsat', { id: 1 });
+    assert.equal(merged.title, 'Project');
+    assert.deepEqual(searchMatcher('forecsat').highlights(merged), { title: [], hostname: [] });
 });

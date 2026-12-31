@@ -59,7 +59,7 @@ Chrome’s **Recently Closed** list or reopen shortcut (**Command+Shift+T** on m
 
 <sub>The screenshots show a sample workspace with the optional webpage overlay enabled for both switchers.</sub>
 
-Try `gcal` for Google Calendar, `dshbrd` for Dashboard, or `desgin` for Design. Quick Switcher checks open tabs and can recover typos in recent bookmarks and history. Direct matches come first. Search stays on your device until you choose a destination or Google search.
+Try `gcal` for Google Calendar, `dshbrd` for Dashboard, or `desgin` for Design. Quick Switcher highlights the matching letters in page titles and site names. It checks open tabs and can recover typos in recent bookmarks and history. Direct matches come first. Search stays on your device until you choose a destination or Google search.
 
 In full screen, **Search anything**, the Quick Switcher shortcut, and the Recent Tabs shortcut all open their pickers in the current Chrome window. You can search or cycle through tabs from a protected page such as Chrome Settings even with the webpage overlay turned off. Selecting a tab in another window takes you to that window.
 

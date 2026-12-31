@@ -59,17 +59,18 @@ function icon(name, className = '') {
     return svg;
 }
 
-function highlighted(text) {
+function highlighted(text, ranges) {
+    if (!ranges.length) return text;
     const fragment = document.createDocumentFragment();
-    const query = input.value.trim().toLowerCase();
-    const index = query ? text.toLowerCase().indexOf(query) : -1;
-    if (index < 0) fragment.append(document.createTextNode(text));
-    else {
+    let offset = 0;
+    for (const [start, end] of ranges) {
+        if (start > offset) fragment.append(text.slice(offset, start));
         const mark = document.createElement('mark');
-        mark.textContent = text.slice(index, index + query.length);
-        fragment.append(document.createTextNode(text.slice(0, index)), mark,
-            document.createTextNode(text.slice(index + query.length)));
+        mark.textContent = text.slice(start, end);
+        fragment.append(mark);
+        offset = end;
     }
+    if (offset < text.length) fragment.append(text.slice(offset));
     return fragment;
 }
 
@@ -366,8 +367,8 @@ function createResultRow(item) {
     return wrapper;
 }
 
-function updateResultRow(view, item, index, query) {
-    const { row, title, meta, shortcut, remove } = view;
+function updateResultRow(view, item, index, query, matcher) {
+    const { row, title, meta, shortcut, remove, item: previous } = view;
     view.item = item;
     row.disabled = deleting;
     if (remove) {
@@ -396,16 +397,28 @@ function updateResultRow(view, item, index, query) {
         return;
     }
     row.title = item.displayUrl || item.url;
-    if (item.source === 'url') row.setAttribute('aria-label', `Open ${item.url} in a new tab`);
+    if (item.source === 'url') {
+        row.setAttribute('aria-label', `Open ${item.url} in a new tab`);
+        if (title.textContent !== item.title) title.textContent = item.title;
+        if (view.query !== query) {
+            const start = item.url.toLowerCase().indexOf(query.toLowerCase());
+            meta.replaceChildren(start < 0 ? item.url : highlighted(item.url, [[start, start + query.length]]));
+            view.query = query;
+        }
+        return;
+    }
     const url = new URL(item.url);
     const domain = url.hostname || (url.protocol === 'file:' ? 'Local file' : item.url);
-    const details = item.source === 'url' ? item.url : [
+    const details = [
         domain, item.detail, item.context, item.source === 'history' ? ageLabel(item.age) : '',
     ].filter(Boolean).join(' · ');
-    if (view.query !== query || view.titleText !== item.title) title.replaceChildren(highlighted(item.title));
-    if (view.query !== query || view.detailsText !== details) meta.replaceChildren(highlighted(details));
+    if (view.query === query && previous.title === item.title && previous.genericTitle === item.genericTitle &&
+        view.detailsText === details) return;
+    const ranges = matcher.highlights(item, url);
+    title.replaceChildren(highlighted(item.title, ranges.title));
+    // The hostname starts the metadata line. Context and age are never search evidence.
+    meta.replaceChildren(highlighted(details, ranges.hostname));
     view.query = query;
-    view.titleText = item.title;
     view.detailsText = details;
 }
 
@@ -414,6 +427,7 @@ function renderRows(items) {
     highlight.remove();
     const existing = new Map([...results.children].map(row => [renderedRows.get(row).item.id, row]));
     const query = input.value.trim();
+    const matcher = searchMatcher(query);
     filtered = items;
     const next = new Set();
     for (const [index, item] of items.entries()) {
@@ -423,7 +437,7 @@ function renderRows(items) {
             previous.bookmarked !== item.bookmarked || Boolean(previous.historyUrls?.length) !== Boolean(item.historyUrls?.length)))) {
             row = createResultRow(item);
         }
-        updateResultRow(renderedRows.get(row), item, index, query);
+        updateResultRow(renderedRows.get(row), item, index, query, matcher);
         next.add(row);
     }
     for (const row of existing.values()) {
